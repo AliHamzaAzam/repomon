@@ -20,6 +20,7 @@ import {
   watchTerminal,
   wheelLines,
   type InputDelivery,
+  type TerminalGrid,
   type TerminalRenderer,
   type TerminalStreamState,
   type TerminalTarget,
@@ -93,6 +94,12 @@ export function devicePixelAlignedInsets(
 // Retry until CSS assigns visible cell geometry, with a frame limit for panes that remain
 // collapsed.
 const VISIBLE_LAYOUT_RETRY_FRAMES = 30;
+
+// Longest that incoming output waits for a resize in flight. The resize call can take as long as
+// the daemon takes to answer, which on a starved machine is many seconds, and a pane that shows
+// nothing for that long reads as frozen. Grid changes also arrive in the stream, in order with
+// the bytes around them, so painting at the current grid after a short wait is safe.
+export const SYNC_WRITE_HOLD_MS = 250;
 
 function terminalTheme(element: HTMLElement, appearance?: TerminalAppearance) {
   // The theme vars hold modern color syntax (space-separated hsl()) that xterm's color
@@ -177,6 +184,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
   let retryWatch: (() => void) | undefined;
   // Generation checks prevent a delayed retry from replacing or orphaning a newer watch.
   let watchRun = 0;
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
   // Ends the wait before the next watch attempt early: "Retry now", and cleanup.
   let wakeWatchRetry: (() => void) | undefined;
   // Mirrors the "unconfirmed" input state so the output path can clear it without reading a
@@ -600,7 +608,11 @@ export default function TerminalPane(props: TerminalPaneProps) {
       // Use the backend-confirmed grid because width mismatches corrupt cursor-relative repaint
       // sequences.
       let confirmedGrid: { cols: number; rows: number } | null = null;
-      const bufferedWrites: (string | Uint8Array)[] = [];
+      // Output and in-stream grid changes held back while a resize is in flight, in arrival
+      // order: a grid change applied ahead of the bytes that preceded it would repaint them at
+      // the wrong width.
+      let heldFrames: (string | Uint8Array | TerminalGrid)[] = [];
+      let holdingWrites = false;
 
       function writeIncoming(bytes: string | Uint8Array) {
         if (disposed || !terminal) return;
@@ -610,22 +622,41 @@ export default function TerminalPane(props: TerminalPaneProps) {
           inputUnconfirmed = false;
           setInputState("ok");
         }
-        if (syncInFlight) {
+        if (holdingWrites) {
           recordTrace("BUFFERED_WRITE", props.window, bytes);
-          bufferedWrites.push(bytes);
+          heldFrames.push(bytes);
         } else {
           recordTrace("XTERM_DIRECT_WRITE", props.window, bytes);
           terminal.write(bytes, followTailIfNeeded);
         }
       }
 
-      function flushBufferedWrites() {
-        if (disposed || !terminal || syncInFlight) return;
-        while (bufferedWrites.length > 0) {
-          const chunk = bufferedWrites.shift();
-          if (chunk && !disposed && terminal) {
-            recordTrace("XTERM_FLUSHED_WRITE", props.window, chunk);
-            terminal.write(chunk, followTailIfNeeded);
+      function incomingGrid(grid: TerminalGrid) {
+        if (holdingWrites) heldFrames.push(grid);
+        else applyGrid(grid.cols, grid.rows);
+      }
+
+      function beginWriteHold() {
+        holdingWrites = true;
+        if (holdTimer !== undefined) clearTimeout(holdTimer);
+        holdTimer = setTimeout(endWriteHold, SYNC_WRITE_HOLD_MS);
+      }
+
+      // Runs when the resize answers or when the hold has lasted long enough, whichever is first.
+      function endWriteHold() {
+        if (holdTimer !== undefined) clearTimeout(holdTimer);
+        holdTimer = undefined;
+        if (!holdingWrites) return;
+        holdingWrites = false;
+        const frames = heldFrames;
+        heldFrames = [];
+        for (const frame of frames) {
+          if (disposed || !terminal) return;
+          if (typeof frame === "string" || frame instanceof Uint8Array) {
+            recordTrace("XTERM_FLUSHED_WRITE", props.window, frame);
+            terminal.write(frame, followTailIfNeeded);
+          } else {
+            applyGrid(frame.cols, frame.rows);
           }
         }
       }
@@ -687,6 +718,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
           return;
         }
         syncInFlight = true;
+        beginWriteHold();
 
         try {
           const args = { lane_id: props.laneId, window: props.window, cols, rows };
@@ -703,7 +735,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
           }
         } finally {
           syncInFlight = false;
-          flushBufferedWrites();
+          endWriteHold();
           if (pendingSync && !disposed) {
             pendingSync = false;
             requestSyncSize(true);
@@ -938,7 +970,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
                 setStreamState("live");
                 applyGrid(ack.cols, ack.rows);
               },
-              ({ cols, rows }) => applyGrid(cols, rows),
+              incomingGrid,
               (state) => {
                 if (disposed || run !== watchRun) return;
                 setStreamState(state);
@@ -1026,6 +1058,10 @@ export default function TerminalPane(props: TerminalPaneProps) {
     if (syncTimer) {
       clearTimeout(syncTimer);
       syncTimer = undefined;
+    }
+    if (holdTimer !== undefined) {
+      clearTimeout(holdTimer);
+      holdTimer = undefined;
     }
     wakeWatchRetry?.();
     input?.dispose();

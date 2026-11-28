@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FleetStore } from "../stores/fleet";
 import { DaemonRpcError } from "../ipc/rpc";
 import type { TermWatchAck, TerminalGrid, TerminalStreamState } from "../ipc/term";
-import TerminalPane, { devicePixelAlignedInsets } from "./TerminalPane";
+import TerminalPane, { SYNC_WRITE_HOLD_MS, devicePixelAlignedInsets } from "./TerminalPane";
 
 const watchTerminalMock = vi.hoisted(() => vi.fn());
 const daemonCallMock = vi.hoisted(() => vi.fn().mockResolvedValue(null));
@@ -541,6 +541,96 @@ describe("TerminalPane stream state", () => {
 
     watch.opened[0].state("stalled");
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+});
+
+describe("TerminalPane output during a resize", () => {
+  it("stops holding output behind a resize the daemon is slow to answer", async () => {
+    const watch = openingWatch({ cols: 120, rows: 40, generation: 1, sequence: 9 });
+    watchTerminalMock.mockImplementation(watch.open);
+    let answerFit: (() => void) | undefined;
+    daemonCallMock.mockImplementation((method: string) => (
+      method === "agent.fit"
+        ? new Promise((resolve) => { answerFit = () => resolve({ cols: 40, rows: 5 }); })
+        : Promise.resolve(null)
+    ));
+    const [visible, setVisible] = createSignal(false);
+    const { container } = render(() => (
+      <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible={visible()} />
+    ));
+    await flushMicrotasks();
+    const host = container.querySelector<HTMLElement>(".terminal-host")!;
+    Object.defineProperties(host, {
+      clientWidth: { configurable: true, value: 400 },
+      clientHeight: { configurable: true, value: 100 },
+    });
+    const terminal = terminalInstances[0];
+    const log: string[] = [];
+    vi.spyOn(terminal, "write").mockImplementation((data) => { log.push(`write:${(data as Uint8Array)[0]}`); });
+    vi.spyOn(terminal, "resize").mockImplementation((cols, rows) => {
+      log.push(`resize:${cols}x${rows}`);
+      terminal.cols = cols;
+      terminal.rows = rows;
+    });
+
+    setVisible(true);
+    await flushMicrotasks();
+    expect(daemonCallMock).toHaveBeenCalledWith("agent.fit", { lane_id: 7, window: "lane-7-1", cols: 40, rows: 5 });
+
+    // Output keeps coming while the daemon sits on the resize, including a grid change that
+    // belongs between two chunks.
+    watch.opened[0].bytes(Uint8Array.of(65));
+    watch.opened[0].grid({ cols: 100, rows: 30 });
+    watch.opened[0].bytes(Uint8Array.of(66));
+    await vi.advanceTimersByTimeAsync(SYNC_WRITE_HOLD_MS - 1);
+    expect(log).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    // Released in arrival order, at the grid each chunk was produced for.
+    expect(log).toEqual(["write:65", "resize:100x30", "write:66"]);
+
+    // From here the pane streams as usual although the resize is still unanswered.
+    watch.opened[0].bytes(Uint8Array.of(67));
+    expect(log).toEqual(["write:65", "resize:100x30", "write:66", "write:67"]);
+
+    answerFit?.();
+    await flushMicrotasks();
+    expect(log[log.length - 1]).toBe("resize:40x5");
+  });
+
+  it("releases held output as soon as a prompt resize answers", async () => {
+    const watch = openingWatch({ cols: 120, rows: 40, generation: 1, sequence: 9 });
+    watchTerminalMock.mockImplementation(watch.open);
+    let answerFit: (() => void) | undefined;
+    daemonCallMock.mockImplementation((method: string) => (
+      method === "agent.fit"
+        ? new Promise((resolve) => { answerFit = () => resolve({ cols: 40, rows: 5 }); })
+        : Promise.resolve(null)
+    ));
+    const [visible, setVisible] = createSignal(false);
+    const { container } = render(() => (
+      <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible={visible()} />
+    ));
+    await flushMicrotasks();
+    const host = container.querySelector<HTMLElement>(".terminal-host")!;
+    Object.defineProperties(host, {
+      clientWidth: { configurable: true, value: 400 },
+      clientHeight: { configurable: true, value: 100 },
+    });
+    const terminal = terminalInstances[0];
+    const write = vi.spyOn(terminal, "write");
+    setVisible(true);
+    await flushMicrotasks();
+
+    watch.opened[0].bytes(Uint8Array.of(65));
+    expect(write).not.toHaveBeenCalled();
+    answerFit?.();
+    await flushMicrotasks();
+    // Painted at the confirmed grid, with no timer left behind.
+    expect(terminal.cols).toBe(40);
+    expect(write).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(SYNC_WRITE_HOLD_MS);
+    expect(write).toHaveBeenCalledTimes(1);
   });
 });
 
