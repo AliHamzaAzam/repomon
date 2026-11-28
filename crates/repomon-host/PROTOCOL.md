@@ -69,6 +69,11 @@ Multiple simultaneous client connections are supported (the daemon's control con
 byte subscriber, an attach client, …). The host keeps a spare pipe-server instance pending at
 all times.
 
+Additive clarification: the host keeps several instances pending, not one, so clients that
+arrive together are not turned away with `ERROR_PIPE_BUSY` while the host is slow to return to
+its accept loop. Clients must still treat `ERROR_PIPE_BUSY` as "the host is alive and busy,
+retry", never as "the host is gone"; only a pipe that does not exist means that.
+
 ## 3. Security: per-user DACL (REQUIRED)
 
 The pipe MUST be created with an explicit security descriptor that grants access **only to
@@ -256,6 +261,15 @@ After the `ok`, the connection is in stream mode. The host pushes frames of the 
 - Every subsequent frame is a raw PTY output chunk, in order, as produced by the child.
 - The subscription ends when the client disconnects, or when the host exits (pipe EOF).
   There is no unsubscribe request.
+
+Additive clarification (resynchronisation): a subscriber that reads too slowly to keep up has
+lost output chunks. The host does not disconnect it. It pushes one frame of the same shape that
+redraws the current screen on a terminal still holding stale state (it resets terminal modes,
+selects the correct screen buffer, then repaints as the first frame does), and the frames after
+it are raw PTY chunks produced from that point on. No field is added and a client needs no
+special handling: applying every frame verbatim still converges on the host's screen. What a
+resynchronised client does not get back is the scrollback that scrolled past while it was
+behind; `capture` with `lines` remains the way to read history.
 
 ### 7.12 `kill`
 

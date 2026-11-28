@@ -12,6 +12,8 @@ pub mod screen;
 #[cfg(windows)]
 pub mod dacl;
 #[cfg(windows)]
+pub mod priority;
+#[cfg(windows)]
 pub mod pty;
 #[cfg(windows)]
 mod run;

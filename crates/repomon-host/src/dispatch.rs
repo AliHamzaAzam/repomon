@@ -94,6 +94,12 @@ impl Dispatcher {
         self.screen.replay()
     }
 
+    /// The frame for a byte subscriber that fell behind: redraws the current screen on an
+    /// emulator that still holds stale state (see [`Screen::resync`]).
+    pub fn resync(&self) -> Vec<u8> {
+        self.screen.resync()
+    }
+
     /// Handle one request frame; returns the response payload (JSON, unframed) and the
     /// connection effect. Never panics on bad input - errors become `err` responses.
     pub fn handle(&mut self, payload: &[u8], _now: i64) -> (Vec<u8>, Effect) {

@@ -26,6 +26,12 @@ pub fn windows_main() -> ExitCode {
 }
 
 fn run(args: HostArgs) -> anyhow::Result<ExitCode> {
+    // Before the child exists: a child created after this starts at normal priority, even when
+    // this host was itself started below normal (see `priority::raise_above_normal`).
+    if let Err(error) = crate::priority::raise_above_normal() {
+        eprintln!("repomon-agent-host: could not raise the priority class: {error}");
+    }
+
     let owner = args
         .owner
         .clone()
@@ -89,7 +95,11 @@ fn run(args: HostArgs) -> anyhow::Result<ExitCode> {
     spawn_waiter_thread(spawned.child, registry_path.clone());
 
     let security = PipeSecurity::current_user_only()?;
+    // Two workers, not one per core: the pipe server only shuttles frames, and one host runs per
+    // agent, so the default sized every agent's host for the whole machine. Two rather than one
+    // so a deep `capture` on one connection cannot stall byte forwarding on another.
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
     runtime.block_on(async move {
@@ -114,8 +124,13 @@ fn spawn_reader_thread(mut reader: Box<dyn std::io::Read + Send>, ctx: Arc<Serve
                 Ok(n) => {
                     let chunk = &buf[..n];
                     {
-                        let mut dispatcher = ctx.dispatcher.lock().expect("dispatcher lock");
-                        dispatcher.process_output(chunk, epoch_now());
+                        let mut dispatcher = ctx.dispatcher();
+                        // A chunk the screen cannot digest costs that chunk's effect on the
+                        // screen. It must not end this thread: nothing else drains ConPTY, and
+                        // an agent whose output is not drained blocks on its next write.
+                        server::guarded("processing output", || {
+                            dispatcher.process_output(chunk, epoch_now())
+                        });
                         // Send while holding the lock: subscribers snapshot-then-subscribe
                         // under the same lock, so replay/live can never gap or overlap.
                         let _ = ctx.bytes_tx.send(chunk.to_vec());
