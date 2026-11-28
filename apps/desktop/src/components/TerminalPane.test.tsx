@@ -730,6 +730,56 @@ describe("TerminalPane input delivery", () => {
   });
 });
 
+describe("TerminalPane identity", () => {
+  it("keeps its agent, session and view through a fleet poll that misses them", async () => {
+    watchTerminalMock.mockImplementation(openingWatch().open);
+    daemonCallMock.mockImplementation(async (method: string) => {
+      if (method === "agent.prompt") return { dialog: null };
+      if (method === "agent.transcript_watch") return { items: [], next_before: null };
+      if (method === "agent.command_catalog") return { commands: [], models: [], model_command: null, efforts: [], effort_command: null };
+      return null;
+    });
+    const lane = {
+      id: 7,
+      repo: { id: 1, name: "fixture" },
+      worktree: { branch: "feature/sticky", name: "sticky", path: "/fixture" },
+      state: { dirty: { staged: 0, unstaged: 0, untracked: 0 }, ahead: 0, behind: 0 },
+      agent_sessions: [{ tmux_window: "lane-7-1", agent: "codex", status: "idle", session_id: "session-abc" }],
+    };
+    const [lanes, setLanes] = createSignal<unknown[]>([lane]);
+    const fleet = { lanes } as unknown as FleetStore;
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible fleet={fleet} />);
+    await flushMicrotasks();
+    fireEvent.click(screen.getByRole("button", { name: "Chat" }));
+    await flushMicrotasks();
+    const draft = screen.getByRole("textbox", { name: "Reply to codex" });
+    fireEvent.input(draft, { target: { value: "half a thought" } });
+    const transcriptCalls = () => daemonCallMock.mock.calls.filter(([method]) => method === "agent.transcript_watch").length;
+    const watches = transcriptCalls();
+    const titles = screen.getAllByText("feature/sticky").length;
+    expect(titles).toBeGreaterThan(0);
+    expect(daemonCallMock).toHaveBeenCalledWith("agent.transcript_watch", expect.objectContaining({ session_id: "session-abc", kind: "codex" }));
+
+    // One poll answers without this window's session, the next without the lane at all.
+    setLanes([{ ...lane, agent_sessions: [] }]);
+    await flushMicrotasks();
+    setLanes([]);
+    await flushMicrotasks();
+
+    // Same agent, same composer, same draft, same title: nothing was retargeted.
+    expect(screen.getByRole("textbox", { name: "Reply to codex" })).toBe(draft);
+    expect(draft).toHaveValue("half a thought");
+    expect(screen.getAllByText("feature/sticky")).toHaveLength(titles);
+    expect(screen.getByRole("button", { name: "Chat" })).toHaveAttribute("aria-pressed", "true");
+    expect(transcriptCalls()).toBe(watches);
+
+    // When the fleet does say something new about this window, the pane follows it.
+    setLanes([{ ...lane, agent_sessions: [{ ...lane.agent_sessions[0], agent: "opencode", session_id: null }] }]);
+    await flushMicrotasks();
+    expect(screen.getByRole("textbox", { name: "Reply to opencode" })).toBeInTheDocument();
+  });
+});
+
 describe("TerminalPane header containment (bug 5: header can disappear under high-throughput panes)", () => {
   it("always mounts the header bar, and clips the terminal host to its own box below it", async () => {
     watchTerminalMock.mockResolvedValue({

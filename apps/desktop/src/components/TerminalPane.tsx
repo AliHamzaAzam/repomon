@@ -203,7 +203,11 @@ export default function TerminalPane(props: TerminalPaneProps) {
   const [query, setQuery] = createSignal("");
   const [detail, setDetail] = createSignal<TranscriptDetail>("normal");
   const [headline, setHeadline] = createSignal<string | null>(null);
-  const lane = createMemo(() => props.fleet?.lanes().find((item) => item.id === props.laneId));
+  // Sticky: a fleet poll that briefly misses the lane or the session (a slow daemon answers with a
+  // partial list) must not change what this pane is. The previous answer stands until the fleet
+  // says something else about the same lane and window.
+  const findLane = () => props.fleet?.lanes().find((item) => item.id === props.laneId);
+  const lane = createMemo<ReturnType<typeof findLane>>((previous) => findLane() ?? (previous?.id === props.laneId ? previous : undefined));
   const taskTitle = () => headline()?.trim() || lane()?.worktree.branch || lane()?.worktree.name || props.label;
   createEffect(() => {
     const laneId = props.laneId;
@@ -213,7 +217,10 @@ export default function TerminalPane(props: TerminalPaneProps) {
     onCleanup(() => { disposed = true; });
   });
   const [localView, setLocalView] = createSignal<AgentView>("terminal");
-  const windowSession = createMemo(() => props.fleet?.lanes().find((item) => item.id === props.laneId)?.agent_sessions?.find((agent) => agent.tmux_window === props.window));
+  const findWindowSession = () => findLane()?.agent_sessions?.find((agent) => agent.tmux_window === props.window);
+  // Without this a one-poll gap flips the agent kind to "agent", drops the session id, retargets
+  // the conversation and can switch the pane between Chat and Terminal, then flips it all back.
+  const windowSession = createMemo<ReturnType<typeof findWindowSession>>((previous) => findWindowSession() ?? (previous?.tmux_window === props.window ? previous : undefined));
   const agentKind = createMemo(() => windowSession()?.agent ?? "agent");
   // Looked up fresh by (laneId, window) rather than trusting props.sessionId, which is threaded
   // down through TerminalWorkspace's target-stabilization cache and can lag behind a window
