@@ -399,6 +399,18 @@ summary:focus-visible,
   grid-template-rows: minmax(0, 1fr);
 }
 
+/* The cell a split or an odd grid leaves over. Same ground as a pane, so the grid's hairline gap
+   still reads as the divider between it and its neighbour. */
+.terminal-empty-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 24px;
+  background: var(--background);
+}
+
 .terminal-layout.is-multitasking {
   /* Never backfill a later pane ahead of an earlier configured pane. */
   grid-auto-flow: row;
@@ -520,6 +532,15 @@ summary:focus-visible,
   opacity: 0.4;
   box-shadow: none;
   transform: none;
+}
+
+/* A section title inside Settings. One step above the field labels (`.section-label`) that sit
+   under it, so a tab reads as titled groups of fields rather than one run of small caps. */
+.settings-heading {
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
 }
 
 .settings-input {
