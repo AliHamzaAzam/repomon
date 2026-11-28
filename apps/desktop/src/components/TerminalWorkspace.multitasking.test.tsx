@@ -19,11 +19,15 @@ vi.mock("../ipc/rpc", async () => {
 /// headroom than the default 1000ms so real timing pressure doesn't read as a false failure.
 const settle = (callback: () => void | Promise<void>) => waitFor(callback, { timeout: 5000 });
 
-beforeAll(() => {
+beforeAll(async () => {
   // jsdom gaps the component hits while rendering panes.
   Element.prototype.scrollIntoView = vi.fn();
   HTMLCanvasElement.prototype.getContext = vi.fn(() => null);
-});
+  // The pane is a lazy chunk (xterm and the chat view with it). Resolve it here, outside any one
+  // test's time budget: on a busy machine the first test otherwise spent its whole five seconds
+  // on the import and timed out before asserting anything.
+  await import("./TerminalPane");
+}, 60_000);
 
 afterEach(() => {
   cleanup();
