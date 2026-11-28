@@ -57,10 +57,44 @@ enum ListenerInner {
         /// The per-user security descriptor every instance is created with (see
         /// [`pipe_instance`]): local IPC must not be reachable by other users.
         security: repomon_host::dacl::PipeSecurity,
-        /// Create the next server instance before handing off the connection so clients always have
-        /// a listener to connect to.
-        next: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+        /// The instances currently listening for clients, topped up to [`PARKED_INSTANCES`] by
+        /// every accept. They stay owned by the listener across each await: see
+        /// [`IpcListener::accept`].
+        parked: Vec<tokio::net::windows::named_pipe::NamedPipeServer>,
     },
+}
+
+/// How many pipe instances the daemon keeps listening. With one, every client that arrived
+/// between a connection being accepted and the accept loop coming back around saw
+/// `ERROR_PIPE_BUSY`; on a saturated machine that gap is long, and the desktop, the CLI and each
+/// agent's bridge all connect.
+#[cfg(windows)]
+const PARKED_INSTANCES: usize = 4;
+
+/// How long a client keeps retrying a pipe whose instances are all busy. Busy proves a daemon
+/// owns the name and has not come back to listen yet, so the right response is to wait. Callers
+/// sit under their own longer timeouts.
+#[cfg(windows)]
+const PIPE_BUSY_CEILING: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `ERROR_PIPE_BUSY`: the pipe exists and every instance is connected or not yet listening.
+pub const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
+
+/// Whether a failed connect shows that something is listening at the endpoint but could not
+/// take this client right now, as opposed to nothing being there.
+///
+/// A launcher must never answer this by starting another daemon: the endpoint is owned, the new
+/// process cannot bind it, and its startup only adds load to a machine that is already slow.
+pub fn endpoint_is_busy(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(WINDOWS_ERROR_PIPE_BUSY)
+    }
+    #[cfg(not(windows))]
+    {
+        // A Unix stream socket whose accept queue is full: only a live listener has a queue.
+        error.kind() == io::ErrorKind::WouldBlock
+    }
 }
 
 /// Create a pipe with a protected current-user-only DACL; the first instance also claims the name
@@ -113,8 +147,13 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
                     ));
                 }
                 // Probe before unlinking: removing a live socket would orphan its daemon and allow
-                // two daemons to control the same backend.
-                if tokio::net::UnixStream::connect(path).await.is_ok() {
+                // two daemons to control the same backend. A full accept queue is a live daemon
+                // too, one that is merely slow to accept.
+                let live = match tokio::net::UnixStream::connect(path).await {
+                    Ok(_) => true,
+                    Err(error) => endpoint_is_busy(&error),
+                };
+                if live {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         format!(
@@ -138,13 +177,31 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
             let security =
                 repomon_host::dacl::PipeSecurity::current_user_only().map_err(io::Error::other)?;
             let first = pipe_instance(name, &security, true)?;
+            let mut parked = vec![first];
+            top_up(name, &security, &mut parked);
             Ok(IpcListener {
                 inner: ListenerInner::Pipe {
                     name: name.clone(),
                     security,
-                    next: Some(first),
+                    parked,
                 },
             })
+        }
+    }
+}
+
+/// Bring `parked` up to [`PARKED_INSTANCES`]. A creation failure is tolerated here: the caller
+/// decides what an empty set means.
+#[cfg(windows)]
+fn top_up(
+    name: &str,
+    security: &repomon_host::dacl::PipeSecurity,
+    parked: &mut Vec<tokio::net::windows::named_pipe::NamedPipeServer>,
+) {
+    while parked.len() < PARKED_INSTANCES {
+        match pipe_instance(name, security, false) {
+            Ok(instance) => parked.push(instance),
+            Err(_) => break,
         }
     }
 }
@@ -168,40 +225,55 @@ impl IpcListener {
             ListenerInner::Pipe {
                 name,
                 security,
-                next,
+                parked,
             } => {
-                if next.is_none() {
-                    // The previous accept failed to pre-create an instance (e.g. a transient
-                    // resource error); retry here rather than being wedged forever.
-                    *next = Some(pipe_instance(name, security, false)?);
+                // A previous accept may have failed to create replacements (a transient resource
+                // error); retry here rather than listening on fewer instances forever.
+                top_up(name, security, parked);
+                if parked.is_empty() {
+                    // Surface the creation error instead of waiting on nothing.
+                    parked.push(pipe_instance(name, security, false)?);
                 }
-                // The instance stays owned by the listener across the await. A client's CreateFile
-                // can land on it before the server has accepted it, and `serve` polls this future
-                // inside a select, so holding the instance in a local would let a cancelled accept
-                // close a pipe the client is already holding: its first read then fails with
-                // ERROR_NO_DATA. `NamedPipeServer::connect` is itself cancel safe, so a later
-                // accept picks the same waiting client up.
-                let connected = match next.as_ref() {
-                    Some(parked) => parked.connect().await,
-                    None => return Err(io::Error::other("named pipe listener lost its instance")),
+                // Wait on every parked instance at once. The instances stay in `parked`, owned by
+                // the listener, for the whole await; only the borrowed `connect` futures live in
+                // this call. A client's CreateFile can land on an instance before the server has
+                // accepted it, and `serve` polls this future inside a select, so an instance held
+                // in a local would be closed by a cancelled accept while a client already holds
+                // it, and that client's first read would fail with ERROR_NO_DATA.
+                // `NamedPipeServer::connect` is itself cancel safe, so dropping these futures
+                // loses nothing: a later accept picks the same waiting client up.
+                let (index, connected) = {
+                    type Wait<'a> =
+                        Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>;
+                    let mut waits: Vec<Wait<'_>> = parked
+                        .iter()
+                        .map(|instance| Box::pin(instance.connect()) as Wait<'_>)
+                        .collect();
+                    std::future::poll_fn(|cx| {
+                        for (index, wait) in waits.iter_mut().enumerate() {
+                            if let Poll::Ready(result) = wait.as_mut().poll(cx) {
+                                return Poll::Ready((index, result));
+                            }
+                        }
+                        Poll::Pending
+                    })
+                    .await
                 };
-                if let Err(error) = connected {
-                    // A broken instance must not be handed to the next accept.
-                    *next = None;
-                    return Err(error);
-                }
-                let replacement = pipe_instance(name, security, false).ok();
-                let Some(server) = std::mem::replace(next, replacement) else {
-                    return Err(io::Error::other("named pipe listener lost its instance"));
-                };
-                Ok(IpcStream::PipeServer(server))
+                // No await between the wait resolving and the hand-off, so this cannot be
+                // cancelled with the instance in limbo.
+                let server = parked.swap_remove(index);
+                // Listen again before returning, so the set is full while the caller is busy.
+                top_up(name, security, parked);
+                // A broken instance is dropped here, never handed to the next accept.
+                connected.map(|()| IpcStream::PipeServer(server))
             }
         }
     }
 }
 
-/// Connects to local IPC, briefly retrying Windows pipe-busy races while returning other errors to
-/// the caller.
+/// Connects to local IPC, retrying a busy Windows pipe for up to [`PIPE_BUSY_CEILING`] while
+/// returning other errors to the caller at once. A busy error that outlasts the ceiling is
+/// returned as is, so callers can tell it from an absent endpoint with [`endpoint_is_busy`].
 pub async fn connect(endpoint: &Endpoint) -> io::Result<IpcStream> {
     match endpoint {
         #[cfg(unix)]
@@ -215,16 +287,12 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<IpcStream> {
         #[cfg(windows)]
         Endpoint::Pipe(name) => {
             use tokio::net::windows::named_pipe::ClientOptions;
-            const ERROR_PIPE_BUSY: i32 = 231;
             let mut delay = std::time::Duration::from_millis(10);
             let mut waited = std::time::Duration::ZERO;
-            const BUSY_CEILING: std::time::Duration = std::time::Duration::from_secs(2);
             loop {
                 match ClientOptions::new().open(name) {
                     Ok(client) => return Ok(IpcStream::PipeClient(client)),
-                    Err(e)
-                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && waited < BUSY_CEILING =>
-                    {
+                    Err(e) if endpoint_is_busy(&e) && waited < PIPE_BUSY_CEILING => {
                         tokio::time::sleep(delay).await;
                         waited += delay;
                         delay = (delay * 2).min(std::time::Duration::from_millis(100));
@@ -414,6 +482,47 @@ mod tests {
             Err(e) => assert_eq!(e.kind(), io::ErrorKind::AddrInUse),
             Ok(_) => panic!("expected AddrInUse, got a second listener on the same socket"),
         }
+    }
+
+    /// Several clients arriving before the server gets back to its accept loop must all get
+    /// in. On Windows this is the parked-instance set; on unix the kernel queue already does it.
+    #[tokio::test]
+    async fn a_burst_of_clients_connects_before_any_is_accepted() {
+        let ep = test_endpoint("burst");
+        let mut listener = listen(&ep).await.unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(connect(&ep).await.unwrap());
+        }
+        for (i, client) in clients.iter_mut().enumerate() {
+            write_frame(client, &[b'a' + i as u8]).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let mut server = listener.accept().await.unwrap();
+            seen.push(read_frame(&mut server).await.unwrap().expect("frame")[0]);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, b"abc");
+    }
+
+    #[test]
+    fn only_a_busy_endpoint_reads_as_busy() {
+        assert!(!endpoint_is_busy(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(!endpoint_is_busy(&io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )));
+        assert!(!endpoint_is_busy(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        #[cfg(windows)]
+        assert!(endpoint_is_busy(&io::Error::from_raw_os_error(
+            WINDOWS_ERROR_PIPE_BUSY
+        )));
+        #[cfg(not(windows))]
+        assert!(endpoint_is_busy(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
     }
 
     /// The in-memory pair used by unit tests behaves like a connected socket.
