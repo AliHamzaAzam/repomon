@@ -357,6 +357,131 @@ describe("terminal workspace tab strip ordering and rename", () => {
   });
 });
 
+describe("panes survive what used to unmount them", () => {
+  // The pane is a lazy chunk; resolve it once so the waits below measure the workspace, not the import.
+  beforeAll(async () => { await import("./TerminalPane"); }, 30_000);
+
+  const paneWrapper = (label: string) =>
+    [...document.querySelectorAll<HTMLElement>(".terminal-layout > div")]
+      .find((element) => element.querySelector("section")?.getAttribute("aria-label") === label);
+
+  it("keeps the same pane mounted through a snapshot that left its window out", async () => {
+    const first = session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" });
+    const second = session({ id: 2, agent: "claude-code", tmux_window: "lane-10-2", session_id: "s2" });
+    const { fleet, workspace, setSessions, dispose } = await mountedWorkspace([first, second]);
+    workspace.chooseLayout("grid");
+    workspace.setActiveWindow("lane-10-2");
+
+    await waitFor(() => expect(paneWrapper("claude-code 2")).toBeTruthy());
+    const pane = paneWrapper("claude-code 2")!;
+    const section = pane.querySelector("section");
+    const target = workspace.targets().find((item) => item.window === "lane-10-2");
+
+    // One snapshot omits the window: a busy host, a late probe.
+    setSessions([first]);
+    await fleet.refresh();
+    expect(workspace.targets().find((item) => item.window === "lane-10-2")).toBe(target);
+    expect(paneWrapper("claude-code 2")).toBe(pane);
+    expect(pane.isConnected).toBe(true);
+    expect(pane.classList.contains("warm-terminal-hidden")).toBe(false);
+    expect(workspace.activeWindow()).toBe("lane-10-2");
+    expect(screen.getAllByText("claude-code 2").length).toBeGreaterThan(0);
+
+    setSessions([first, second]);
+    await fleet.refresh();
+    expect(paneWrapper("claude-code 2")).toBe(pane);
+    // The pane itself, not a remount of it: its terminal, scrollback and draft are the same.
+    expect(pane.querySelector("section")).toBe(section);
+    expect(workspace.activeWindow()).toBe("lane-10-2");
+    dispose();
+  });
+
+  it("removes the pane at once when the operator stopped the agent", async () => {
+    const first = session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" });
+    const second = session({ id: 2, agent: "claude-code", tmux_window: "lane-10-2", session_id: "s2" });
+    const { fleet, workspace, setSessions, dispose } = await mountedWorkspace([first, second]);
+    workspace.chooseLayout("grid");
+    await waitFor(() => expect(paneWrapper("claude-code 2")).toBeTruthy());
+
+    fleet.forget({ window: "lane-10-2" });
+    setSessions([first]);
+    await fleet.refresh();
+    expect(paneWrapper("claude-code 2")).toBeUndefined();
+    expect(workspace.targets().map((item) => item.window)).toEqual(["lane-10-1"]);
+    dispose();
+  });
+
+  it("keeps warm panes mounted while a lane with nothing to show is selected", async () => {
+    const busy = lane([session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" })]);
+    const empty: Lane = {
+      ...lane([]),
+      id: 30,
+      worktree: { ...busy.worktree, id: 3, name: "quiet", branch: "quiet", path: "/code/repomon-quiet", is_main: false },
+    };
+    const source: FleetSource = {
+      load: () => Promise.resolve({ repos: [busy.repo], lanes: [busy, empty], usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: "activity" }),
+      refreshUsage: () => Promise.resolve(),
+      subscribe: () => Promise.resolve(() => undefined),
+    };
+    const actions = { spawn: vi.fn(), stopAgent: vi.fn(), adoptAgent: vi.fn(), rename: vi.fn(), setAgentTabOrder: vi.fn() };
+    const { fleet, dispose } = await createRoot(async (dispose) => {
+      const fleet = createFleetStore(source);
+      const workspace = createWorkspaceStore(fleet);
+      fleet.start();
+      await waitFor(() => expect(fleet.synced()).toBe(true));
+      fleet.setSelectedLaneId(10);
+      render(() => <TerminalWorkspace fleet={fleet} actions={actions as never} workspace={workspace} />);
+      return { fleet, dispose };
+    });
+
+    await waitFor(() => expect(paneWrapper("codex 1")).toBeTruthy());
+    const pane = paneWrapper("codex 1")!;
+    const section = pane.querySelector("section");
+    expect(screen.queryByTestId("workspace-empty-state")).toBeNull();
+
+    fleet.setSelectedLaneId(30);
+    await waitFor(() => expect(screen.getByTestId("workspace-empty-state")).toBeInTheDocument());
+    expect(screen.getByText("Spawn agent")).toBeInTheDocument();
+    // Still mounted, only hidden: the empty state covers the pane layer instead of replacing it.
+    expect(paneWrapper("codex 1")).toBe(pane);
+    expect(pane.isConnected).toBe(true);
+    expect(pane.classList.contains("warm-terminal-hidden")).toBe(true);
+    expect(document.querySelector(".terminal-layout")?.getAttribute("aria-hidden")).toBe("true");
+
+    fleet.setSelectedLaneId(10);
+    await waitFor(() => expect(screen.queryByTestId("workspace-empty-state")).toBeNull());
+    expect(paneWrapper("codex 1")).toBe(pane);
+    expect(pane.querySelector("section")).toBe(section);
+    expect(pane.classList.contains("warm-terminal-hidden")).toBe(false);
+    dispose();
+  });
+
+  it("does not open terminals for panes never looked at while nothing is on screen", async () => {
+    // A workspace that starts under the home screen: nothing has been visited yet.
+    const only = lane([session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" })]);
+    const source: FleetSource = {
+      load: () => Promise.resolve({ repos: [only.repo], lanes: [only], usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: "activity" }),
+      refreshUsage: () => Promise.resolve(),
+      subscribe: () => Promise.resolve(() => undefined),
+    };
+    const { fleet, dispose } = await createRoot(async (dispose) => {
+      const fleet = createFleetStore(source);
+      const workspace = createWorkspaceStore(fleet);
+      fleet.start();
+      await waitFor(() => expect(fleet.synced()).toBe(true));
+      fleet.selectHome();
+      render(() => <TerminalWorkspace fleet={fleet} actions={{} as never} workspace={workspace} />);
+      return { fleet, dispose };
+    });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(document.querySelectorAll(".terminal-layout > div")).toHaveLength(0);
+
+    fleet.setSelectedLaneId(10);
+    await waitFor(() => expect(paneWrapper("codex 1")).toBeTruthy());
+    dispose();
+  });
+});
+
 describe("multitaskRowMinimumFromHeights", () => {
   const FALLBACK = 224;
 

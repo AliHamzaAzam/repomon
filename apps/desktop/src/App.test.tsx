@@ -123,6 +123,63 @@ describe("Repomon desktop shell", () => {
     expect(await screen.findByText("fleet sync failed")).toBeInTheDocument();
   });
 
+  it("keeps the terminal workspace and its panes mounted under the home screen", async () => {
+    // jsdom gaps the terminal pane hits while mounting.
+    Element.prototype.scrollIntoView = () => undefined;
+    HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElement.prototype.getContext;
+    const repo = { id: 1, path: "/code/repomon", name: "repomon", added_at: "2026-07-20T00:00:00Z", worktree_root_template: null, hidden: false, position: null, label: null, accent: null, description: null };
+    const fleetSource: FleetSource = {
+      load: async () => ({
+        repos: [repo],
+        lanes: [{
+          id: 10,
+          repo,
+          worktree: { id: 1, repo_id: 1, path: "/code/repomon", branch: "main", head: "abc", is_main: true, name: "main" },
+          state: { worktree_id: 1, head: "abc", branch: "main", upstream: null, ahead: 0, behind: 0, dirty: { staged: 0, unstaged: 0, untracked: 0 }, last_commit_at: null, last_change_at: null, locked: false, prunable: false },
+          agent_sessions: [{
+            id: 1, agent: "codex", repo_id: 1, worktree_id: 1, started_at: "2026-07-20T00:00:00Z", last_activity_at: "2026-07-20T00:00:00Z", ended_at: null,
+            manifest_path: "", tool_call_count: 0, title: "Ship", status: "running", external: false, session_id: "s1", resume_at: null, inferred: false,
+            tmux_window: "lane-10-1", last_message: null, pending_prompt: null, stale: false, config_dir: null, custom_label: null, generated_label: null,
+          }],
+          last_activity_at: "2026-07-20T00:00:00Z",
+          pinned: false,
+          role: null,
+        }],
+        usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: "activity",
+      }),
+      refreshUsage: async () => undefined,
+      subscribe: async () => () => undefined,
+    };
+    // The pane is a lazy chunk; resolve it up front so the waits below measure the app, not the import.
+    await import("./components/TerminalPane");
+    const { container } = render(() => <App connectionSource={sourceFor({
+      phase: "connected", endpoint: "/tmp/repomon.sock", message: null, hint: null, log_path: null, daemon: null,
+    })} fleetSource={fleetSource} />);
+    const bay = within(container).getByRole("main", { name: "Terminal bay" });
+    const pane = () => bay.querySelector<HTMLElement>(".terminal-layout > div");
+
+    await waitFor(() => expect(pane()?.querySelector("section")).toBeTruthy());
+    const mounted = pane()!;
+    const section = mounted.querySelector("section");
+    const workspaceLayer = mounted.closest(".absolute.inset-0") as HTMLElement;
+    expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(false);
+
+    const fleetNav = within(container).getByRole("navigation", { name: "Fleet" });
+    fireEvent.click(within(fleetNav).getByText("Home"));
+    await waitFor(() => expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(true));
+    // The home screen covers the workspace; it does not replace it.
+    expect(workspaceLayer.getAttribute("aria-hidden")).toBe("true");
+    expect(pane()).toBe(mounted);
+    expect(mounted.isConnected).toBe(true);
+    expect(bay.querySelector(".home-screen")).toBeTruthy();
+
+    fireEvent.click(within(fleetNav).getAllByText("main")[0]);
+    await waitFor(() => expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(false));
+    expect(pane()).toBe(mounted);
+    expect(mounted.querySelector("section")).toBe(section);
+    expect(bay.querySelector(".home-screen")).toBeNull();
+  }, 20_000);
+
   it("drives the Extensions panel from the keymap table, not a bare digit", async () => {
     // Scoped to this render's container: earlier tests in this file leave their DOM mounted
     // (no cleanup wired up), so an unscoped query would see every prior "Extensions" button too.
