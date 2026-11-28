@@ -106,7 +106,7 @@ export default function PanePicker(props: PanePickerProps) {
       <button
         ref={trigger}
         type="button"
-        class={`focus-ring flex h-6 items-center gap-1.5 rounded-md border px-2 font-mono text-[10px] uppercase tracking-wider transition-colors ${
+        class={`focus-ring flex h-6 items-center gap-1.5 rounded-md border px-2 text-[11px] font-medium transition-colors ${
           open() ? "border-signal/50 bg-signal/10 text-signal" : "border-line bg-raised/40 text-muted hover:bg-raised hover:text-foreground"
         }`}
         aria-haspopup="dialog"
@@ -124,7 +124,7 @@ export default function PanePicker(props: PanePickerProps) {
       >
         <IconGrid size={11} />
         <span>Panes</span>
-        <span class="rounded bg-background/70 px-1 text-[9px]">{props.selected.length}</span>
+        <span class="rounded bg-background/70 px-1 font-mono text-[10px]">{props.selected.length}</span>
       </button>
 
       <Show when={open()}>

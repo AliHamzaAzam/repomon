@@ -4,7 +4,7 @@ import { daemonCall } from "../ipc/rpc";
 import { markChatLatency } from "../ipc/chatLatency";
 import type { ActionsStore } from "../stores/actions";
 import type { EditorStore } from "../stores/editor";
-import type { FleetStore } from "../stores/fleet";
+import { agentStateIn, stateIndicator, type FleetStore } from "../stores/fleet";
 import type { WorkspaceLayout, WorkspaceStore } from "../stores/workspace";
 import { notifyLayoutChanged } from "../stores/uiSettings";
 import Select from "./controls/Select";
@@ -231,6 +231,23 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
     return stableVisibleTargets(all, active.window, eff);
   });
 
+  // Split always has two cells and the grid is two columns wide, so one pane in a split, or an
+  // odd number in a grid, leaves a cell empty.
+  const emptySlot = createMemo(() => {
+    if (multitasking()) return false;
+    const count = visibleTargets().length;
+    if (count === 0) return false;
+    const eff = effectiveLayout();
+    return (eff === "split" && count === 1) || (eff === "grid" && count % 2 === 1);
+  });
+
+  /// The state of the agent behind a tab, in the same words and tones as the sidebar.
+  const tabState = (target: PaneTarget) => {
+    const lane = props.fleet.selectedLane();
+    const session = lane?.agent_sessions.find((item) => item.tmux_window === target.window);
+    return lane && session ? stateIndicator(agentStateIn(lane, session)) : null;
+  };
+
   const multitaskRowMinimum = createMemo(() => multitaskRowMinimumFromHeights(
     MULTITASK_FALLBACK_ROW_HEIGHT_PX,
     paneMinimumHeights(),
@@ -456,6 +473,17 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
                     <span class="truncate flex-1 min-w-0">
                       {isTargetClosing(target) ? "Closing…" : labelOf(target)}
                     </span>
+                    {/* Which tab is waiting on you is the reason to switch tabs, so each agent
+                        tab carries its own state: a dot for the eye, the word for a tooltip and
+                        for assistive tech. Shells have no agent state. */}
+                    <Show when={!target.shell && !isTargetClosing(target) ? tabState(target) : null}>
+                      {(state) => (
+                        <span class="flex shrink-0 items-center" title={state().label}>
+                          <span class={`lane-pulse ${state().tone === "muted" ? "" : `is-${state().tone}`}`} aria-hidden="true" />
+                          <span class="sr-only">{state().label}</span>
+                        </span>
+                      )}
+                    </Show>
                   </button>
                   <Show when={target.shell}>
                     <button
@@ -611,10 +639,10 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
             ariaLabel="Layout mode"
             value={layout()}
             options={[
-              { value: "auto", label: "auto" },
-              { value: "focused", label: "focused" },
-              { value: "split", label: "split" },
-              { value: "grid", label: "grid" },
+              { value: "auto", label: "Auto" },
+              { value: "focused", label: "Focused" },
+              { value: "split", label: "Split" },
+              { value: "grid", label: "Grid" },
             ]}
             onChange={(val) => chooseLayout(val as WorkspaceLayout)}
           />
@@ -773,6 +801,41 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
             );
           }}
         </For>
+        {/* A split or a grid with an odd pane out leaves a cell with nothing in it. Say what the
+            cell is for and offer the two things that fill it, rather than showing bare grid. */}
+        <Show when={emptySlot() ? props.fleet.selectedLane() : null}>
+          {(lane) => (
+            <section class="terminal-empty-slot" style={{ order: 9999 }} aria-label="Empty pane" data-testid="workspace-empty-slot">
+              <div class="max-w-xs text-center">
+                <div class="mx-auto mb-3 flex size-8 items-center justify-center rounded-lg border border-line bg-raised text-muted">
+                  <IconTerminal size={15} />
+                </div>
+                <p class="text-xs font-semibold text-foreground">Nothing in this pane</p>
+                <p class="mt-1 text-[11px] leading-relaxed text-muted">
+                  Add a second agent or a shell to use the {effectiveLayout() === "grid" ? "grid" : "split"}.
+                </p>
+                <div class="mt-3 flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    class="focus-ring inline-flex h-7 items-center gap-1.5 rounded-lg border border-signal/40 bg-signal/10 px-3 text-xs font-medium text-signal transition-colors hover:bg-signal/20"
+                    onClick={() => props.actions.spawn(lane())}
+                  >
+                    <IconPlus size={12} />
+                    <span>Spawn agent</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="focus-ring inline-flex h-7 items-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-xs font-medium text-foreground transition-colors hover:bg-raised"
+                    onClick={() => void openShell()}
+                  >
+                    <IconTerminal size={12} />
+                    <span>Open shell</span>
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+        </Show>
       </div>
     </div>
   );

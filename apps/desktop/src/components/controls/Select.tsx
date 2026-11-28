@@ -147,12 +147,12 @@ export default function Select(props: SelectProps) {
           variant() === "frameless"
             ? `border-none bg-transparent ${
                 size() === "sm"
-                  ? "h-6 px-1 font-mono text-[10px] uppercase tracking-wider text-muted hover:text-foreground"
+                  ? "h-6 px-1 text-[11px] font-medium text-muted hover:text-foreground"
                   : "h-8 px-1.5 text-xs font-medium text-muted hover:text-foreground"
               }`
             : `rounded-lg border border-line bg-surface text-foreground hover:border-muted/50 focus:border-signal ${
                 size() === "sm"
-                  ? "h-7 px-2.5 font-mono text-[10px] uppercase tracking-wider text-muted hover:text-foreground"
+                  ? "h-7 px-2.5 text-[11px] font-medium text-muted hover:text-foreground"
                   : "h-8.5 px-3 text-xs font-medium"
               }`
         }`}
@@ -189,7 +189,7 @@ export default function Select(props: SelectProps) {
                     role="option"
                     aria-selected={isSelected()}
                     class={`flex cursor-pointer select-none items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 transition-colors ${
-                      size() === "sm" ? "font-mono text-[10px] uppercase tracking-wider" : "text-xs font-medium"
+                      size() === "sm" ? "text-[11px] font-medium" : "text-xs font-medium"
                     } ${
                       isHighlighted()
                         ? "bg-raised text-foreground shadow-xs"
