@@ -61,7 +61,22 @@ impl WatchEntry {
 
 /// Hands out a fresh generation to every new stream instance. Global and monotonic: uniqueness
 /// across all windows is all the EOF guard needs.
-static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+///
+/// The counter starts at the wall clock in milliseconds rather than at zero. A client that
+/// outlives a daemon restart still holds the generation of the stream it was reading, and a
+/// counter that restarted at zero would hand the replacement stream that same number, so the
+/// client could not tell the two apart. Milliseconds stay well inside what a JSON number
+/// carries exactly, and no run allocates a thousand generations a second.
+fn next_generation() -> u64 {
+    static NEXT: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| {
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        AtomicU64::new(millis)
+    })
+    .fetch_add(1, Ordering::Relaxed)
+}
 
 /// Remove one watcher and report whether the last reference was released; unknown connection IDs
 /// leave an active entry unchanged.
@@ -115,7 +130,7 @@ pub async fn watch(
         return Ok(entry.cursor());
     }
 
-    let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let generation = next_generation();
     let sequence = Arc::new(AtomicU64::new(0));
     let (stream, initial_grid) = {
         let backend = backend.clone();
@@ -359,7 +374,7 @@ async fn reopen(
             }
             Err(_) => continue,
         };
-        let next = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let next = next_generation();
         let sequence = Arc::new(AtomicU64::new(0));
         let entry = map
             .get_mut(window)
@@ -489,6 +504,17 @@ pub async fn sweep(backend: Arc<dyn SessionBackend>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generations_are_unique_and_do_not_restart_at_zero() {
+        let first = next_generation();
+        let second = next_generation();
+        assert!(second > first);
+        // Far above anything a previous daemon run could have counted up to from zero, and
+        // exactly representable as a JSON number.
+        assert!(first > 1_000_000_000_000);
+        assert!(second < (1u64 << 53));
+    }
 
     use repomon_core::agent::backend::{
         AttachCommand, ByteStream, CaptureOpts, OwnerState, ScrollEvent, SpawnSpec, WindowActivity,

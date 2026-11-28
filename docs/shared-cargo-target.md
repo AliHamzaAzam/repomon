@@ -101,6 +101,30 @@ du -sh ~/code/repomon-wt/*/target   # see what's reclaimable
 rm -rf ~/code/repomon-wt/<lane>/target
 ```
 
+## Known hazard: one lane can link another lane's code
+
+Sharing the directory is safe for concurrency (the build lock, decision 2), but not for
+correctness when two lanes hold different versions of the same workspace crate. Cargo names a
+workspace member's artifacts from its path relative to the workspace root, so every lane maps
+to the same artifact names, and it decides freshness from source modification times. If lane A
+edits `repomon-core` and builds, then lane B builds a crate that depends on `repomon-core`
+without having touched it, B's sources are older than A's artifact, the artifact looks fresh,
+and B links A's `repomon-core`. B's tests then pass or fail against code that is not in B's
+checkout. This was observed directly: a lane's daemon failed to type-check against a
+`has_named` signature that only existed in another lane.
+
+It bites exactly when several agents work on the same repo at once, which is the situation
+this setup exists for. Until it is addressed, treat a surprising build or test result in a
+shared-target lane as suspect and rebuild with a private directory before believing it
+(`CARGO_TARGET_DIR=target cargo test`, decision 4). Two ways to keep the disk savings without
+the hazard:
+
+- Give each lane its own target directory and share compilation through a content-addressed
+  cache instead (`RUSTC_WRAPPER=sccache`). Unchanged dependencies are still compiled once.
+- Keep per-lane target directories and build with `debug = 0` for the dev and test profiles
+  where backtrace symbols are not needed. That alone cut a full test build from about 19 GB to
+  a few GB in testing.
+
 ## Verifying it
 
 `scripts/test-shared-cargo-target.sh` exercises the mechanism end to end against throwaway
