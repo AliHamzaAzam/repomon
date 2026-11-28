@@ -327,6 +327,8 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
     setWorkspaceError(null);
     try {
       await daemonCall("terminal.close", { id: target.window });
+      // The operator closed it: the fleet must not hold the tab through its missing-entity grace.
+      props.fleet.forget?.({ window: target.window });
       await props.fleet.refresh();
     } catch (error) {
       props.workspace.unmarkClosing(target.window);

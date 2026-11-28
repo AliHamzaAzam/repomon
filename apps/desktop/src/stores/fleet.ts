@@ -1,6 +1,6 @@
 import { isForeground, startVisibilityPolling } from "./visibilityPolling";
 import { createMemo, createSignal } from "solid-js";
-import { createStore, reconcile } from "solid-js/store";
+import { createStore, reconcile, unwrap } from "solid-js/store";
 
 import type { AccountUsage, UsageRefreshResult, UsageRefreshed, AgentSession, Lane, Repo } from "../bindings";
 import type { UsageRefreshedReason } from "../bindings/UsageRefreshedReason";
@@ -14,12 +14,27 @@ const REFRESHED_REASONS: readonly UsageRefreshedReason[] = [
   "error",
 ];
 import { daemonCall, subscribeDaemon, type DaemonEvent } from "../ipc/rpc";
+import {
+  createRetentionState,
+  expectGone,
+  laneKey,
+  retainLanes,
+  retainTerminals,
+  windowKey,
+  type TerminalEntry,
+} from "./fleetRetention";
+
+export { isUnconfirmed, type TerminalEntry, type Unconfirmed } from "./fleetRetention";
 
 export interface FleetSnapshot {
   repos: Repo[];
   lanes: Lane[];
-  usage: AccountUsage[];
-  terminals: Array<{ lane_id: number; id: string }>;
+  /// Null when `usage.get` failed. The store keeps the last good reports rather than blanking
+  /// the rate-limits card on one slow call.
+  usage: AccountUsage[] | null;
+  /// Null when `terminal.list_all` failed. An empty list here would close every shell tab, so a
+  /// failure must stay distinguishable from "there are no shells".
+  terminals: Array<{ lane_id: number; id: string }> | null;
   /// Sidebar-affecting settings, read from the daemon rather than cached locally so a change made
   /// in the TUI shows up here without a restart. Null when the call failed; the store keeps the
   /// last good value in that case.
@@ -29,7 +44,8 @@ export interface FleetSnapshot {
   /// Resolved per-lane agent tab sort mode ("activity" | "manual"). Null when config.get failed.
   tabSortMode: string | null;
   /// Today's equivalent API cost from the usage ledger, for the sidebar's rate-limits card.
-  /// Optional: a source that does not read the ledger simply leaves the line off.
+  /// Omitted when it was not read this time (the call failed, or the source does not read the
+  /// ledger): the store then keeps the figure it has. Null says the ledger has no figure.
   costToday?: number | null;
 }
 
@@ -44,8 +60,8 @@ export const daemonFleetSource: FleetSource = {
     const [repos, lanes, usage, terminals, config, today] = await Promise.all([
       daemonCall("repo.list"),
       daemonCall("lane.list"),
-      daemonCall("usage.get").catch(() => []),
-      daemonCall("terminal.list_all").catch(() => []),
+      daemonCall("usage.get").catch(() => null),
+      daemonCall("terminal.list_all").catch(() => null),
       daemonCall("config.get").catch(() => null),
       daemonCall("usage.summary", { range: "today", group_by: "kind" }).catch(() => null),
     ]);
@@ -58,7 +74,7 @@ export const daemonFleetSource: FleetSource = {
       sortMode: config && typeof config.sort_mode === "string" ? config.sort_mode : null,
       tabSortMode:
         config && typeof config.tab_sort_mode === "string" ? config.tab_sort_mode : null,
-      costToday: today ? today.totals.cost_usd : null,
+      costToday: today ? today.totals.cost_usd : undefined,
     };
   },
   refreshUsage: async () => {
@@ -422,7 +438,10 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   const repos = () => repoStore;
   const lanes = () => laneStore;
   const [usage, setUsage] = createSignal<AccountUsage[]>([]);
-  const [terminals, setTerminals] = createSignal<Array<{ lane_id: number; id: string }>>([]);
+  const [terminals, setTerminals] = createSignal<TerminalEntry[]>([]);
+  // Which lanes, agent windows and shells the latest snapshots omitted, and which removals are
+  // already known to be real. See fleetRetention.ts for the rule.
+  const retention = createRetentionState();
   const [selectedLaneId, setSelectedLaneIdRaw] = createSignal<number | null>(null);
   // Whether the operator explicitly asked for the home screen, as opposed to no lane being
   // selected yet. Without this, the auto-select fallback below would pull the operator back
@@ -532,11 +551,19 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     try {
       const snapshot = await source.load();
       if (!active || token !== loadToken) return;
+      const now = Date.now();
+      // Hold what one snapshot merely failed to mention. Everything below, the selection
+      // fallback included, works from the merged list so a brief gap moves nothing.
+      const lanes = retainLanes(unwrap(laneStore), snapshot.lanes, retention, now);
       setRepoStore(reconcile(snapshot.repos, { key: "id" }));
-      setLaneStore(reconcile(withSessionKeys(snapshot.lanes), { key: "id" }));
-      setUsage(snapshot.usage);
-      setCostToday(snapshot.costToday ?? null);
-      setTerminals(snapshot.terminals);
+      setLaneStore(reconcile(withSessionKeys(lanes), { key: "id" }));
+      // A failed optional call keeps the previous value: blanking the shell list on one timeout
+      // would close every shell pane.
+      if (snapshot.usage !== null) setUsage(snapshot.usage);
+      if (snapshot.costToday !== undefined) setCostToday(snapshot.costToday);
+      if (snapshot.terminals !== null) {
+        setTerminals(retainTerminals(terminals(), snapshot.terminals, retention, now));
+      }
       if (snapshot.sortMode !== null && isRepoSortMode(snapshot.sortMode)) {
         setSortMode(snapshot.sortMode);
       } else if (snapshot.sortReposByActivity !== null) {
@@ -550,7 +577,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       const current = selectedLaneId();
       // Never auto-select into a repo the user hid, and drop the selection if the repo it lives
       // in was just hidden.
-      const selectable = snapshot.lanes.filter((lane) => !lane.repo.hidden);
+      const selectable = lanes.filter((lane) => !lane.repo.hidden);
       if (!homeSelected() && (current === null || !selectable.some((lane) => lane.id === current))) {
         // The repomind home is selectable (the pinned row selects it) but never the default:
         // landing there on first sync would leave every repo group unhighlighted.
@@ -561,6 +588,42 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       if (active && token === loadToken) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       if (active && token === loadToken) setLoading(false);
+    }
+  }
+
+  /// Tell the store a removal is real, so the next snapshot that omits it drops it at once
+  /// instead of holding it through the grace period. Called by the actions that delete a lane,
+  /// stop an agent, close a shell or remove a repo, and by the daemon's own removal events.
+  /// Naming something that then stays present is harmless: the mark simply expires.
+  function forget(target: { laneId?: number; repoId?: number; window?: string }) {
+    const keys: string[] = [];
+    if (target.window !== undefined) keys.push(windowKey(target.window));
+    if (target.laneId !== undefined) keys.push(laneKey(target.laneId));
+    if (target.laneId !== undefined || target.repoId !== undefined) {
+      for (const lane of unwrap(laneStore)) {
+        if (lane.id !== target.laneId && lane.repo.id !== target.repoId) continue;
+        keys.push(laneKey(lane.id));
+        for (const session of lane.agent_sessions) {
+          if (session.tmux_window) keys.push(windowKey(session.tmux_window));
+        }
+        for (const terminal of terminals()) {
+          if (terminal.lane_id === lane.id) keys.push(windowKey(terminal.id));
+        }
+      }
+    }
+    expectGone(retention, keys, Date.now());
+  }
+
+  /// The daemon's own word that something is gone. `event.agent.stream_closed` is only sent once
+  /// the daemon has failed to reopen the window's byte stream, so it is as good as a local stop.
+  function noteRemovalEvent(event: DaemonEvent) {
+    const params = (event.params ?? {}) as { window?: unknown; lane_id?: unknown; repo_id?: unknown };
+    if (event.method === "event.agent.stream_closed" && typeof params.window === "string") {
+      forget({ window: params.window });
+    } else if (event.method === "event.lane.deleted" && typeof params.lane_id === "number") {
+      forget({ laneId: params.lane_id });
+    } else if (event.method === "event.repo.removed" && typeof params.repo_id === "number") {
+      forget({ repoId: params.repo_id });
     }
   }
 
@@ -589,6 +652,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     // starved every other mounted pane, terminals included. The 1.2s heartbeat poll still picks
     // up whatever this misses (headline, last_activity_at).
     if (["event.agent.bytes", "event.agent.output", "event.agent.grid", "event.agent.transcript"].includes(event.method)) return;
+    noteRemovalEvent(event);
     if (event.method === "event.usage.refreshed") {
       const result = event.params as UsageRefreshed | undefined;
       if (result && Number.isFinite(result.request_id) && Array.isArray(result.snapshot)
@@ -725,6 +789,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     visibleLanes,
     counts,
     refresh,
+    forget,
     refreshUsage,
     start,
     stop,

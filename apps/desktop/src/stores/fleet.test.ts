@@ -1,6 +1,8 @@
 import { createRoot } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 
+import { RETAIN_MIN_MS } from "./fleetRetention";
+
 import type { AccountUsage, AgentSession, Lane, Repo, UsageRefreshResult } from "../bindings";
 import {
   agentState,
@@ -9,6 +11,7 @@ import {
   createFleetStore,
   fleetCounts,
   isControllerRepo,
+  isUnconfirmed,
   laneIndicator,
   laneIndicatorTitle,
   matchesLane,
@@ -783,5 +786,148 @@ describe("daemon event fan-out", () => {
       await vi.advanceTimersByTimeAsync(200);
       expect(load.mock.calls.length).toBe(before + 1);
     } finally { view.fleet.stop(); view.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); }
+  });
+});
+
+describe("holding what one snapshot left out", () => {
+  const project = repo(1, "repomon");
+  type Snapshot = Awaited<ReturnType<FleetSource["load"]>>;
+
+  /// A store over a snapshot the test rewrites between loads.
+  function harness(initial: Partial<Snapshot>) {
+    let snapshot: Snapshot = { repos: [project], lanes: [], usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: null, ...initial };
+    let event!: Parameters<FleetSource["subscribe"]>[0];
+    const source: FleetSource = {
+      load: async () => ({ ...snapshot, lanes: snapshot.lanes.map((item) => ({ ...item, agent_sessions: item.agent_sessions.map((s) => ({ ...s })) })) }),
+      refreshUsage: async () => {},
+      subscribe: async (next) => { event = next; return () => {}; },
+    };
+    const view = createRoot((dispose) => {
+      const fleet = createFleetStore(source);
+      fleet.start();
+      return { fleet, teardown: () => { fleet.stop(); dispose(); } };
+    });
+    return { ...view, set: (next: Partial<Snapshot>) => { snapshot = { ...snapshot, ...next }; }, emit: (method: `event.${string}`, params: unknown) => event({ jsonrpc: "2.0", method, params }) };
+  }
+
+  const first = () => lane({ id: 10, repo: project, agent_sessions: [agent({ tmux_window: "lane-10", session_id: "a" })] });
+  const second = () => lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" }), agent({ tmux_window: "lane-20-2", session_id: "c" })] });
+
+  it("keeps a lane the daemon left out of one snapshot, selection and row identity included", async () => {
+    const h = harness({ lanes: [first(), second()] });
+    try {
+      await h.fleet.refresh();
+      h.fleet.setSelectedLaneId(20);
+      const row = h.fleet.lanes().find((item) => item.id === 20);
+
+      h.set({ lanes: [first()] });
+      await h.fleet.refresh();
+      const held = h.fleet.lanes().find((item) => item.id === 20);
+      // The same store row, so nothing keyed on it (sidebar row, pane targets) is rebuilt.
+      expect(held).toBe(row);
+      expect(isUnconfirmed(held)).toBe(true);
+      expect(held?.agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20", "lane-20-2"]);
+      expect(h.fleet.selectedLaneId()).toBe(20);
+      expect(h.fleet.lanes().map((item) => item.id)).toEqual([10, 20]);
+
+      h.set({ lanes: [first(), second()] });
+      await h.fleet.refresh();
+      const back = h.fleet.lanes().find((item) => item.id === 20);
+      expect(back).toBe(row);
+      expect(isUnconfirmed(back)).toBe(false);
+      expect(back?.agent_sessions.some(isUnconfirmed)).toBe(false);
+      expect(h.fleet.selectedLaneId()).toBe(20);
+    } finally { h.teardown(); }
+  });
+
+  it("keeps an agent window its lane stopped listing, then lets it go once the absence is believable", async () => {
+    vi.useFakeTimers();
+    const h = harness({ lanes: [second()] });
+    try {
+      await h.fleet.refresh();
+      const session = h.fleet.lanes()[0].agent_sessions[1];
+      const onlyFirst = lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" })] });
+
+      h.set({ lanes: [onlyFirst] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes()[0].agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20", "lane-20-2"]);
+      expect(h.fleet.lanes()[0].agent_sessions[1]).toBe(session);
+      expect(isUnconfirmed(h.fleet.lanes()[0].agent_sessions[1])).toBe(true);
+      expect(isUnconfirmed(h.fleet.lanes()[0].agent_sessions[0])).toBe(false);
+
+      // Still held after several quick snapshots: a count alone is not enough.
+      for (let i = 0; i < 5; i += 1) await h.fleet.refresh();
+      expect(h.fleet.lanes()[0].agent_sessions).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(RETAIN_MIN_MS);
+      await h.fleet.refresh();
+      expect(h.fleet.lanes()[0].agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20"]);
+    } finally { h.teardown(); vi.useRealTimers(); }
+  });
+
+  it("removes a lane at once when the client asked for the removal", async () => {
+    const h = harness({ lanes: [first(), second()] });
+    try {
+      await h.fleet.refresh();
+      h.fleet.setSelectedLaneId(20);
+      h.fleet.forget({ laneId: 20 });
+      h.set({ lanes: [first()] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes().map((item) => item.id)).toEqual([10]);
+      expect(h.fleet.selectedLaneId()).toBe(10);
+    } finally { h.teardown(); }
+  });
+
+  it("removes an agent window at once when the operator stopped it, and a lane the daemon announced deleted", async () => {
+    const h = harness({ lanes: [first(), second()] });
+    try {
+      await h.fleet.refresh();
+      h.fleet.forget({ window: "lane-20-2" });
+      h.set({ lanes: [first(), lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" })] })] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes()[1].agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20"]);
+
+      h.emit("event.lane.deleted", { lane_id: 10 });
+      h.set({ lanes: [lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" })] })] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes().map((item) => item.id)).toEqual([20]);
+    } finally { h.teardown(); }
+  });
+
+  it("keeps shells through one listing that left them out and drops a closed one at once", async () => {
+    const h = harness({ lanes: [first()], terminals: [{ lane_id: 10, id: "term-10-1" }, { lane_id: 10, id: "term-10-2" }] });
+    try {
+      await h.fleet.refresh();
+      h.set({ terminals: [] });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().map((item) => item.id)).toEqual(["term-10-1", "term-10-2"]);
+      expect(h.fleet.terminals().every(isUnconfirmed)).toBe(true);
+
+      h.fleet.forget({ window: "term-10-1" });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().map((item) => item.id)).toEqual(["term-10-2"]);
+
+      h.set({ terminals: [{ lane_id: 10, id: "term-10-2" }] });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().some(isUnconfirmed)).toBe(false);
+    } finally { h.teardown(); }
+  });
+
+  it("keeps the last shells, usage and cost when their optional calls fail", async () => {
+    const usage: AccountUsage[] = [{ key: "default", label: "main", age_secs: 5, report: { windows: [] } }];
+    const h = harness({ lanes: [first()], terminals: [{ lane_id: 10, id: "term-10-1" }], usage, costToday: 4.5 });
+    try {
+      await h.fleet.refresh();
+      expect(h.fleet.costToday()).toBe(4.5);
+
+      // What daemonFleetSource reports when usage.get, terminal.list_all and usage.summary fail.
+      h.set({ terminals: null, usage: null, costToday: undefined });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().map((item) => item.id)).toEqual(["term-10-1"]);
+      expect(h.fleet.terminals().some(isUnconfirmed)).toBe(false);
+      expect(h.fleet.usage()).toEqual(usage);
+      expect(h.fleet.costToday()).toBe(4.5);
+      expect(h.fleet.error()).toBeNull();
+    } finally { h.teardown(); }
   });
 });

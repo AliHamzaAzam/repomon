@@ -1,7 +1,7 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 
 import type { AccountUsage, AgentSession, Lane, Repo } from "../bindings";
-import { fleetCounts, laneIndicator, laneIndicatorTitle, type FleetStore } from "../stores/fleet";
+import { fleetCounts, isUnconfirmed, laneIndicator, laneIndicatorTitle, type FleetStore } from "../stores/fleet";
 import type { ActionsStore } from "../stores/actions";
 import type { RepomindStore } from "../stores/repomind";
 import type { WorkspaceStore } from "../stores/workspace";
@@ -98,6 +98,9 @@ export function shortUsageWindow(name: string): string {
   return name.replace(/ (Quota|Limit)$/, "");
 }
 
+const UNCONFIRMED_TITLE =
+  "Waiting for the daemon to confirm this lane. Its latest update left out this lane or one of its agents, so the last known state is shown.";
+
 function LaneRow(props: {
   lane: Lane;
   selected: boolean;
@@ -135,6 +138,9 @@ function LaneRow(props: {
   const branchName = () => props.lane.worktree.branch ?? "detached";
   const dirty = () => dirtyCount(props.lane);
   const sessionCount = () => props.lane.agent_sessions.length;
+  // The fleet store holds a lane or agent the latest daemon update left out, until the absence is
+  // believable. Say so rather than presenting last-known state as current.
+  const unconfirmed = () => isUnconfirmed(props.lane) || props.lane.agent_sessions.some(isUnconfirmed);
 
   /// One change cell per row, so the numbers line up down a single column instead of moving
   /// with each row's content. Uncommitted work outranks divergence for the glyph; the tooltip
@@ -213,6 +219,8 @@ function LaneRow(props: {
             ref={rowRef}
             type="button"
             class={`group/lane-row fleet-row is-stacked focus-ring ${props.selected ? "is-selected" : ""}`}
+            data-stale={unconfirmed() ? "true" : undefined}
+            title={unconfirmed() ? UNCONFIRMED_TITLE : undefined}
             onClick={onClick}
             onMouseEnter={onRowMouseEnter}
             onMouseLeave={onRowMouseLeave}
@@ -361,7 +369,8 @@ function LaneRow(props: {
         role="button"
         tabIndex={0}
         aria-current={props.selected ? "true" : undefined}
-        title={`${title()} (${branchName()}). Minimized: this lane has no agent.`}
+        data-stale={unconfirmed() ? "true" : undefined}
+        title={unconfirmed() ? UNCONFIRMED_TITLE : `${title()} (${branchName()}). Minimized: this lane has no agent.`}
       >
         <div class="flex min-w-0 items-center gap-1.5">
           <button

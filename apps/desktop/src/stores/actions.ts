@@ -56,6 +56,8 @@ export function createActionsStore(fleet: FleetStore, workspace?: WorkspaceStore
       danger: true,
       onConfirm: async () => {
         await daemonCall("repo.remove", { repo_id: repo.id });
+        // A removal the operator asked for is real: skip the fleet's missing-entity grace.
+        fleet.forget?.({ repoId: repo.id });
         await fleet.refresh();
       },
     });
@@ -152,6 +154,7 @@ export function createActionsStore(fleet: FleetStore, workspace?: WorkspaceStore
       confirmLabel: "Merge",
       onConfirm: async () => {
         await daemonCall("lane.merge", { lane_id: lane.id });
+        fleet.forget?.({ laneId: lane.id });
         await fleet.refresh();
       },
     });
@@ -168,6 +171,7 @@ export function createActionsStore(fleet: FleetStore, workspace?: WorkspaceStore
       danger: true,
       onConfirm: async () => {
         await daemonCall("lane.delete", { lane_id: lane.id, also_delete_branch: false });
+        fleet.forget?.({ laneId: lane.id });
         await fleet.refresh();
       },
     });
@@ -185,6 +189,9 @@ export function createActionsStore(fleet: FleetStore, workspace?: WorkspaceStore
         if (window) workspace?.markClosing(window);
         try {
           await daemonCall("agent.stop", { lane_id: lane.id, window });
+          // A stop the operator asked for is real: skip the fleet's missing-entity grace. With
+          // no window named the daemon stops the lane's default one.
+          fleet.forget?.({ window: window ?? `lane-${lane.id}` });
           await fleet.refresh();
         } catch (cause) {
           if (window) workspace?.unmarkClosing(window);
@@ -201,7 +208,15 @@ export function createActionsStore(fleet: FleetStore, workspace?: WorkspaceStore
     setError(null);
     try {
       if (action === "start") await daemonCall("orchestrator.start", {});
-      else await daemonCall("orchestrator.stop");
+      else {
+        await daemonCall("orchestrator.stop");
+        // The controller's panes end with it: skip the fleet's missing-entity grace for them.
+        for (const lane of fleet.controllerLanes?.() ?? []) {
+          for (const session of lane.agent_sessions) {
+            if (session.tmux_window) fleet.forget?.({ window: session.tmux_window });
+          }
+        }
+      }
       await fleet.refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
