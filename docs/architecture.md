@@ -246,6 +246,9 @@ length-prefixed JSON with request/response ops (`hello`, `capture`, `cursor`, `s
   per-repo `git worktree list`, and per-window pending-prompt caches. A transcript write touches no
   worktree, so it never triggers a status walk.
 - The TUI renders cached state, so first paint doesn't wait on the daemon.
+- Session naming, the one place the daemon runs a model, is admission-controlled (`session_naming.rs`): a single
+  inference at a time on a two-thread low-priority pool, deferred while the one-minute load exceeds the core count,
+  with per-session backoff so a failure is never retried on the next fleet refresh.
 
 ### Measured (release, macOS, 3 fixture repos × 8 commits)
 

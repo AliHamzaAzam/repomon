@@ -143,6 +143,8 @@ export interface ConfigView {
   default_agent?: string | null;
   auto_continue: boolean;
   auto_continue_message: string;
+  /// Absent on a daemon that predates the switch, which always named sessions.
+  session_naming?: boolean;
   spawn_prompt: boolean;
   notify_enabled: boolean;
   notify_needs_you: boolean;

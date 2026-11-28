@@ -21,6 +21,7 @@ pub mod reap;
 pub mod remote;
 pub mod repomind;
 pub mod rpc;
+pub mod session_naming;
 pub mod socket;
 mod spawn_input;
 pub mod standing;
@@ -319,8 +320,9 @@ pub struct Ctx {
     /// Serializes store mutation and token-cache refresh so a concurrent pair cannot restore a
     /// revoked token from a stale snapshot.
     pub remote_mutate_lock: Mutex<()>,
-    /// In-flight local LLM session naming tasks, keyed by transcript session_id, to prevent duplicate background workers.
-    pub in_flight_naming: Arc<Mutex<HashSet<String>>>,
+    /// Admission control for local-model session naming: one inference at a time, no retry
+    /// storms, nothing while the machine is busy.
+    pub naming: Arc<session_naming::NamingGate>,
     /// Anti-thrashing latch for supervision injection: window -> (expectation fingerprint, when).
     pub inject_latch: Mutex<HashMap<String, (String, Instant)>>,
     /// Cached snapshot of active supervision policies across all enabled lanes.
@@ -485,7 +487,7 @@ impl Ctx {
             orchestrator_attention: Mutex::new(("none".to_string(), None)),
             remote_tokens: std::sync::RwLock::new(Vec::new()),
             remote_mutate_lock: Mutex::new(()),
-            in_flight_naming: Arc::new(Mutex::new(HashSet::new())),
+            naming: Arc::new(session_naming::NamingGate::default()),
             inject_latch: Mutex::new(HashMap::new()),
             supervision: RwLock::new(supervision::PolicySnapshot::default()),
             mail_delivery: Notify::new(),

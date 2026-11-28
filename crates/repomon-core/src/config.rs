@@ -95,6 +95,11 @@ pub struct Config {
     pub auto_continue: bool,
     /// What to type when auto-continuing a rate-limited agent (sent with Enter).
     pub auto_continue_message: String,
+    /// Name new agent sessions from their first prompt with a small model that runs locally.
+    /// The model is downloaded once (about 400 MB) and each naming is a short burst of CPU, run
+    /// one at a time on two low-priority threads and deferred while the machine is busy. Turn it
+    /// off to skip both the download and the inference; sessions then keep their default titles.
+    pub session_naming: bool,
     /// Prompt (with a quick agent picker) every time you spawn an agent on a lane (`e`). When
     /// off, `e` spawns the configured default agent immediately.
     pub spawn_prompt: bool,
@@ -218,6 +223,7 @@ impl Default for Config {
             agent_status_rows: HashMap::new(),
             auto_continue: true,
             auto_continue_message: "continue".to_string(),
+            session_naming: true,
             spawn_prompt: true,
             notify_enabled: true,
             notify_needs_you: true,
