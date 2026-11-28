@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DaemonRpcError, RPC_NOT_CONNECTED, RPC_TIMED_OUT } from "./rpc";
 import {
+  TERMINAL_TRACE_KEY,
   asTransportError,
   classifyInputFailure,
   createInputCoalescer,
@@ -10,8 +11,10 @@ import {
   decodeTerminalChannelFrame,
   isTerminalFindChord,
   isTerminalReleaseChord,
+  recordTrace,
   takeWheelBatch,
   terminalPointerCell,
+  terminalTraceEnabled,
   terminalWatchRetryDelay,
   translateKeyboardKey,
   watchTerminal,
@@ -201,6 +204,31 @@ describe("terminalWatchRetryDelay", () => {
     const delays = Array.from({ length: 10 }, (_, attempt) => terminalWatchRetryDelay(attempt));
     expect(delays).toEqual([0, 300, 900, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
     expect(terminalWatchRetryDelay(10_000)).toBe(30_000);
+  });
+});
+
+describe("terminal trace", () => {
+  it("is off unless asked for, so the hot path builds no previews", () => {
+    expect(terminalTraceEnabled()).toBe(false);
+    recordTrace("XTERM_DIRECT_WRITE", "lane-1", Uint8Array.of(27, 91, 72));
+    expect(window.__REPOMON_TERM_TRACE__).toBeUndefined();
+  });
+
+  it("records when the flag was set before the app started", async () => {
+    window.localStorage.setItem(TERMINAL_TRACE_KEY, "1");
+    vi.resetModules();
+    try {
+      const traced = await import("./term");
+      expect(traced.terminalTraceEnabled()).toBe(true);
+      traced.recordTrace("XTERM_DIRECT_WRITE", "lane-1", Uint8Array.of(27, 91, 72, 65));
+      expect(window.__REPOMON_TERM_TRACE__).toEqual([
+        expect.objectContaining({ type: "XTERM_DIRECT_WRITE", window: "lane-1", len: 4, preview: "\\e[HA" }),
+      ]);
+    } finally {
+      window.localStorage.removeItem(TERMINAL_TRACE_KEY);
+      delete window.__REPOMON_TERM_TRACE__;
+      vi.resetModules();
+    }
   });
 });
 

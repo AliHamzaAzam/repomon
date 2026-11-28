@@ -15,6 +15,7 @@ import {
   recordTrace,
   takeWheelBatch,
   terminalPointerCell,
+  terminalTraceEnabled,
   terminalWatchRetryDelay,
   translateKeyboardKey,
   watchTerminal,
@@ -100,6 +101,9 @@ const VISIBLE_LAYOUT_RETRY_FRAMES = 30;
 // nothing for that long reads as frozen. Grid changes also arrive in the stream, in order with
 // the bytes around them, so painting at the current grid after a short wait is safe.
 export const SYNC_WRITE_HOLD_MS = 250;
+
+// Read once: the trace is a debugging aid and must cost nothing per chunk when it is off.
+const traceOn = terminalTraceEnabled();
 
 function terminalTheme(element: HTMLElement, appearance?: TerminalAppearance) {
   // The theme vars hold modern color syntax (space-separated hsl()) that xterm's color
@@ -630,10 +634,10 @@ export default function TerminalPane(props: TerminalPaneProps) {
           setInputState("ok");
         }
         if (holdingWrites) {
-          recordTrace("BUFFERED_WRITE", props.window, bytes);
+          if (traceOn) recordTrace("BUFFERED_WRITE", props.window, bytes);
           heldFrames.push(bytes);
         } else {
-          recordTrace("XTERM_DIRECT_WRITE", props.window, bytes);
+          if (traceOn) recordTrace("XTERM_DIRECT_WRITE", props.window, bytes);
           terminal.write(bytes, followTailIfNeeded);
         }
       }
@@ -660,7 +664,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
         for (const frame of frames) {
           if (disposed || !terminal) return;
           if (typeof frame === "string" || frame instanceof Uint8Array) {
-            recordTrace("XTERM_FLUSHED_WRITE", props.window, frame);
+            if (traceOn) recordTrace("XTERM_FLUSHED_WRITE", props.window, frame);
             terminal.write(frame, followTailIfNeeded);
           } else {
             applyGrid(frame.cols, frame.rows);

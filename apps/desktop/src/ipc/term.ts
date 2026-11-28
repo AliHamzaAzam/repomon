@@ -135,8 +135,33 @@ declare global {
   }
 }
 
+/** localStorage key that turns the in-page terminal trace on for the next launch. */
+export const TERMINAL_TRACE_KEY = "repomon.terminal.trace";
+
+// The trace builds a preview string and keeps up to 4000 entries, for every chunk on the
+// terminal's hot path. It is a debugging aid, so it is off unless asked for, and the question is
+// asked once at startup rather than per chunk. To turn it on, set `localStorage["repomon.terminal.trace"] = "1"`
+// in the webview's devtools and reload, or define `window.__REPOMON_TERM_TRACE__ = []` before the
+// app's scripts run (an e2e init script, for instance).
+function readTraceFlag(): boolean {
+  if (typeof window === "undefined") return false;
+  if (Array.isArray(window.__REPOMON_TERM_TRACE__)) return true;
+  try {
+    return window.localStorage?.getItem(TERMINAL_TRACE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+const traceEnabled = readTraceFlag();
+
+/** Whether the in-page terminal trace is recording. Fixed for the life of the page. */
+export function terminalTraceEnabled(): boolean {
+  return traceEnabled;
+}
+
 export function recordTrace(type: string, windowName: string | undefined, bytes: Uint8Array | string) {
-  if (typeof window === "undefined") return;
+  if (!traceEnabled) return;
   if (!window.__REPOMON_TERM_TRACE__) window.__REPOMON_TERM_TRACE__ = [];
   const raw = typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;
   let preview = "";
@@ -235,10 +260,10 @@ export async function watchTerminal(
   channel.onmessage = (buffer) => {
     const frame = decodeTerminalChannelFrame(buffer);
     if (!frame) return;
-    if (frame.type === "bytes") {
-      recordTrace("CHANNEL_ONMESSAGE", target.window, frame.bytes);
-    } else if (frame.type === "grid") {
-      recordTrace("CHANNEL_GRID", target.window, `${frame.cols}x${frame.rows}`);
+    if (traceEnabled) {
+      if (frame.type === "bytes") recordTrace("CHANNEL_ONMESSAGE", target.window, frame.bytes);
+      else if (frame.type === "grid") recordTrace("CHANNEL_GRID", target.window, `${frame.cols}x${frame.rows}`);
+      else recordTrace("CHANNEL_STATE", target.window, frame.state);
     }
     gate.push(frame);
   };
