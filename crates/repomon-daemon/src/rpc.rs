@@ -177,6 +177,7 @@ fn config_json(cfg: &repomon_core::config::Config) -> Value {
         "agent_icons": cfg.agent_icons,
         "supervision": cfg.supervision,
     });
+    value["session_naming"] = json!(cfg.session_naming);
     value["agent_views"] = json!(cfg.agent_views);
     value["agent_status_rows"] = json!(cfg.agent_status_rows);
     value["message_hop_refresh_senders"] = json!(cfg.message_hop_refresh_senders);
@@ -939,6 +940,8 @@ struct ConfigSet {
     auto_continue: Option<bool>,
     #[serde(default)]
     auto_continue_message: Option<String>,
+    #[serde(default)]
+    session_naming: Option<bool>,
     #[serde(default)]
     default_agent: Option<String>,
     #[serde(default)]
@@ -3427,6 +3430,9 @@ pub async fn dispatch(
                 if let Some(m) = p.auto_continue_message {
                     cfg.auto_continue_message = m;
                 }
+                if let Some(b) = p.session_naming {
+                    cfg.session_naming = b;
+                }
                 if let Some(d) = p.default_agent {
                     cfg.default_agent = Some(d);
                 }
@@ -3845,6 +3851,7 @@ pub async fn dispatch(
             }
             let label_key = managed_session_key(&window);
             reset_managed_session_labels(ctx, &label_key).await;
+            ctx.naming.forget(&label_key);
             if let Some(prompt) = naming_prompt {
                 schedule_local_naming(ctx, label_key, prompt);
             }
@@ -6942,27 +6949,54 @@ fn finish_session_labels(
     }
 }
 
+/// Asks the local model to name a session, at most once at a time and never in a retry loop.
+/// Called for every unnamed session on every fleet refresh, so the refusal path must stay cheap:
+/// a config read and one lock, with no task spawned unless the session is admitted.
 fn schedule_local_naming(ctx: &Ctx, key: String, prompt: String) {
-    let in_flight = ctx.in_flight_naming.clone();
+    use crate::session_naming::{Outcome, machine_is_busy};
+
+    // A writer holding the config lock just defers naming to a later refresh.
+    if !ctx
+        .config
+        .try_read()
+        .is_ok_and(|config| config.session_naming)
+    {
+        return;
+    }
+    let gate = ctx.naming.clone();
+    if !gate.admit(&key, std::time::Instant::now()) {
+        return;
+    }
     let store = ctx.store.clone();
     tokio::spawn(async move {
-        let should_run = {
-            let mut set = in_flight.lock().await;
-            set.insert(key.clone())
-        };
-        if should_run {
+        let _slot = gate.slot().await;
+        // Checked once the slot is ours: the wait may have been long, and a naming burst must
+        // not land on a machine whose agents are already short of CPU.
+        let outcome = if machine_is_busy() {
+            tracing::debug!("Local LLM naming deferred for {key}: the machine is busy");
+            Outcome::Deferred
+        } else {
             match repomon_core::local_llm::generate_session_slug_async(prompt).await {
-                Ok(slug) => {
-                    if let Err(error) = store.set_session_generated_label(key.clone(), slug).await {
+                Ok(slug) => match store.set_session_generated_label(key.clone(), slug).await {
+                    Ok(()) => Outcome::Named,
+                    Err(error) => {
                         tracing::warn!("Local LLM label persistence failed for {key}: {error}");
+                        Outcome::Failed
                     }
+                },
+                Err(error) if repomon_core::local_llm::is_model_unavailable(&error) => {
+                    tracing::warn!(
+                        "Local LLM naming paused, the model could not be obtained: {error}"
+                    );
+                    Outcome::ModelUnavailable
                 }
                 Err(error) => {
                     tracing::warn!("Local LLM naming failed for {key}: {error}");
+                    Outcome::Failed
                 }
             }
-            in_flight.lock().await.remove(&key);
-        }
+        };
+        gate.finish(&key, outcome, std::time::Instant::now());
     });
 }
 

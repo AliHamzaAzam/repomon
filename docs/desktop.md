@@ -320,8 +320,16 @@ filter.
 ## Settings
 
 **Settings > General** holds the default agent, the worktree path template, the auto-continue message, and the behavior
-toggles (auto-continue rate-limited agents, prompt on spawn, probe account usage, expand multi-agent lanes, embedded
-terminal renderer). The updater lives at the bottom.
+toggles (auto-continue rate-limited agents, prompt on spawn, name sessions with a local model, probe account usage,
+expand multi-agent lanes, embedded terminal renderer). The updater lives at the bottom.
+
+**Name sessions with a local model** (`session_naming` in `config.toml`, on by default) gives each new agent session a
+short title derived from its first prompt. The daemon runs a small language model for this on the CPU; nothing is sent
+to a service. The model (Qwen2.5 0.5B, about 400 MB) is downloaded from Hugging Face the first time a session needs a
+name. Each naming is a few seconds of work, kept out of the way: one at a time, on two low-priority threads, and
+postponed while the machine's load is above its core count. A session whose naming fails is retried after 2 minutes, 15
+minutes and an hour, then left with its default title; if the model cannot be downloaded, naming pauses for 15 minutes
+rather than retrying per session. Turn the switch off to skip the download and the inference entirely.
 
 **System** shows live checks for `tmux` (system install or the bundled sidecar), `git`, and every configured agent CLI,
 each with a one-click-copy install command when it is missing. This is the same check the first-run wizard runs and the

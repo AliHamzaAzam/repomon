@@ -40,7 +40,8 @@ ts-rs = { version = "12", features = ["chrono-impl", "serde-compat", "serde-json
 candle-core = "0.8"
 candle-transformers = "0.8"
 tokenizers = "0.21"
-hf-hub = "0.4"
+# Only the blocking API is used. The defaults add an async client and a second, system TLS stack.
+hf-hub = { version = "0.4", default-features = false, features = ["ureq"] }
 
 tokio = { version = "1", features = [
     "rt-multi-thread",

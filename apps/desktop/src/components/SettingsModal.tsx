@@ -111,6 +111,7 @@ const SOUND_CUE_CONTROLS: Array<{
 const GENERAL_TOGGLES: Array<[keyof ConfigView, string]> = [
   ["auto_continue", "Auto-continue rate-limited agents"],
   ["spawn_prompt", "Prompt for agent on spawn"],
+  ["session_naming", "Name sessions with a local model"],
   ["usage_probe", "Probe account usage"],
   ["expand_agents", "Expand multi-agent lanes"],
   ["embedded_pty", "Embedded terminal renderer"],
