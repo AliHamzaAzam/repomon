@@ -77,6 +77,12 @@ daemon restart).
 - **Bind it privately** (the Tailscale IP). Any paired device's token exercises the full allowlist below.
 - `ping` → `"pong"` serves as an application-level keep-alive; events flow after `subscribe` exactly as
   on the Unix socket.
+- **Which agents a caller may launch.** The `agent` of `agent.spawn` and `agent.adopt` is a built-in kind, a
+  discovered Claude account variant, or a name registered in `[agents]` (through `agent.add`, which is
+  local-only). A remote device can launch nothing else. A local caller may additionally name a program or path
+  directly, but only a plain one: anything with whitespace or shell syntax is refused, because a window's
+  command line is run by a shell. The orchestrator's `spawn_agent` tool applies the same list on its side, so
+  the model cannot choose a program the operator has not registered.
 - **Method allowlist (default-deny), full fleet control:** paired devices can read the fleet, drive
   existing agents, AND spawn/stop/adopt agents and create/delete/merge lanes (`agent.spawn`,
   `agent.stop`, `agent.adopt`, `agent.detect`, `lane.create`, `lane.delete`, `lane.merge`, `lane.focus`,
