@@ -49,6 +49,24 @@ describe("daemonFleetSource", () => {
     expect(snapshot.sortMode).toBeNull();
   });
 
+  it("reads only lanes and shells on a fast load, and says the rest was not read", async () => {
+    const snapshot = await daemonFleetSource.load("fast");
+    expect(rpc.calls.sort()).toEqual(["lane.list", "terminal.list_all"]);
+    expect(snapshot.lanes).toEqual([]);
+    expect(snapshot.terminals).toEqual([{ lane_id: 7, id: "term-7-1" }]);
+    // Not read, so the store keeps what it has: never an empty list or a reset setting.
+    expect(snapshot.repos).toBeNull();
+    expect(snapshot.usage).toBeNull();
+    expect(snapshot.costToday).toBeUndefined();
+    expect(snapshot.sortMode).toBeNull();
+    expect(snapshot.tabSortMode).toBeNull();
+  });
+
+  it("reads all six parts on a full load", async () => {
+    await daemonFleetSource.load("full");
+    expect(rpc.calls.sort()).toEqual(["config.get", "lane.list", "repo.list", "terminal.list_all", "usage.get", "usage.summary"]);
+  });
+
   it("still fails the load when the fleet itself cannot be read", async () => {
     rpc.fail.add("lane.list");
     await expect(daemonFleetSource.load()).rejects.toThrow("lane.list");

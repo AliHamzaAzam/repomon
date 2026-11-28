@@ -26,8 +26,19 @@ import {
 
 export { isUnconfirmed, type TerminalEntry, type Unconfirmed } from "./fleetRetention";
 
+/// What one load reads. `full` reads everything. `fast` reads only what moves by the second:
+/// the lanes with their agents, and the open shells. The repo list, the sidebar settings, the
+/// quota reports and today's cost change rarely, are announced by daemon events when they do,
+/// and were being fetched again on every heartbeat.
+export type FleetLoadScope = "full" | "fast";
+
+/// How long the slow-changing parts may go unread when no event has announced a change. A
+/// safety net for a missed event, not the way changes are expected to arrive.
+export const SLOW_REFRESH_MS = 60_000;
+
 export interface FleetSnapshot {
-  repos: Repo[];
+  /// Null when this load did not read the repo list (a `fast` load); the store keeps what it has.
+  repos: Repo[] | null;
   lanes: Lane[];
   /// Null when `usage.get` failed. The store keeps the last good reports rather than blanking
   /// the rate-limits card on one slow call.
@@ -50,13 +61,21 @@ export interface FleetSnapshot {
 }
 
 export interface FleetSource {
-  load(): Promise<FleetSnapshot>;
+  /// `scope` is advice: a source that always returns everything is correct, only wasteful.
+  load(scope?: FleetLoadScope): Promise<FleetSnapshot>;
   refreshUsage(): Promise<UsageRefreshResult | void>;
   subscribe(onEvent: (event: DaemonEvent) => void): Promise<() => void>;
 }
 
 export const daemonFleetSource: FleetSource = {
-  async load() {
+  async load(scope: FleetLoadScope = "full") {
+    if (scope === "fast") {
+      const [lanes, terminals] = await Promise.all([
+        daemonCall("lane.list"),
+        daemonCall("terminal.list_all").catch(() => null),
+      ]);
+      return { repos: null, lanes, usage: null, terminals, sortReposByActivity: null, sortMode: null, tabSortMode: null };
+    }
     const [repos, lanes, usage, terminals, config, today] = await Promise.all([
       daemonCall("repo.list"),
       daemonCall("lane.list"),
@@ -483,6 +502,22 @@ const PROMPT_EVENTS: ReadonlySet<string> = new Set([
   "event.orchestrator.status",
 ]);
 
+/// Events that announce a change to something only a `full` load reads.
+const SLOW_PART_EVENTS: ReadonlySet<string> = new Set([
+  "event.repo.added",
+  "event.repo.removed",
+  "event.config.changed",
+  "event.usage.changed",
+  "event.usage.refreshed",
+  "event.agent.changed",
+]);
+
+export function changesSlowParts(event: DaemonEvent): boolean {
+  if (SLOW_PART_EVENTS.has(event.method)) return true;
+  // The structural form of `event.repo.changed` (hide, rename, reorder): no path named.
+  return event.method === "event.repo.changed" && fleetEventWeight(event) === "prompt";
+}
+
 export function fleetEventWeight(event: DaemonEvent): FleetEventWeight {
   if (IGNORED_EVENTS.has(event.method)) return "ignore";
   // The native event forwarder dropped events for this window, or the daemon rebound its socket.
@@ -600,6 +635,10 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   let failedLoads = 0;
   let retryNotBefore = 0;
   let lastLoadStartedAt = 0;
+  // Whether something only a full load reads is known (or assumed) to have changed, and when a
+  // full load last started.
+  let slowDirty = true;
+  let lastFullStartedAt = 0;
 
   /// One load at a time, with at most one queued behind it. `explicit` is a load someone asked
   /// for (the operator, or an action that just changed something); the heartbeat and daemon
@@ -623,8 +662,16 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       return followupPromise;
     }
     if (!explicit && Date.now() < retryNotBefore) return Promise.resolve();
-    lastLoadStartedAt = Date.now();
-    const pending = load(loadToken).finally(() => {
+    const now = Date.now();
+    lastLoadStartedAt = now;
+    // An explicit load always reads everything: it usually follows an action that changed it.
+    const scope: FleetLoadScope = explicit || slowDirty || now - lastFullStartedAt >= SLOW_REFRESH_MS ? "full" : "fast";
+    if (scope === "full") {
+      // Cleared at the start, so an event that lands while this load runs marks it dirty again.
+      slowDirty = false;
+      lastFullStartedAt = now;
+    }
+    const pending = load(loadToken, scope).finally(() => {
       if (loadPromise === pending) loadPromise = undefined;
     });
     loadPromise = pending;
@@ -640,16 +687,16 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     void requestLoad(false);
   }
 
-  async function load(token: number) {
+  async function load(token: number, scope: FleetLoadScope) {
     setLoading(true);
     try {
-      const snapshot = await source.load();
+      const snapshot = await source.load(scope);
       if (!active || token !== loadToken) return;
       const now = Date.now();
       // Hold what one snapshot merely failed to mention. Everything below, the selection
       // fallback included, works from the merged list so a brief gap moves nothing.
       const lanes = retainLanes(unwrap(laneStore), snapshot.lanes, retention, now);
-      setRepoStore(reconcile(snapshot.repos, { key: "id" }));
+      if (snapshot.repos !== null) setRepoStore(reconcile(snapshot.repos, { key: "id" }));
       setLaneStore(reconcile(withSessionKeys(lanes), { key: "id" }));
       // A failed optional call keeps the previous value: blanking the shell list on one timeout
       // would close every shell pane.
@@ -685,6 +732,8 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
         setError(cause instanceof Error ? cause.message : String(cause));
         failedLoads += 1;
         retryNotBefore = Date.now() + LOAD_BACKOFF_MS[Math.min(failedLoads, LOAD_BACKOFF_MS.length) - 1];
+        // Whatever a failed full load was meant to pick up is still outstanding.
+        if (scope === "full") slowDirty = true;
       }
     } finally {
       if (active && token === loadToken) setLoading(false);
@@ -750,6 +799,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     // up whatever an ignored or throttled event would have shown (headline, last_activity_at).
     const weight = fleetEventWeight(event);
     if (weight === "ignore") return;
+    if (changesSlowParts(event)) slowDirty = true;
     noteRemovalEvent(event);
     if (event.method === "event.usage.refreshed") {
       const result = event.params as UsageRefreshed | undefined;
@@ -855,6 +905,8 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     followupExplicit = false;
     failedLoads = 0;
     retryNotBefore = 0;
+    // A restart follows a gap in which nothing was heard: read everything again.
+    slowDirty = true;
     if (refreshTimer !== undefined) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     setLoading(false);

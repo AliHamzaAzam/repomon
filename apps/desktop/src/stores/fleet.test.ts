@@ -9,6 +9,8 @@ import {
   controllerAgentState,
   HINT_FLOOR_MS,
   LOAD_BACKOFF_MS,
+  SLOW_REFRESH_MS,
+  changesSlowParts,
   controllerSummary,
   createFleetStore,
   fleetCounts,
@@ -23,6 +25,7 @@ import {
   sortByPriority,
   sortReposByActivity,
   withSessionKeys,
+  type FleetLoadScope,
   type FleetSource,
 } from "./fleet";
 
@@ -1084,5 +1087,113 @@ describe("sortByPriority", () => {
     expect(sortByPriority(input).map((item) => item.id)).toEqual([4, 3, 2, 1]);
     // The caller's array is left as it was.
     expect(input.map((item) => item.id)).toEqual([1, 2, 3, 4]);
+  });
+});
+
+describe("how much of the fleet each load reads", () => {
+  const project = repo(1, "repomon");
+  const of = (method: `event.${string}`, params: unknown = {}) => ({ jsonrpc: "2.0" as const, method, params });
+
+  /// A source that honours the scope the way the daemon source does.
+  function harness() {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const scopes: FleetLoadScope[] = [];
+    let event!: Parameters<FleetSource["subscribe"]>[0];
+    let failing = false;
+    let cost = 1;
+    const source: FleetSource = {
+      load: async (scope = "full") => {
+        scopes.push(scope);
+        if (failing) throw new Error("request 'lane.list' timed out");
+        const lanes = [lane({ id: 10, repo: project })];
+        if (scope === "fast") return { repos: null, lanes, usage: null, terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null };
+        return { repos: [project], lanes, usage: [], terminals: [], sortReposByActivity: false, sortMode: "activity", tabSortMode: "manual", costToday: cost };
+      },
+      refreshUsage: async () => {},
+      subscribe: async (next) => { event = next; return () => {}; },
+    };
+    const view = createRoot((dispose) => { const fleet = createFleetStore(source); fleet.start(); return { fleet, dispose }; });
+    return {
+      ...view, scopes,
+      emit: (method: `event.${string}`, params: unknown = {}) => event(of(method, params)),
+      fail: (value: boolean) => { failing = value; },
+      setCost: (value: number) => { cost = value; },
+      end: () => { view.fleet.stop(); view.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); },
+    };
+  }
+
+  it("names the events that change what only a full load reads", () => {
+    for (const method of ["event.repo.added", "event.repo.removed", "event.config.changed", "event.usage.changed", "event.usage.refreshed", "event.agent.changed"] as const) {
+      expect(changesSlowParts(of(method))).toBe(true);
+    }
+    expect(changesSlowParts(of("event.repo.changed", { repo_id: 1, label: "Renamed" }))).toBe(true);
+    expect(changesSlowParts(of("event.repo.changed", { path: "/code/repomon", kind: "Worktree" }))).toBe(false);
+    expect(changesSlowParts(of("event.agent.status", { lane_id: 1 }))).toBe(false);
+    expect(changesSlowParts(of("event.file.changed", { lane_id: 1, path: "a" }))).toBe(false);
+  });
+
+  it("reads everything once, then only lanes and shells on the heartbeat, keeping the rest", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.scopes).toEqual(["full"]);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(h.scopes.slice(1).every((scope) => scope === "fast")).toBe(true);
+      expect(h.scopes.length).toBeGreaterThanOrEqual(5);
+      // What the fast loads did not read is still there.
+      expect(h.fleet.repos().map((item) => item.id)).toEqual([1]);
+      expect(h.fleet.sortMode()).toBe("activity");
+      expect(h.fleet.tabSortMode()).toBe("manual");
+      expect(h.fleet.costToday()).toBe(1);
+    } finally { h.end(); }
+  });
+
+  it("reads everything again when an event announces a change, when asked to, and as a slow safety net", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(2_500);
+      const mark = () => h.scopes.length;
+
+      let from = mark();
+      h.setCost(2);
+      h.emit("event.usage.changed");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.scopes.slice(from)).toEqual(["full"]);
+      expect(h.fleet.costToday()).toBe(2);
+
+      // A status change is fleet data, not one of the slow parts.
+      from = mark();
+      h.emit("event.agent.status", { lane_id: 10 });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.scopes.slice(from)).toEqual(["fast"]);
+
+      from = mark();
+      await h.fleet.refresh();
+      expect(h.scopes.slice(from)).toEqual(["full"]);
+
+      from = mark();
+      await vi.advanceTimersByTimeAsync(SLOW_REFRESH_MS + 1_200);
+      expect(h.scopes.slice(from).filter((scope) => scope === "full")).toHaveLength(1);
+    } finally { h.end(); }
+  });
+
+  it("does not forget a change whose full load failed", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(2_500);
+      h.fail(true);
+      h.setCost(3);
+      h.emit("event.usage.changed");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.scopes[h.scopes.length - 1]).toBe("full");
+      expect(h.fleet.costToday()).toBe(1);
+
+      h.fail(false);
+      const from = h.scopes.length;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.scopes[from]).toBe("full");
+      expect(h.fleet.costToday()).toBe(3);
+    } finally { h.end(); }
   });
 });
