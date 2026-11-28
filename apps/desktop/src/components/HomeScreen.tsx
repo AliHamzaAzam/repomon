@@ -1,7 +1,9 @@
-import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 import type { AgentChoice, Lane, PullRequestSummary } from "../bindings";
+import { pullRequests, refreshPullRequests } from "../stores/pullRequests";
+import { isForeground, startVisibilityPolling } from "../stores/visibilityPolling";
 import { fetchAgentChoices, modelChoicesFor, pickDefaultAgent } from "../ipc/agentChoices";
 import { translateError, type TranslatedError } from "../ipc/errors";
 import { daemonCall } from "../ipc/rpc";
@@ -22,6 +24,9 @@ import { AgentIcon, IconBolt, IconCheck, IconChevronRight, IconGitBranch, IconPl
 /// cache TTLs so a poll never runs ahead of data the daemon hasn't recomputed yet.
 const HEADLINE_REFRESH_MS = 20_000;
 const PR_REFRESH_MS = 30_000;
+/// How many `lane.headline` calls go out at once. A large fleet used to send one per lane in a
+/// single burst.
+const HEADLINE_BATCH = 6;
 
 // Preserve the strip board, but make the ordinary repo/branch pair its first-class identity.
 // Wide windows show more lanes beside repository context, without stretching each strip.
@@ -115,7 +120,7 @@ export default function HomeScreen(props: { fleet: FleetStore }) {
   const [composeError, setComposeError] = createSignal<TranslatedError | null>(null);
 
   const [headlines, setHeadlines] = createSignal<Record<number, string | null>>({});
-  const [prs, setPrs] = createSignal<PullRequestSummary[]>([]);
+  const prs = pullRequests;
 
   const needsInput = createMemo(() => needsInputLanes(props.fleet.fleetLanes()));
   const recent = createMemo(() => recentLanes(props.fleet.fleetLanes()));
@@ -140,15 +145,21 @@ export default function HomeScreen(props: { fleet: FleetStore }) {
       })
       .catch((cause: unknown) => setComposeError(translateError(cause)));
 
-    const fetchPrs = () => void daemonCall("repo.pull_requests").then(setPrs).catch(() => setPrs([]));
-    fetchPrs();
-    const prTimer = setInterval(fetchPrs, PR_REFRESH_MS);
-    // Clearing the cache lets the fetch effect below refetch on the daemon's own TTL, rather
-    // than running a second overlapping polling mechanism.
-    const headlineTimer = setInterval(() => setHeadlines({}), HEADLINE_REFRESH_MS);
+    // Both refreshes below keep what is on screen while they run and when they fail: a title or
+    // a pull request strip is replaced by a newer answer, never by nothing. Neither runs while
+    // the window is hidden or unfocused; returning to it refreshes at once.
+    void refreshPullRequests();
+    const stopPrPolling = startVisibilityPolling(() => {
+      // The interval and the freshness window are the same length, so allow for timer jitter.
+      if (isForeground()) void refreshPullRequests(PR_REFRESH_MS - 1_000);
+    }, PR_REFRESH_MS);
+    const stopHeadlinePolling = startVisibilityPolling(() => {
+      if (isForeground()) void revalidateHeadlines();
+    }, HEADLINE_REFRESH_MS);
     onCleanup(() => {
-      clearInterval(prTimer);
-      clearInterval(headlineTimer);
+      headlinesDisposed = true;
+      stopPrPolling();
+      stopHeadlinePolling();
     });
   });
 
@@ -167,18 +178,53 @@ export default function HomeScreen(props: { fleet: FleetStore }) {
     if (!opts.includes(model())) setModel(opts[0]);
   });
 
+  // Lanes whose headline was asked for in the current refresh cycle, answered or not. A lane is
+  // asked once per cycle: the fleet re-renders this board every heartbeat, and without this a
+  // headline still in flight (or one that failed) was requested again on every one of them.
+  const headlineAsked = new Set<number>();
+  // Lanes whose headline call has been issued or queued and has not settled. A new cycle never
+  // asks for these again: a slow daemon would otherwise collect one more call per lane per cycle.
+  const headlinePending = new Set<number>();
+  let headlineCycleRunning = false;
+  let headlinesDisposed = false;
+  const stripLaneIds = () => [...needsInput().map((row) => row.lane.id), ...recent().map((lane) => lane.id)];
+
+  async function fetchHeadlines(ids: number[]) {
+    const wanted = ids.filter((id) => !headlineAsked.has(id) && !headlinePending.has(id));
+    if (!wanted.length) return;
+    for (const id of wanted) { headlineAsked.add(id); headlinePending.add(id); }
+    for (let start = 0; start < wanted.length; start += HEADLINE_BATCH) {
+      const answers = await Promise.all(
+        wanted.slice(start, start + HEADLINE_BATCH).map((id) =>
+          daemonCall("lane.headline", { lane_id: id })
+            .then((headline) => [id, headline] as const)
+            // A failed call leaves the lane's current title alone until the next cycle.
+            .catch(() => null)
+            .finally(() => headlinePending.delete(id)),
+        ),
+      );
+      if (headlinesDisposed) return;
+      const fresh = answers.filter((answer): answer is readonly [number, string | null] => answer !== null);
+      if (fresh.length) setHeadlines((prev) => ({ ...prev, ...Object.fromEntries(fresh) }));
+    }
+  }
+
+  /// Ask for every strip's headline again, leaving the current titles in place until each new
+  /// one arrives. Skipped while the previous cycle is still running.
+  async function revalidateHeadlines() {
+    if (headlineCycleRunning) return;
+    headlineCycleRunning = true;
+    try {
+      headlineAsked.clear();
+      await fetchHeadlines(untrack(stripLaneIds));
+    } finally {
+      headlineCycleRunning = false;
+    }
+  }
+
+  // A lane that joins the board gets its headline without waiting for the next cycle.
   createEffect(() => {
-    const ids = [...needsInput().map((row) => row.lane.id), ...recent().map((lane) => lane.id)];
-    const known = headlines();
-    const missing = ids.filter((id) => !(id in known));
-    if (missing.length === 0) return;
-    void Promise.all(
-      missing.map((id) =>
-        daemonCall("lane.headline", { lane_id: id })
-          .then((headline) => [id, headline] as const)
-          .catch(() => [id, null] as const),
-      ),
-    ).then((pairs) => setHeadlines((prev) => ({ ...prev, ...Object.fromEntries(pairs) })));
+    void fetchHeadlines(stripLaneIds());
   });
 
   async function submit(event: Event) {

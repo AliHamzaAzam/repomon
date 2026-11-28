@@ -240,6 +240,28 @@ describe("lane view persistence", () => {
     expect(ws.viewFor({ ...agent, shell: true })).toBe("terminal");
     dispose(); setAgentViewDefaults({});
   });
+  it("remembers a lane's saved view while the fleet briefly does not list the lane", () => {
+    createRoot((dispose) => {
+      const saved = { ...lane(7, ["a"]), view_mode: "conversation" };
+      const [lanes, setLanes] = createSignal([saved]);
+      const ws = createWorkspaceStore(fleetStub({ lanes }));
+      // An agent kind with no default of its own: only the lane's saved view says Chat.
+      const pane = { ...target("a"), agent: "aider" };
+      expect(ws.viewFor(pane)).toBe("conversation");
+
+      setLanes([]);
+      expect(ws.viewFor(pane)).toBe("conversation");
+
+      // A real change made elsewhere still wins once the lane is listed again.
+      setLanes([{ ...saved, view_mode: "terminal" }]);
+      expect(ws.viewFor(pane)).toBe("terminal");
+      setLanes([]);
+      expect(ws.viewFor(pane)).toBe("terminal");
+      // A lane never seen has nothing to remember.
+      expect(ws.viewFor({ ...pane, laneId: 99 })).toBe("terminal");
+      dispose();
+    });
+  });
   it("rolls a failed override back without discarding another lane's saved choice", async () => {
     const { daemonCall } = await import("../ipc/rpc");
     let dispose!: () => void;

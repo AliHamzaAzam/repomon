@@ -44,6 +44,7 @@ import { createRepomindStore } from "./stores/repomind";
 import { createMessageStore } from "./stores/messages";
 import { createWorkspaceStore } from "./stores/workspace";
 import { readOnboardingStep } from "./stores/onboarding";
+import { noteConnectionEpoch } from "./stores/connectionEpoch";
 import {
   notifyLayoutChanged,
   readOnboardingCompleted,
@@ -188,6 +189,17 @@ function App(props: AppProps) {
     }
   });
 
+  // The native client re-established its daemon connection. Its subscriptions were replayed
+  // blind and anything announced in the gap was missed, so ask again instead of waiting for a
+  // poll. `epoch` is optional: an older native shell does not send it.
+  createEffect(() => {
+    const epoch = (connection() as { epoch?: unknown }).epoch;
+    if (!noteConnectionEpoch(epoch)) return;
+    void fleet.resync();
+    void repomind.refresh();
+    void messages.refresh().catch(() => undefined);
+  });
+
   createEffect(() => {
     if (connection().phase === "connected" && !repomindStarted) {
       repomindStarted = true;
@@ -287,6 +299,11 @@ function App(props: AppProps) {
 
   const isEditorActive = () =>
     workspace.editorWorkspace() || (repomindOpen() && rightPanelTab() === "editor");
+
+  // Multitasking spans the whole fleet rather than one lane, so it keeps its own view regardless
+  // of selection; the home screen only replaces the single-lane view.
+  const homeShown = () => !workspace.multitasking() && fleet.selectedLaneId() === null;
+  const bayOverlayOpen = () => extensionsOpen() || workspace.editorWorkspace();
 
   const toggleEditor = () => {
     if (workspace.editorWorkspace()) {
@@ -770,30 +787,38 @@ function App(props: AppProps) {
         </Show>
 
         <main aria-label="Terminal bay" class="terminal-bay relative min-h-0 overflow-hidden bg-background">
+          {/* The workspace stays mounted under every other view of the bay, the home screen
+              included. Unmounting it disposed every warm pane: scrollback, composer drafts and
+              terminal watches, all of which had to be rebuilt on the way back. */}
           <div
-            class={`absolute inset-0 ${extensionsOpen() || workspace.editorWorkspace() ? "warm-terminal-hidden" : ""}`}
-            aria-hidden={extensionsOpen() || workspace.editorWorkspace() ? "true" : undefined}
-            inert={extensionsOpen() || workspace.editorWorkspace()}
+            class={`absolute inset-0 ${bayOverlayOpen() || homeShown() ? "warm-terminal-hidden" : ""}`}
+            aria-hidden={bayOverlayOpen() || homeShown() ? "true" : undefined}
+            inert={bayOverlayOpen() || homeShown()}
           >
-            {/* Multitasking spans the whole fleet rather than one lane, so it keeps its own view
-                regardless of selection; the home screen only replaces the single-lane empty state. */}
-            <Show when={workspace.multitasking() || fleet.selectedLaneId() !== null} fallback={<HomeScreen fleet={fleet} />}>
-              <TerminalWorkspace
-                fleet={fleet}
-                actions={actions}
-                workspace={workspace}
-                editor={editor}
-                onEnsureEditorOpen={() => {
-                  if (!isEditorActive()) {
-                    workspace.setMultitasking(false);
-                    setRepomindOpen(false);
-                    persistRepomindOpen(false);
-                    workspace.setEditorWorkspace(true);
-                  }
-                }}
-              />
-            </Show>
+            <TerminalWorkspace
+              fleet={fleet}
+              actions={actions}
+              workspace={workspace}
+              editor={editor}
+              onEnsureEditorOpen={() => {
+                if (!isEditorActive()) {
+                  workspace.setMultitasking(false);
+                  setRepomindOpen(false);
+                  persistRepomindOpen(false);
+                  workspace.setEditorWorkspace(true);
+                }
+              }}
+            />
           </div>
+          <Show when={homeShown()}>
+            <div
+              class={`absolute inset-0 bg-background ${bayOverlayOpen() ? "warm-terminal-hidden" : ""}`}
+              aria-hidden={bayOverlayOpen() ? "true" : undefined}
+              inert={bayOverlayOpen()}
+            >
+              <HomeScreen fleet={fleet} />
+            </div>
+          </Show>
           <Show when={extensionsOpen()}>
             <div class="absolute inset-0 z-10 bg-background">
               <ExtensionsView store={ext} fleet={fleet} />

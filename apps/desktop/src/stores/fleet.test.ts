@@ -1,21 +1,31 @@
 import { createRoot } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 
+import { RETAIN_MIN_MS } from "./fleetRetention";
+
 import type { AccountUsage, AgentSession, Lane, Repo, UsageRefreshResult } from "../bindings";
 import {
   agentState,
   controllerAgentState,
+  HINT_FLOOR_MS,
+  LOAD_BACKOFF_MS,
+  SLOW_REFRESH_MS,
+  changesSlowParts,
   controllerSummary,
   createFleetStore,
   fleetCounts,
+  fleetEventWeight,
   isControllerRepo,
+  isUnconfirmed,
   laneIndicator,
   laneIndicatorTitle,
   matchesLane,
   orderRepos,
   pickFocusedUsage,
+  sortByPriority,
   sortReposByActivity,
   withSessionKeys,
+  type FleetLoadScope,
   type FleetSource,
 } from "./fleet";
 
@@ -783,5 +793,407 @@ describe("daemon event fan-out", () => {
       await vi.advanceTimersByTimeAsync(200);
       expect(load.mock.calls.length).toBe(before + 1);
     } finally { view.fleet.stop(); view.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); }
+  });
+});
+
+describe("holding what one snapshot left out", () => {
+  const project = repo(1, "repomon");
+  type Snapshot = Awaited<ReturnType<FleetSource["load"]>>;
+
+  /// A store over a snapshot the test rewrites between loads.
+  function harness(initial: Partial<Snapshot>) {
+    let snapshot: Snapshot = { repos: [project], lanes: [], usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: null, ...initial };
+    let event!: Parameters<FleetSource["subscribe"]>[0];
+    const source: FleetSource = {
+      load: async () => ({ ...snapshot, lanes: snapshot.lanes.map((item) => ({ ...item, agent_sessions: item.agent_sessions.map((s) => ({ ...s })) })) }),
+      refreshUsage: async () => {},
+      subscribe: async (next) => { event = next; return () => {}; },
+    };
+    const view = createRoot((dispose) => {
+      const fleet = createFleetStore(source);
+      fleet.start();
+      return { fleet, teardown: () => { fleet.stop(); dispose(); } };
+    });
+    return { ...view, set: (next: Partial<Snapshot>) => { snapshot = { ...snapshot, ...next }; }, emit: (method: `event.${string}`, params: unknown) => event({ jsonrpc: "2.0", method, params }) };
+  }
+
+  const first = () => lane({ id: 10, repo: project, agent_sessions: [agent({ tmux_window: "lane-10", session_id: "a" })] });
+  const second = () => lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" }), agent({ tmux_window: "lane-20-2", session_id: "c" })] });
+
+  it("keeps a lane the daemon left out of one snapshot, selection and row identity included", async () => {
+    const h = harness({ lanes: [first(), second()] });
+    try {
+      await h.fleet.refresh();
+      h.fleet.setSelectedLaneId(20);
+      const row = h.fleet.lanes().find((item) => item.id === 20);
+
+      h.set({ lanes: [first()] });
+      await h.fleet.refresh();
+      const held = h.fleet.lanes().find((item) => item.id === 20);
+      // The same store row, so nothing keyed on it (sidebar row, pane targets) is rebuilt.
+      expect(held).toBe(row);
+      expect(isUnconfirmed(held)).toBe(true);
+      expect(held?.agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20", "lane-20-2"]);
+      expect(h.fleet.selectedLaneId()).toBe(20);
+      expect(h.fleet.lanes().map((item) => item.id)).toEqual([10, 20]);
+
+      h.set({ lanes: [first(), second()] });
+      await h.fleet.refresh();
+      const back = h.fleet.lanes().find((item) => item.id === 20);
+      expect(back).toBe(row);
+      expect(isUnconfirmed(back)).toBe(false);
+      expect(back?.agent_sessions.some(isUnconfirmed)).toBe(false);
+      expect(h.fleet.selectedLaneId()).toBe(20);
+    } finally { h.teardown(); }
+  });
+
+  it("keeps an agent window its lane stopped listing, then lets it go once the absence is believable", async () => {
+    vi.useFakeTimers();
+    const h = harness({ lanes: [second()] });
+    try {
+      await h.fleet.refresh();
+      const session = h.fleet.lanes()[0].agent_sessions[1];
+      const onlyFirst = lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" })] });
+
+      h.set({ lanes: [onlyFirst] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes()[0].agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20", "lane-20-2"]);
+      expect(h.fleet.lanes()[0].agent_sessions[1]).toBe(session);
+      expect(isUnconfirmed(h.fleet.lanes()[0].agent_sessions[1])).toBe(true);
+      expect(isUnconfirmed(h.fleet.lanes()[0].agent_sessions[0])).toBe(false);
+
+      // Still held after several quick snapshots: a count alone is not enough.
+      for (let i = 0; i < 5; i += 1) await h.fleet.refresh();
+      expect(h.fleet.lanes()[0].agent_sessions).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(RETAIN_MIN_MS);
+      await h.fleet.refresh();
+      expect(h.fleet.lanes()[0].agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20"]);
+    } finally { h.teardown(); vi.useRealTimers(); }
+  });
+
+  it("removes a lane at once when the client asked for the removal", async () => {
+    const h = harness({ lanes: [first(), second()] });
+    try {
+      await h.fleet.refresh();
+      h.fleet.setSelectedLaneId(20);
+      h.fleet.forget({ laneId: 20 });
+      h.set({ lanes: [first()] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes().map((item) => item.id)).toEqual([10]);
+      expect(h.fleet.selectedLaneId()).toBe(10);
+    } finally { h.teardown(); }
+  });
+
+  it("removes an agent window at once when the operator stopped it, and a lane the daemon announced deleted", async () => {
+    const h = harness({ lanes: [first(), second()] });
+    try {
+      await h.fleet.refresh();
+      h.fleet.forget({ window: "lane-20-2" });
+      h.set({ lanes: [first(), lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" })] })] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes()[1].agent_sessions.map((s) => s.tmux_window)).toEqual(["lane-20"]);
+
+      h.emit("event.lane.deleted", { lane_id: 10 });
+      h.set({ lanes: [lane({ id: 20, repo: project, agent_sessions: [agent({ tmux_window: "lane-20", session_id: "b" })] })] });
+      await h.fleet.refresh();
+      expect(h.fleet.lanes().map((item) => item.id)).toEqual([20]);
+    } finally { h.teardown(); }
+  });
+
+  it("keeps shells through one listing that left them out and drops a closed one at once", async () => {
+    const h = harness({ lanes: [first()], terminals: [{ lane_id: 10, id: "term-10-1" }, { lane_id: 10, id: "term-10-2" }] });
+    try {
+      await h.fleet.refresh();
+      h.set({ terminals: [] });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().map((item) => item.id)).toEqual(["term-10-1", "term-10-2"]);
+      expect(h.fleet.terminals().every(isUnconfirmed)).toBe(true);
+
+      h.fleet.forget({ window: "term-10-1" });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().map((item) => item.id)).toEqual(["term-10-2"]);
+
+      h.set({ terminals: [{ lane_id: 10, id: "term-10-2" }] });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().some(isUnconfirmed)).toBe(false);
+    } finally { h.teardown(); }
+  });
+
+  it("keeps the last shells, usage and cost when their optional calls fail", async () => {
+    const usage: AccountUsage[] = [{ key: "default", label: "main", age_secs: 5, report: { windows: [] } }];
+    const h = harness({ lanes: [first()], terminals: [{ lane_id: 10, id: "term-10-1" }], usage, costToday: 4.5 });
+    try {
+      await h.fleet.refresh();
+      expect(h.fleet.costToday()).toBe(4.5);
+
+      // What daemonFleetSource reports when usage.get, terminal.list_all and usage.summary fail.
+      h.set({ terminals: null, usage: null, costToday: undefined });
+      await h.fleet.refresh();
+      expect(h.fleet.terminals().map((item) => item.id)).toEqual(["term-10-1"]);
+      expect(h.fleet.terminals().some(isUnconfirmed)).toBe(false);
+      expect(h.fleet.usage()).toEqual(usage);
+      expect(h.fleet.costToday()).toBe(4.5);
+      expect(h.fleet.error()).toBeNull();
+    } finally { h.teardown(); }
+  });
+});
+
+describe("which daemon events reload the fleet, and how soon", () => {
+  const empty = () => ({ repos: [], lanes: [], usage: [], terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null });
+  const of = (method: `event.${string}`, params: unknown = {}) => ({ jsonrpc: "2.0" as const, method, params });
+
+  function harness(options: { focused?: () => boolean } = {}) {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockImplementation(options.focused ?? (() => true));
+    let event!: Parameters<FleetSource["subscribe"]>[0];
+    let failing = false;
+    const load = vi.fn(async () => { if (failing) throw new Error("request 'lane.list' timed out"); return empty(); });
+    const source: FleetSource = { load, refreshUsage: async () => {}, subscribe: async (next) => { event = next; return () => {}; } };
+    const view = createRoot((dispose) => { const fleet = createFleetStore(source); fleet.start(); return { fleet, dispose }; });
+    return {
+      ...view,
+      load,
+      emit: (method: `event.${string}`, params: unknown = {}) => event(of(method, params)),
+      fail: (value: boolean) => { failing = value; },
+      end: () => { view.fleet.stop(); view.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); },
+    };
+  }
+
+  it("sorts events into ignore, prompt, hint and resync", () => {
+    for (const method of ["event.agent.bytes", "event.agent.output", "event.agent.grid", "event.agent.transcript", "event.orchestrator.output", "event.ext.changed", "event.message.stored"] as const) {
+      expect(fleetEventWeight(of(method))).toBe("ignore");
+    }
+    for (const method of ["event.agent.status", "event.agent.stream_closed", "event.lane.created", "event.lane.deleted", "event.lane.changed", "event.repo.added", "event.repo.removed", "event.config.changed", "event.usage.changed", "event.usage.refreshed", "event.notification", "event.orchestrator.status"] as const) {
+      expect(fleetEventWeight(of(method))).toBe("prompt");
+    }
+    // One name, two meanings: a file written under a watched root, or a structural change.
+    expect(fleetEventWeight(of("event.repo.changed", { path: "/code/repomon", kind: "Worktree" }))).toBe("hint");
+    expect(fleetEventWeight(of("event.repo.changed", { path: null }))).toBe("prompt");
+    expect(fleetEventWeight(of("event.repo.changed", { repo_id: 2, hidden: true }))).toBe("prompt");
+    expect(fleetEventWeight(of("event.repo.changed", { reordered: true }))).toBe("prompt");
+    expect(fleetEventWeight(of("event.file.changed", { lane_id: 1, path: "src/a.ts" }))).toBe("hint");
+    // An event this client has never heard of is never missed and never urgent.
+    expect(fleetEventWeight(of("event.something.new"))).toBe("hint");
+    expect(fleetEventWeight(of("event.client.lagged"))).toBe("resync");
+    expect(fleetEventWeight(of("event.daemon.rebound"))).toBe("resync");
+  });
+
+  it("holds file-change hints to the floor however fast they arrive", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const before = h.load.mock.calls.length;
+      // An agent writing files: four hints a second for three seconds, with the heartbeat running.
+      for (let tick = 0; tick < 12; tick += 1) {
+        h.emit("event.repo.changed", { path: "/code/repomon", kind: "Worktree" });
+        h.emit("event.file.changed", { lane_id: 1, path: "src/a.ts" });
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const loads = h.load.mock.calls.length - before;
+      // Without the floor this was one load per event burst (a dozen); the 1.2 s heartbeat alone is 2.
+      expect(loads).toBeGreaterThanOrEqual(2);
+      expect(loads).toBeLessThanOrEqual(Math.ceil(3_000 / HINT_FLOOR_MS) + 2);
+    } finally { h.end(); }
+  });
+
+  it("still reloads inside the debounce for an event that changes fleet data, even with a hint pending", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const before = h.load.mock.calls.length;
+      h.emit("event.repo.changed", { path: "/code/repomon", kind: "Worktree" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.load.mock.calls.length).toBe(before);
+      h.emit("event.agent.status", { lane_id: 1, window: "lane-1", status: "waiting" });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(h.load.mock.calls.length).toBe(before + 1);
+    } finally { h.end(); }
+  });
+
+  it("backs off automatic loads after failures and returns to the heartbeat once one succeeds", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.fail(true);
+      const before = h.load.mock.calls.length;
+      // Thirty seconds of a failing daemon. The heartbeat alone would be 25 loads; prompt events
+      // on top would have made it one every 60 ms.
+      for (let elapsed = 0; elapsed < 30_000; elapsed += 100) {
+        h.emit("event.agent.status", { lane_id: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      const failed = h.load.mock.calls.length - before;
+      expect(h.fleet.error()).toMatch(/timed out/);
+      expect(failed).toBeGreaterThanOrEqual(3);
+      expect(failed).toBeLessThanOrEqual(8);
+
+      h.fail(false);
+      await vi.advanceTimersByTimeAsync(LOAD_BACKOFF_MS[LOAD_BACKOFF_MS.length - 1] + 1_200);
+      expect(h.fleet.error()).toBeNull();
+      const recovered = h.load.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(3_600);
+      expect(h.load.mock.calls.length - recovered).toBeGreaterThanOrEqual(3);
+    } finally { h.end(); }
+  });
+
+  it("lets an explicit refresh through the backoff", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.fail(true);
+      await h.fleet.refresh();
+      await h.fleet.refresh();
+      await h.fleet.refresh();
+      const before = h.load.mock.calls.length;
+      h.fail(false);
+      await h.fleet.refresh();
+      expect(h.load.mock.calls.length).toBe(before + 1);
+      expect(h.fleet.error()).toBeNull();
+    } finally { h.end(); }
+  });
+
+  it("reloads at once when the native forwarder reports dropped events, in the background and mid-backoff too", async () => {
+    let focused = true;
+    const h = harness({ focused: () => focused });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.fail(true);
+      await h.fleet.refresh();
+      await h.fleet.refresh();
+      h.fail(false);
+      focused = false;
+      window.dispatchEvent(new Event("blur"));
+      const before = h.load.mock.calls.length;
+      h.emit("event.agent.status", { lane_id: 1 });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(h.load.mock.calls.length).toBe(before);
+
+      h.emit("event.client.lagged");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.load.mock.calls.length).toBe(before + 1);
+      expect(h.fleet.error()).toBeNull();
+    } finally { h.end(); }
+  });
+});
+
+describe("sortByPriority", () => {
+  it("puts pinned lanes first, then lanes that need the operator, then the most recently active", () => {
+    const quietOld = lane({ id: 1, last_activity_at: "2026-07-20T00:00:00Z" });
+    const quietNew = lane({ id: 2, last_activity_at: "2026-07-22T00:00:00Z" });
+    const waiting = lane({ id: 3, last_activity_at: "2026-07-19T00:00:00Z", agent_sessions: [agent({ status: "waiting" })] });
+    const pinned = lane({ id: 4, pinned: true, last_activity_at: "2026-07-01T00:00:00Z" });
+    const input = [quietOld, quietNew, waiting, pinned];
+    expect(sortByPriority(input).map((item) => item.id)).toEqual([4, 3, 2, 1]);
+    // The caller's array is left as it was.
+    expect(input.map((item) => item.id)).toEqual([1, 2, 3, 4]);
+  });
+});
+
+describe("how much of the fleet each load reads", () => {
+  const project = repo(1, "repomon");
+  const of = (method: `event.${string}`, params: unknown = {}) => ({ jsonrpc: "2.0" as const, method, params });
+
+  /// A source that honours the scope the way the daemon source does.
+  function harness() {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const scopes: FleetLoadScope[] = [];
+    let event!: Parameters<FleetSource["subscribe"]>[0];
+    let failing = false;
+    let cost = 1;
+    const source: FleetSource = {
+      load: async (scope = "full") => {
+        scopes.push(scope);
+        if (failing) throw new Error("request 'lane.list' timed out");
+        const lanes = [lane({ id: 10, repo: project })];
+        if (scope === "fast") return { repos: null, lanes, usage: null, terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null };
+        return { repos: [project], lanes, usage: [], terminals: [], sortReposByActivity: false, sortMode: "activity", tabSortMode: "manual", costToday: cost };
+      },
+      refreshUsage: async () => {},
+      subscribe: async (next) => { event = next; return () => {}; },
+    };
+    const view = createRoot((dispose) => { const fleet = createFleetStore(source); fleet.start(); return { fleet, dispose }; });
+    return {
+      ...view, scopes,
+      emit: (method: `event.${string}`, params: unknown = {}) => event(of(method, params)),
+      fail: (value: boolean) => { failing = value; },
+      setCost: (value: number) => { cost = value; },
+      end: () => { view.fleet.stop(); view.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); },
+    };
+  }
+
+  it("names the events that change what only a full load reads", () => {
+    for (const method of ["event.repo.added", "event.repo.removed", "event.config.changed", "event.usage.changed", "event.usage.refreshed", "event.agent.changed"] as const) {
+      expect(changesSlowParts(of(method))).toBe(true);
+    }
+    expect(changesSlowParts(of("event.repo.changed", { repo_id: 1, label: "Renamed" }))).toBe(true);
+    expect(changesSlowParts(of("event.repo.changed", { path: "/code/repomon", kind: "Worktree" }))).toBe(false);
+    expect(changesSlowParts(of("event.agent.status", { lane_id: 1 }))).toBe(false);
+    expect(changesSlowParts(of("event.file.changed", { lane_id: 1, path: "a" }))).toBe(false);
+  });
+
+  it("reads everything once, then only lanes and shells on the heartbeat, keeping the rest", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.scopes).toEqual(["full"]);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(h.scopes.slice(1).every((scope) => scope === "fast")).toBe(true);
+      expect(h.scopes.length).toBeGreaterThanOrEqual(5);
+      // What the fast loads did not read is still there.
+      expect(h.fleet.repos().map((item) => item.id)).toEqual([1]);
+      expect(h.fleet.sortMode()).toBe("activity");
+      expect(h.fleet.tabSortMode()).toBe("manual");
+      expect(h.fleet.costToday()).toBe(1);
+    } finally { h.end(); }
+  });
+
+  it("reads everything again when an event announces a change, when asked to, and as a slow safety net", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(2_500);
+      const mark = () => h.scopes.length;
+
+      let from = mark();
+      h.setCost(2);
+      h.emit("event.usage.changed");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.scopes.slice(from)).toEqual(["full"]);
+      expect(h.fleet.costToday()).toBe(2);
+
+      // A status change is fleet data, not one of the slow parts.
+      from = mark();
+      h.emit("event.agent.status", { lane_id: 10 });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.scopes.slice(from)).toEqual(["fast"]);
+
+      from = mark();
+      await h.fleet.refresh();
+      expect(h.scopes.slice(from)).toEqual(["full"]);
+
+      from = mark();
+      await vi.advanceTimersByTimeAsync(SLOW_REFRESH_MS + 1_200);
+      expect(h.scopes.slice(from).filter((scope) => scope === "full")).toHaveLength(1);
+    } finally { h.end(); }
+  });
+
+  it("does not forget a change whose full load failed", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(2_500);
+      h.fail(true);
+      h.setCost(3);
+      h.emit("event.usage.changed");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.scopes[h.scopes.length - 1]).toBe("full");
+      expect(h.fleet.costToday()).toBe(1);
+
+      h.fail(false);
+      const from = h.scopes.length;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(h.scopes[from]).toBe("full");
+      expect(h.fleet.costToday()).toBe(3);
+    } finally { h.end(); }
   });
 });

@@ -186,6 +186,24 @@ describe("fleet sidebar hiding", () => {
     expect(screen.getByTitle(/2 ahead, 1 behind upstream/)).toBeInTheDocument();
   });
 
+  it("marks a lane the daemon's latest update left out, and only that lane", () => {
+    const alpha = repo(1, "alpha");
+    const confirmed = { ...lane(10, alpha), agent_sessions: [session({ custom_label: "Confirmed", tmux_window: "lane-10" })] };
+    // What the fleet store holds for a lane, or one of a lane's agents, during its grace period.
+    const heldLane = { ...lane(11, alpha), unconfirmed: true, agent_sessions: [{ ...session({ custom_label: "Held lane", tmux_window: "lane-11" }), unconfirmed: true }] } as unknown as Lane;
+    const heldAgent = { ...lane(12, alpha), agent_sessions: [{ ...session({ custom_label: "Held agent", tmux_window: "lane-12" }), unconfirmed: true }] } as unknown as Lane;
+    const { fleet, actions } = stubs([alpha], [confirmed, heldLane, heldAgent]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    const row = (label: string) => screen.getByText(label).closest(".fleet-row") as HTMLElement;
+    expect(row("Confirmed").hasAttribute("data-stale")).toBe(false);
+    expect(row("Confirmed").getAttribute("title")).toBeNull();
+    for (const label of ["Held lane", "Held agent"]) {
+      expect(row(label).getAttribute("data-stale")).toBe("true");
+      expect(row(label).getAttribute("title")).toMatch(/Waiting for the daemon to confirm/);
+    }
+  });
+
   it("splits the lane row into a name-plus-pill line and a branch-plus-counts line", () => {
     // The row grammar is two lines: line 1 carries the name and the status pill, line 2 carries
     // the branch and the counts. A crowded single line was exactly the bug ("Upw... | ma... | 5 |

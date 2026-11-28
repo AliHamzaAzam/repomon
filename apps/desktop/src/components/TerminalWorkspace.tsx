@@ -255,7 +255,9 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
     setWarmWindows((previous) => warmTargetWindows(
       previous,
       visible,
-      available,
+      // With nothing on screen (the home screen, or a lane with no agent or shell) keep the panes
+      // that are already warm, but do not open terminal watches for ones never looked at.
+      visible.length ? available : available.filter((target) => previous.includes(target.window)),
       multitasking() ? Math.max(6, visible.length) : 6,
     ));
   });
@@ -305,7 +307,9 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
     // Keep multi-pane fit ownership fresh just like the TUI's viewport heartbeat. Without this,
     // an unchanged desktop layout loses its 15s claim and a later resize can again be denied by a
     // peer that continues heartbeating.
-    const timer = window.setInterval(() => void syncViewport(), 5_000);
+    // Nothing visible means nothing to re-assert: the effect above already published the empty
+    // viewport when the last pane left the screen.
+    const timer = window.setInterval(() => { if (visibleTargets().length) void syncViewport(); }, 5_000);
     onCleanup(() => window.clearInterval(timer));
   });
 
@@ -327,6 +331,8 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
     setWorkspaceError(null);
     try {
       await daemonCall("terminal.close", { id: target.window });
+      // The operator closed it: the fleet must not hold the tab through its missing-entity grace.
+      props.fleet.forget?.({ window: target.window });
       await props.fleet.refresh();
     } catch (error) {
       props.workspace.unmarkClosing(target.window);
@@ -631,142 +637,143 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
         )}
       </Show>
 
-      <Show
-        when={visibleTargets().length}
-        fallback={
-          <div class="relative flex items-center justify-center px-8 text-center">
-            <section class="max-w-md rounded-2xl border border-line bg-surface/80 p-8 shadow-[0_20px_60px_var(--shadow)]">
-              <div class="mx-auto mb-4 flex size-12 items-center justify-center rounded-xl border border-line bg-raised text-signal">
-                <IconTerminal size={22} />
-              </div>
-              <h2 class="text-lg font-semibold tracking-tight text-foreground">
-                {props.fleet.selectedLane()?.worktree.branch ?? "Select or create a lane"}
-              </h2>
-              <p class="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-muted">
-                {props.fleet.selectedLane() ? "Spawn an AI agent or open an interactive shell in this worktree." : "Choose a lane from the fleet sidebar or register a repository to begin."}
-              </p>
-              <Show when={props.fleet.selectedLane()}>
-                {(lane) => {
-                  const extSess = () => lane().agent_sessions.find((s) => s.external);
-                  return (
-                    <div class="mt-5 space-y-4">
-                      <Show when={extSess()}>
-                        {(ext) => (
-                          <div class="rounded-xl border border-signal/30 bg-signal/5 p-3.5 text-left">
-                            <div class="flex items-center gap-1.5 text-xs font-semibold text-signal">
-                              <IconBot size={14} />
-                              <span>External session detected</span>
-                            </div>
-                            <p class="mt-1 text-[11px] leading-relaxed text-muted">
-                              An external <strong class="text-foreground">{ext().agent}</strong> session is running in this worktree ({ext().title || "running in another terminal"}). Adopt it to bring it under full tmux management with live streaming, rate limits, and fleet mail.
-                            </p>
-                            <div class="mt-2.5">
-                              <button
-                                type="button"
-                                class="focus-ring inline-flex items-center gap-1.5 rounded-lg border border-signal bg-signal/15 px-3 py-1.5 text-xs font-medium text-signal transition-colors hover:bg-signal/25 disabled:opacity-40"
-                                onClick={() => void handleAdopt(lane(), ext())}
-                                disabled={adopting()}
-                              >
-                                <IconBot size={13} />
-                                <span>{adopting() ? "Adopting session…" : `Adopt ${ext().agent} session`}</span>
-                              </button>
-                            </div>
+      {/* The pane layer below is never unmounted: a lane with nothing to show used to swap it for
+          this empty state, which disposed every warm pane of every other lane with its scrollback
+          and draft. The empty state now covers the (hidden) pane layer instead. */}
+      <Show when={!visibleTargets().length}>
+        <div class="absolute inset-x-0 bottom-0 top-10 z-[1] flex items-center justify-center bg-background px-8 text-center" data-testid="workspace-empty-state">
+          <section class="max-w-md rounded-2xl border border-line bg-surface/80 p-8 shadow-[0_20px_60px_var(--shadow)]">
+            <div class="mx-auto mb-4 flex size-12 items-center justify-center rounded-xl border border-line bg-raised text-signal">
+              <IconTerminal size={22} />
+            </div>
+            <h2 class="text-lg font-semibold tracking-tight text-foreground">
+              {props.fleet.selectedLane()?.worktree.branch ?? "Select or create a lane"}
+            </h2>
+            <p class="mx-auto mt-2 max-w-xs text-xs leading-relaxed text-muted">
+              {props.fleet.selectedLane() ? "Spawn an AI agent or open an interactive shell in this worktree." : "Choose a lane from the fleet sidebar or register a repository to begin."}
+            </p>
+            <Show when={props.fleet.selectedLane()}>
+              {(lane) => {
+                const extSess = () => lane().agent_sessions.find((s) => s.external);
+                return (
+                  <div class="mt-5 space-y-4">
+                    <Show when={extSess()}>
+                      {(ext) => (
+                        <div class="rounded-xl border border-signal/30 bg-signal/5 p-3.5 text-left">
+                          <div class="flex items-center gap-1.5 text-xs font-semibold text-signal">
+                            <IconBot size={14} />
+                            <span>External session detected</span>
                           </div>
-                        )}
-                      </Show>
+                          <p class="mt-1 text-[11px] leading-relaxed text-muted">
+                            An external <strong class="text-foreground">{ext().agent}</strong> session is running in this worktree ({ext().title || "running in another terminal"}). Adopt it to bring it under full tmux management with live streaming, rate limits, and fleet mail.
+                          </p>
+                          <div class="mt-2.5">
+                            <button
+                              type="button"
+                              class="focus-ring inline-flex items-center gap-1.5 rounded-lg border border-signal bg-signal/15 px-3 py-1.5 text-xs font-medium text-signal transition-colors hover:bg-signal/25 disabled:opacity-40"
+                              onClick={() => void handleAdopt(lane(), ext())}
+                              disabled={adopting()}
+                            >
+                              <IconBot size={13} />
+                              <span>{adopting() ? "Adopting session…" : `Adopt ${ext().agent} session`}</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </Show>
 
-                      <div class="flex items-center justify-center gap-2">
-                        <button
-                          type="button"
-                          class="focus-ring inline-flex items-center gap-1.5 rounded-lg border border-signal/40 bg-signal/10 px-3.5 py-2 text-xs font-medium text-signal transition-colors hover:bg-signal/20"
-                          onClick={() => props.actions.spawn(lane())}
-                        >
-                          <IconPlus size={13} />
-                          <span>Spawn agent</span>
-                        </button>
-                        <button
-                          type="button"
-                          class="focus-ring inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-medium text-foreground transition-colors hover:bg-raised"
-                          onClick={() => void openShell()}
-                        >
-                          <IconTerminal size={13} />
-                          <span>Open shell</span>
-                        </button>
-                      </div>
+                    <div class="flex items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        class="focus-ring inline-flex items-center gap-1.5 rounded-lg border border-signal/40 bg-signal/10 px-3.5 py-2 text-xs font-medium text-signal transition-colors hover:bg-signal/20"
+                        onClick={() => props.actions.spawn(lane())}
+                      >
+                        <IconPlus size={13} />
+                        <span>Spawn agent</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="focus-ring inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-medium text-foreground transition-colors hover:bg-raised"
+                        onClick={() => void openShell()}
+                      >
+                        <IconTerminal size={13} />
+                        <span>Open shell</span>
+                      </button>
                     </div>
-                  );
-                }}
-              </Show>
-            </section>
-          </div>
-        }
-      >
-        <div
-          class={`terminal-layout is-${effectiveLayout()} count-${visibleTargets().length} ${multitasking() ? "is-multitasking" : ""}`}
-          style={multitasking()
-            ? {
-                "grid-template-columns": "repeat(3, minmax(0, 1fr))",
-                "--multitask-row-min-height": `${multitaskRowMinimum()}px`,
-              }
-            : undefined}
-        >
-          <For each={mountedTargets()}>
-            {(target) => {
-              const visibleIndex = createMemo(() => visibleTargets().findIndex((item) => item.window === target.window));
-              const visible = createMemo(() => visibleIndex() >= 0);
-              const closing = createMemo(() => isTargetClosing(target));
-              const paneSpan = createMemo(() => props.workspace.multitaskSpans()[target.window] ?? { columns: 1, rows: 1 });
-              // Only worth calling out the active pane when there's more than one on screen to
-              // tell apart - a lone focused pane is already unambiguous.
-              const isActivePane = createMemo(() => (
-                visible() && !closing() && effectiveLayout() !== "focused" && activeWindow() === target.window
-              ));
-              return (
-                <div
-                  class={`min-h-0 min-w-0 border-line transition-[opacity,transform,box-shadow] duration-200 ${multitasking() && visible() ? "multitask-pane" : ""} ${
-                    visible() ? "" : "warm-terminal-hidden"
-                  } ${closing() ? "pointer-events-none opacity-0 scale-[0.98]" : ""} ${
-                    isActivePane() ? "is-active-pane ring-1 ring-inset ring-signal/60" : ""
-                  }`}
-                  style={{
-                    order: visible() ? visibleIndex() : undefined,
-                    "grid-column": multitasking() && visible()
-                      ? `span ${Math.min(paneSpan().columns, 3)}`
-                      : undefined,
-                    "grid-row": multitasking() && visible() ? `span ${paneSpan().rows}` : undefined,
-                    "--pane-accent": multitasking() ? paneAccent(target) : undefined,
-                  }}
-                  aria-hidden={visible() && !closing() ? undefined : "true"}
-                  inert={!visible() || closing()}
-                  onPointerDown={() => {
-                    if (!visible() || closing()) return;
-                    setActiveWindow(target.window);
-                    props.fleet.setSelectedLaneId(target.laneId);
-                  }}
-                >
-                  <TerminalPane
-                    laneId={target.laneId}
-                    window={target.window}
-                    label={multitasking()
-                      ? `${target.repoName ?? "repo"} / ${target.branch || target.laneName || `lane ${target.laneId}`} · ${labelOf(target)}`
-                      : labelOf(target)}
-                    renderer={renderer()}
-                    focused={activeWindow() === target.window}
-                    visible={visible()}
-                    followTail={multitasking()}
-                    onMinimumHeight={(pixels) => recordPaneMinimumHeight(target.window, pixels)}
-                    shell={target.shell}
-                    fleet={props.fleet}
-                    editor={props.editor}
-                    workspace={props.workspace}
-                    onEnsureEditorOpen={props.onEnsureEditorOpen}
-                  />
-                </div>
-              );
-            }}
-          </For>
+                  </div>
+                );
+              }}
+            </Show>
+          </section>
         </div>
       </Show>
+      <div
+        class={`terminal-layout is-${effectiveLayout()} count-${visibleTargets().length} ${multitasking() ? "is-multitasking" : ""}`}
+        aria-hidden={visibleTargets().length ? undefined : "true"}
+        inert={!visibleTargets().length}
+        style={multitasking()
+          ? {
+              "grid-template-columns": "repeat(3, minmax(0, 1fr))",
+              "--multitask-row-min-height": `${multitaskRowMinimum()}px`,
+            }
+          : undefined}
+      >
+        <For each={mountedTargets()}>
+          {(target) => {
+            const visibleIndex = createMemo(() => visibleTargets().findIndex((item) => item.window === target.window));
+            const visible = createMemo(() => visibleIndex() >= 0);
+            const closing = createMemo(() => isTargetClosing(target));
+            const paneSpan = createMemo(() => props.workspace.multitaskSpans()[target.window] ?? { columns: 1, rows: 1 });
+            // Only worth calling out the active pane when there's more than one on screen to
+            // tell apart - a lone focused pane is already unambiguous.
+            const isActivePane = createMemo(() => (
+              visible() && !closing() && effectiveLayout() !== "focused" && activeWindow() === target.window
+            ));
+            return (
+              <div
+                class={`min-h-0 min-w-0 border-line transition-[opacity,transform,box-shadow] duration-200 ${multitasking() && visible() ? "multitask-pane" : ""} ${
+                  visible() ? "" : "warm-terminal-hidden"
+                } ${closing() ? "pointer-events-none opacity-0 scale-[0.98]" : ""} ${
+                  isActivePane() ? "is-active-pane ring-1 ring-inset ring-signal/60" : ""
+                }`}
+                style={{
+                  order: visible() ? visibleIndex() : undefined,
+                  "grid-column": multitasking() && visible()
+                    ? `span ${Math.min(paneSpan().columns, 3)}`
+                    : undefined,
+                  "grid-row": multitasking() && visible() ? `span ${paneSpan().rows}` : undefined,
+                  "--pane-accent": multitasking() ? paneAccent(target) : undefined,
+                }}
+                aria-hidden={visible() && !closing() ? undefined : "true"}
+                inert={!visible() || closing()}
+                onPointerDown={() => {
+                  if (!visible() || closing()) return;
+                  setActiveWindow(target.window);
+                  props.fleet.setSelectedLaneId(target.laneId);
+                }}
+              >
+                <TerminalPane
+                  laneId={target.laneId}
+                  window={target.window}
+                  label={multitasking()
+                    ? `${target.repoName ?? "repo"} / ${target.branch || target.laneName || `lane ${target.laneId}`} · ${labelOf(target)}`
+                    : labelOf(target)}
+                  renderer={renderer()}
+                  focused={activeWindow() === target.window}
+                  visible={visible()}
+                  followTail={multitasking()}
+                  onMinimumHeight={(pixels) => recordPaneMinimumHeight(target.window, pixels)}
+                  shell={target.shell}
+                  fleet={props.fleet}
+                  editor={props.editor}
+                  workspace={props.workspace}
+                  onEnsureEditorOpen={props.onEnsureEditorOpen}
+                />
+              </div>
+            );
+          }}
+        </For>
+      </div>
     </div>
   );
 }

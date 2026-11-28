@@ -74,10 +74,20 @@ export function createWorkspaceStore(fleet: FleetStore) {
   const [viewOverrides, setViewOverrides] = createSignal<Record<number, AgentView | null>>({});
   const viewWrites = new Map<number, Promise<unknown>>();
   const confirmedViews = new Map<number, AgentView | null>();
+  // The lane's saved view as the fleet last reported it. A pane can outlive its lane's row for a
+  // moment (the fleet briefly without the lane, or the row past its grace while the pane is still
+  // warm), and reading "no saved view" then would flip a Chat pane to Terminal and back.
+  const lastLaneView = new Map<number, string | null | undefined>();
+  function savedLaneView(laneId: number): string | null | undefined {
+    const lane = fleet.lanes().find((item) => item.id === laneId);
+    if (!lane) return lastLaneView.get(laneId);
+    lastLaneView.set(laneId, lane.view_mode);
+    return lane.view_mode;
+  }
   function viewFor(target: Pick<PaneTarget, "laneId" | "agent" | "shell">): AgentView {
     if (target.shell) return "terminal";
     const overrides = viewOverrides();
-    const override = Object.prototype.hasOwnProperty.call(overrides, target.laneId) ? overrides[target.laneId] : fleet.lanes().find((lane) => lane.id === target.laneId)?.view_mode;
+    const override = Object.prototype.hasOwnProperty.call(overrides, target.laneId) ? overrides[target.laneId] : savedLaneView(target.laneId);
     return resolveAgentView(override, target.agent, agentViewDefaults());
   }
   async function setView(laneId: number, view: AgentView | null) {

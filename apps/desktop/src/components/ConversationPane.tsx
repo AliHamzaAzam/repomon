@@ -17,6 +17,8 @@ import { isAgentCommand, resolveCommand } from "./agentCommands";
 import { createCommandCatalog } from "../stores/commandCatalog";
 import { createInputHistory } from "../stores/inputHistory";
 import { markChatLatency } from "../ipc/chatLatency";
+import { composerDraftKey } from "../stores/composerDrafts";
+import { isForeground } from "../stores/visibilityPolling";
 import "./conversation.css";
 
 // Session-level activity ("Whisking... (33s, 1.1k tokens)"), distinct from the per-message
@@ -45,8 +47,14 @@ export function activityLabel(activity: ActivitySnapshot): string | null {
   return parts.length ? `${activity.verb}… (${parts.join(", ")})` : `${activity.verb}…`;
 }
 
+// Must produce exactly what the daemon's `PendingDialog::summary()` produces
+// (crates/repomon-core/src/agent/prompt.rs): "{title}: {question}" when the dialog has a title,
+// else the question alone, cut to 120 characters as the first 119 plus an ellipsis. `agent.answer`
+// compares this string for equality with the daemon's own, as its guard against answering a
+// dialog that changed underneath the operator, so any drift here refuses every titled dialog
+// with "dialog changed".
 export function dialogSummary(dialog: PendingDialog): string {
-  const text = dialog.title != null ? `${dialog.title} \u2014 ${dialog.question}` : dialog.question;
+  const text = dialog.title != null ? `${dialog.title}: ${dialog.question}` : dialog.question;
   const chars = [...text];
   return chars.length > 120 ? chars.slice(0, 119).join("") + "…" : text;
 }
@@ -332,7 +340,16 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     markedFirstContent = true;
     markChatLatency("first_content_visible", props.target);
   });
-  const model = () => [...transcript.rows()].reverse().find((row) => row.item.model)?.item.model;
+  // The newest row that names a model. Scanned from the end and memoised: this used to copy and
+  // reverse every loaded row each time the composer read it.
+  const model = createMemo(() => {
+    const rows = transcript.rows();
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const named = rows[i].item.model;
+      if (named) return named;
+    }
+    return undefined;
+  });
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [following, setFollowing] = createSignal(true);
@@ -356,6 +373,9 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
   // one - that stays the poll's job (and `answer()`'s own optimistic clear), since a scan pass
   // that has not run yet is not evidence the prompt is gone.
   createEffect(() => { const found = transcriptDialog(); if (found) setDialog(found); });
+  // Moves every time the operator answers a dialog. A poll that left before the answer describes
+  // the pane as it was then, so its reply must not put the answered dialog back.
+  let dialogEpoch = 0;
   createEffect(() => {
     // Only a pane that is both visible and actually on the chat view is worth a live RPC poll; a
     // mounted-but-backgrounded Terminal-view or off-screen pane relies on the transcript-derived
@@ -366,29 +386,44 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     let polling = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
-      if (disposed) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      // A window that is hidden or not focused stops here: each poll costs the daemon a pane
+      // capture, and nobody can answer a dialog in a window they are not in. The transcript's
+      // own dialog item still latches above, and the poll resumes the moment focus returns.
+      if (disposed || !isForeground()) return;
       // Nothing running means a new dialog can only appear alongside transcript activity this
       // effect will already react to; back off to an occasional safety-net poll instead of once
       // a second so a quiet, fully idle pane stops costing the daemon's single connection.
       timer = setTimeout(() => void poll(), transcript.activity() ? 1000 : 8000);
     };
     const poll = async () => {
-      if (polling || disposed) return;
+      if (polling || disposed || !isForeground()) return;
       polling = true;
+      const issued = dialogEpoch;
       try {
         // The transcript already has an authoritative answer; do not let a slower RPC's result
         // land afterwards and clobber it back to null.
         if (!transcriptDialog()) {
           const result = await daemonCall("agent.prompt", target);
-          if (!disposed && !transcriptDialog()) setDialog(validDialog(result.dialog) ? result.dialog : null);
+          if (!disposed && issued === dialogEpoch && !transcriptDialog()) setDialog(validDialog(result.dialog) ? result.dialog : null);
         }
       } catch { /* Keep the last known prompt until the next refresh. */ }
       polling = false;
       schedule();
     };
+    const onForeground = () => { if (isForeground()) void poll(); };
+    window.addEventListener("focus", onForeground);
+    document.addEventListener("visibilitychange", onForeground);
     refreshPrompt = poll;
     void poll();
-    onCleanup(() => { disposed = true; if (timer !== undefined) clearTimeout(timer); refreshPrompt = undefined; });
+    onCleanup(() => {
+      disposed = true;
+      if (timer !== undefined) clearTimeout(timer);
+      window.removeEventListener("focus", onForeground);
+      document.removeEventListener("visibilitychange", onForeground);
+      refreshPrompt = undefined;
+    });
   });
   const followLatest = () => {
     if (!displayed() || !following()) return;
@@ -526,8 +561,11 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     const current = dialog();
     if (!current || busy()) return;
     setBusy(true); setError(null);
+    // A poll already on its way describes the dialog being answered here.
+    dialogEpoch += 1;
     try {
       await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current) });
+      dialogEpoch += 1;
       setDialog(null);
     } catch (cause) { setError(String(cause)); await refreshPrompt?.(); }
     finally { setBusy(false); }
@@ -632,9 +670,13 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     <footer class="conversation-footer" classList={{"is-pending": !!dialog()}}>
       <Show when={dialog()} fallback={<div class="conversation-terminal-line"><Show when={transcript.activity() && activityLabel(transcript.activity()!)}>{(label) => <span class="conversation-activity">{label()}</span>}</Show><Show when={props.lane}><span class="conversation-compact-context"><strong>{props.lane!.repo.label ?? props.lane!.repo.name}</strong><span>{props.lane!.worktree.branch ?? "Detached HEAD"}</span><Show when={props.lane!.state?.dirty}><span>{props.lane!.state.dirty.staged} staged · {props.lane!.state.dirty.unstaged} unstaged</span></Show></span></Show><Show when={props.onCommand}><button class="conversation-controls focus-ring" onClick={() => void controls()}>Agent controls</button></Show><button class="conversation-tail focus-ring" onClick={props.onTerminal} aria-label="Expand terminal">Open live terminal <IconChevronRight size={12} /></button></div>}>{(pending) => <PendingDecision dialog={pending()} busy={busy()} onAnswer={(index) => void answer(index)} />}</Show>
       <Show when={error()}><p class="text-xs text-fault px-5 py-2" role="alert">{error()}</p></Show>
+      {/* The watch is being re-established after a timeout or a dropped connection. The loaded
+          rows stay; say that they may be behind rather than presenting them as live. */}
+      <Show when={transcript.retrying() && transcript.rows().length > 0}><p class="text-xs text-muted px-5 py-2" role="status">Reconnecting to this conversation. Newer messages may be missing.</p></Show>
       <AttachmentComposer kind={props.kind} model={transcript.activity()?.model ?? model()} disabled={!!dialog()} busy={busy()} onSelectEffort={(id) => void selectEffort(id)} onSend={send}
         catalog={catalog()} catalogError={!!catalogError()} catalogLoading={catalogLoading()} onSelectModel={(id) => void selectModel(id)}
         displayed={displayed}
+        draftKey={composerDraftKey(props.target.lane_id, props.target.window)}
         history={inputHistory().entries.map((entry) => entry.text)} historyUnavailable={inputHistory().source === "none"} historyError={inputHistoryError()} />
     </footer>
     </div>

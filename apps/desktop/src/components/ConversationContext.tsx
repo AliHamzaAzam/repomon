@@ -1,8 +1,8 @@
-import { For, Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { For, Show, createEffect, createMemo } from "solid-js";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { Lane, PullRequestSummary } from "../bindings";
+import type { Lane } from "../bindings";
 import { agentStateIn, agentStateReason, stateIndicator } from "../stores/fleet";
-import { daemonCall } from "../ipc/rpc";
+import { pullRequests, refreshPullRequests } from "../stores/pullRequests";
 import { IconGitBranch, IconChevronRight, AgentIcon } from "./icons";
 
 // Mirrors the fleet sidebar's own status dot exactly (FleetSidebar.tsx's LaneRow): Tailwind's
@@ -13,13 +13,16 @@ function agentDotClass(tone: string): string {
 }
 
 export default function ConversationContext(props: { lane: Lane; visible: boolean; onChanges?: () => void; onFocusAgent?: (window: string) => void }) {
-  const [prs, setPrs] = createSignal<PullRequestSummary[]>([]);
+  // One fleet-wide list shared with the home screen and every other rail: showing this rail asks
+  // for it only when the shared copy has gone stale, instead of once per pane.
+  const prs = createMemo(() => {
+    const repoId = props.lane.repo.id;
+    return pullRequests().filter((pr) => pr.repo_id === repoId);
+  });
   createEffect(() => {
     if (!props.visible) return;
-    const repoId = props.lane.repo.id;
-    let disposed = false;
-    void daemonCall("repo.pull_requests").then((items) => { if (!disposed) setPrs(items.filter((pr) => pr.repo_id === repoId)); }).catch(() => undefined);
-    onCleanup(() => { disposed = true; });
+    props.lane.repo.id;
+    void refreshPullRequests();
   });
   const dirty = () => props.lane.state.dirty;
   return <aside class="context-rail conversation-context" aria-label="Lane context">
