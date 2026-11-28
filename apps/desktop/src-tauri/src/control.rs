@@ -49,14 +49,30 @@ pub fn is_service_managed() -> bool {
         .unwrap_or(false)
 }
 
-#[tauri::command]
-pub fn daemon_service_info() -> DaemonServiceInfo {
-    let status_str = service::status().unwrap_or_else(|e| format!("error: {e}"));
-    let service_managed = is_service_managed();
-    DaemonServiceInfo {
-        service_managed,
-        status: status_str,
+/// Build the service summary from one status query. The status command is a child process
+/// (`launchctl`, `systemctl`, `sc`), so it is run once and both fields are read from its output.
+fn service_info(status: Result<String, String>) -> DaemonServiceInfo {
+    match status {
+        Ok(status) => DaemonServiceInfo {
+            service_managed: service_is_installed(&status),
+            status,
+        },
+        Err(error) => DaemonServiceInfo {
+            service_managed: false,
+            status: format!("error: {error}"),
+        },
     }
+}
+
+/// Reports whether a system service manages the daemon. Async and on the blocking pool: as a
+/// synchronous command it ran the status child process, twice, on the main thread.
+#[tauri::command]
+pub async fn daemon_service_info() -> DaemonServiceInfo {
+    tauri::async_runtime::spawn_blocking(|| {
+        service_info(service::status().map_err(|error| error.to_string()))
+    })
+    .await
+    .unwrap_or_else(|error| service_info(Err(error.to_string())))
 }
 
 #[tauri::command]
@@ -187,5 +203,31 @@ mod tests {
         assert!(service_is_installed("active"));
         assert!(service_is_installed("Running"));
         assert!(service_is_installed("com.repomon.daemon = 1234"));
+    }
+
+    #[test]
+    fn service_info_reads_both_fields_from_one_status() {
+        assert_eq!(
+            service_info(Ok("active".into())),
+            DaemonServiceInfo {
+                service_managed: true,
+                status: "active".into(),
+            }
+        );
+        assert_eq!(
+            service_info(Ok("not installed".into())),
+            DaemonServiceInfo {
+                service_managed: false,
+                status: "not installed".into(),
+            }
+        );
+        // A status command that could not run is reported, and never counts as managed.
+        assert_eq!(
+            service_info(Err("systemctl not found".into())),
+            DaemonServiceInfo {
+                service_managed: false,
+                status: "error: systemctl not found".into(),
+            }
+        );
     }
 }
