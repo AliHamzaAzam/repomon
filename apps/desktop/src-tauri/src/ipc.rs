@@ -1,14 +1,21 @@
+use std::sync::OnceLock;
+
 use anyhow::Error;
 use repomon_core::protocol::{Notification, RpcError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::ipc::Channel;
-use tauri::{State, Webview};
+use tauri::{AppHandle, State, Webview};
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::state::AppState;
 
 const NOT_CONNECTED: i64 = -32098;
+/// The daemon took the request and did not answer within the client's ceiling. Unlike every
+/// other host error this one does not mean the request failed: the daemon still holds it and
+/// runs it when it gets there. Callers that would otherwise retry (terminal input above all)
+/// need to tell the two apart, or a slow daemon gets everything typed twice.
+const TIMED_OUT: i64 = -32097;
 /// Synthetic event delivered in place of the daemon events a slow listener missed.
 pub(crate) const CLIENT_LAGGED_EVENT: &str = "event.client.lagged";
 
@@ -39,15 +46,32 @@ impl From<&RpcError> for RpcFailure {
     }
 }
 
+/// The shared client reports its per-call timeout as a plain message, so this is matched by
+/// shape. A message that stops matching degrades to the generic host code, never to a wrong one.
+fn is_call_timeout(message: &str) -> bool {
+    message.starts_with("request '") && message.ends_with("' timed out")
+}
+
 pub(crate) fn map_call_error(error: Error) -> RpcFailure {
-    error
-        .downcast_ref::<RpcError>()
-        .map(RpcFailure::from)
-        .unwrap_or_else(|| RpcFailure {
-            code: -32000,
-            message: error.to_string(),
-            data: None,
-        })
+    if let Some(rpc) = error.downcast_ref::<RpcError>() {
+        return RpcFailure::from(rpc);
+    }
+    let message = error.to_string();
+    RpcFailure {
+        code: if is_call_timeout(&message) {
+            TIMED_OUT
+        } else {
+            -32000
+        },
+        message,
+        data: None,
+    }
+}
+
+/// Whether `REPOMON_ENERGY_TRACE` is set. Read once: the check sits on every daemon call.
+pub(crate) fn energy_trace() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("REPOMON_ENERGY_TRACE").is_some())
 }
 
 /// The event a listener receives instead of the `skipped` events it was too slow for. Stores
@@ -62,7 +86,7 @@ pub async fn daemon_call(
     method: String,
     params: Option<Value>,
 ) -> Result<Value, RpcFailure> {
-    if std::env::var_os("REPOMON_ENERGY_TRACE").is_some() {
+    if energy_trace() {
         eprintln!("energy ipc {method}");
     }
     let client = state.client.get().ok_or_else(RpcFailure::not_connected)?;
@@ -89,6 +113,7 @@ async fn forward_ui_events(
 
 #[tauri::command]
 pub async fn daemon_subscribe(
+    app: AppHandle,
     webview: Webview,
     state: State<'_, AppState>,
     on_event: Channel<Notification>,
@@ -96,7 +121,7 @@ pub async fn daemon_subscribe(
     // The demux owns the single daemon subscription; UI listeners get the non-bytes stream
     // it re-broadcasts, so the terminal byte firehose is never cloned into (and dropped by)
     // this channel.
-    crate::terminal::ensure_demux(&state).await?;
+    crate::terminal::ensure_demux(&app, &state).await?;
     let events = state.ui_events.subscribe();
     let forwarder = tauri::async_runtime::spawn(forward_ui_events(events, on_event));
     // One forwarder per webview. The frontend subscribes once and fans out in JS; if a webview
@@ -118,7 +143,9 @@ mod tests {
     use anyhow::anyhow;
     use serde_json::json;
 
-    use super::{CLIENT_LAGGED_EVENT, NOT_CONNECTED, RpcFailure, lagged_event, map_call_error};
+    use super::{
+        CLIENT_LAGGED_EVENT, NOT_CONNECTED, RpcFailure, TIMED_OUT, lagged_event, map_call_error,
+    };
     use repomon_core::protocol::RpcError;
 
     #[test]
@@ -141,6 +168,27 @@ mod tests {
         assert_eq!(error.code, -32000);
         assert_eq!(error.message, "socket closed");
         assert_eq!(RpcFailure::not_connected().code, NOT_CONNECTED);
+    }
+
+    #[test]
+    fn a_client_timeout_gets_its_own_code_because_the_request_may_still_run() {
+        // The exact text the shared client produces when a call outlives its ceiling.
+        let error = map_call_error(anyhow!("request 'agent.send_input' timed out"));
+        assert_eq!(error.code, TIMED_OUT);
+        assert_eq!(error.message, "request 'agent.send_input' timed out");
+
+        // Other transport failures did not reach the daemon and keep the generic host code.
+        assert_eq!(
+            map_call_error(anyhow!("daemon connection closed")).code,
+            -32000
+        );
+        // A daemon error that merely mentions a timeout is the daemon's own answer.
+        let answered = RpcError {
+            code: -32000,
+            message: "request 'x' timed out".into(),
+            data: None,
+        };
+        assert_eq!(map_call_error(answered.into()).code, -32000);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { clearMocks } from "@tauri-apps/api/mocks";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { DaemonRpcError } from "./rpc";
@@ -11,8 +11,11 @@ import {
   isTerminalReleaseChord,
   takeWheelBatch,
   terminalPointerCell,
+  terminalWatchRetryDelay,
   translateKeyboardKey,
+  watchTerminal,
   wheelLines,
+  type TerminalStreamState,
 } from "./term";
 
 const daemonCallMock = vi.hoisted(() => vi.fn().mockResolvedValue(null));
@@ -83,6 +86,30 @@ describe("createTerminalFrameGate", () => {
     gate.open();
     expect(seen).toEqual(["bytes:1", "grid:120x40", "bytes:2"]);
   });
+
+  it("passes stream states through in order with the frames around them", () => {
+    const seen: string[] = [];
+    const gate = createTerminalFrameGate(
+      (bytes) => seen.push(`bytes:${bytes[0]}`),
+      ({ cols, rows }) => seen.push(`grid:${cols}x${rows}`),
+      (state) => seen.push(`state:${state}`),
+    );
+    // A slow first repaint: the host says so, then delivers it, then says it is live again.
+    gate.push({ type: "state", state: "stalled" });
+    gate.push({ type: "grid", cols: 80, rows: 24 });
+    gate.push({ type: "bytes", bytes: Uint8Array.of(1) });
+    gate.push({ type: "state", state: "live" });
+    expect(seen).toEqual([]);
+    gate.open();
+    gate.push({ type: "state", state: "closed" });
+    expect(seen).toEqual(["state:stalled", "grid:80x24", "bytes:1", "state:live", "state:closed"]);
+  });
+
+  it("ignores states when the caller does not ask for them", () => {
+    const gate = createTerminalFrameGate(() => undefined);
+    gate.open();
+    expect(() => gate.push({ type: "state", state: "stalled" })).not.toThrow();
+  });
 });
 
 describe("decodeTerminalChannelFrame", () => {
@@ -97,6 +124,79 @@ describe("decodeTerminalChannelFrame", () => {
       rows: 40,
     });
     expect(decodeTerminalChannelFrame(Uint8Array.of(1, 0).buffer)).toBeNull();
+  });
+
+  it("decodes the stream state frame without disturbing the older tags", () => {
+    const states: Array<[number, TerminalStreamState]> = [[0, "live"], [1, "stalled"], [2, "closed"]];
+    for (const [code, state] of states) {
+      expect(decodeTerminalChannelFrame(Uint8Array.of(2, code).buffer)).toEqual({ type: "state", state });
+    }
+    // A state this build does not know, or a malformed frame, is dropped rather than guessed at.
+    expect(decodeTerminalChannelFrame(Uint8Array.of(2, 9).buffer)).toBeNull();
+    expect(decodeTerminalChannelFrame(Uint8Array.of(2).buffer)).toBeNull();
+    expect(decodeTerminalChannelFrame(Uint8Array.of(2, 0, 0).buffer)).toBeNull();
+    expect(decodeTerminalChannelFrame(Uint8Array.of(3, 0).buffer)).toBeNull();
+    // Tag 0 is still output, even when its payload happens to look like a state frame.
+    expect(decodeTerminalChannelFrame(Uint8Array.of(0, 2).buffer)).toEqual({ type: "bytes", bytes: Uint8Array.of(2) });
+  });
+
+  it("hands out output as a view of the message buffer instead of a copy", () => {
+    const buffer = Uint8Array.of(0, 104, 105).buffer;
+    const frame = decodeTerminalChannelFrame(buffer);
+    expect(frame?.type).toBe("bytes");
+    const bytes = (frame as { bytes: Uint8Array }).bytes;
+    expect(bytes.buffer).toBe(buffer);
+    expect(bytes.byteOffset).toBe(1);
+    expect(Array.from(bytes)).toEqual([104, 105]);
+    // An empty output frame is still a frame.
+    expect(decodeTerminalChannelFrame(Uint8Array.of(0).buffer)).toEqual({ type: "bytes", bytes: new Uint8Array(0) });
+  });
+});
+
+describe("watchTerminal", () => {
+  it("delivers bytes, grids and stream states from the host channel in order", async () => {
+    const seen: string[] = [];
+    let channel: { onmessage: (buffer: ArrayBuffer) => void } | undefined;
+    const commands: string[] = [];
+    mockIPC((command, args) => {
+      commands.push(command);
+      if (command === "term_watch") {
+        channel = (args as { onBytes: { onmessage: (buffer: ArrayBuffer) => void } }).onBytes;
+        // The host reports a slow repaint, then delivers it, before the call itself returns.
+        channel.onmessage(Uint8Array.of(2, 1).buffer);
+        channel.onmessage(Uint8Array.of(1, 0, 100, 0, 30).buffer);
+        channel.onmessage(Uint8Array.of(0, 65).buffer);
+        channel.onmessage(Uint8Array.of(2, 0).buffer);
+        return { cols: 80, rows: 24, generation: 3, sequence: 7 };
+      }
+      return null;
+    });
+
+    const watch = await watchTerminal(
+      { laneId: 7, window: "lane-7" },
+      (bytes) => seen.push(`bytes:${bytes[0]}`),
+      (ack) => seen.push(`ack:${ack.cols}x${ack.rows}`),
+      ({ cols, rows }) => seen.push(`grid:${cols}x${rows}`),
+      (state) => seen.push(`state:${state}`),
+    );
+    expect(seen).toEqual(["ack:80x24", "state:stalled", "grid:100x30", "bytes:65", "state:live"]);
+
+    channel?.onmessage(Uint8Array.of(2, 2).buffer);
+    expect(seen[seen.length - 1]).toBe("state:closed");
+
+    await watch.stop();
+    expect(commands).toEqual(["term_watch", "term_unwatch"]);
+    // Nothing reaches the pane after it stopped watching.
+    channel?.onmessage(Uint8Array.of(0, 66).buffer);
+    expect(seen[seen.length - 1]).toBe("state:closed");
+  });
+});
+
+describe("terminalWatchRetryDelay", () => {
+  it("tries quickly three times, then backs off from two seconds to thirty and stays there", () => {
+    const delays = Array.from({ length: 10 }, (_, attempt) => terminalWatchRetryDelay(attempt));
+    expect(delays).toEqual([0, 300, 900, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+    expect(terminalWatchRetryDelay(10_000)).toBe(30_000);
   });
 });
 
@@ -246,4 +346,5 @@ describe("createInputCoalescer", () => {
       expect(firstCode >= 0xdc00 && firstCode <= 0xdfff).toBe(false);
     }
   });
+
 });

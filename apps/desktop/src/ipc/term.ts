@@ -161,16 +161,30 @@ export function recordTrace(type: string, windowName: string | undefined, bytes:
   }
 }
 
+/** What the host says about the stream behind a pane. `stalled`: sync was lost and the repaint
+ *  that restores it has not arrived, so what is on screen may be out of date. `closed`: the
+ *  daemon ended the stream and nothing more will arrive on this watch. */
+export type TerminalStreamState = "live" | "stalled" | "closed";
+
 export type TerminalChannelFrame =
   | { type: "bytes"; bytes: Uint8Array }
-  | { type: "grid"; cols: number; rows: number };
+  | { type: "grid"; cols: number; rows: number }
+  | { type: "state"; state: TerminalStreamState };
+
+const STREAM_STATES: readonly TerminalStreamState[] = ["live", "stalled", "closed"];
 
 export function decodeTerminalChannelFrame(buffer: ArrayBuffer): TerminalChannelFrame | null {
   const frame = new Uint8Array(buffer);
-  if (frame[0] === 0) return { type: "bytes", bytes: frame.slice(1) };
+  // A view, not a copy: every channel message arrives in a buffer of its own that nothing else
+  // writes to, so the consumer may keep the view for as long as it likes.
+  if (frame[0] === 0) return { type: "bytes", bytes: frame.subarray(1) };
   if (frame[0] === 1 && frame.length === 5) {
     const view = new DataView(buffer);
     return { type: "grid", cols: view.getUint16(1), rows: view.getUint16(3) };
+  }
+  if (frame[0] === 2 && frame.length === 2) {
+    const state = STREAM_STATES[frame[1]];
+    return state ? { type: "state", state } : null;
   }
   return null;
 }
@@ -178,6 +192,7 @@ export function decodeTerminalChannelFrame(buffer: ArrayBuffer): TerminalChannel
 export function createTerminalFrameGate(
   onBytes: (bytes: Uint8Array) => void,
   onGrid: (grid: TerminalGrid) => void = () => undefined,
+  onState: (state: TerminalStreamState) => void = () => undefined,
 ) {
   let active = true;
   let streaming = false;
@@ -185,7 +200,8 @@ export function createTerminalFrameGate(
 
   const dispatch = (frame: TerminalChannelFrame) => {
     if (frame.type === "bytes") onBytes(frame.bytes);
-    else onGrid(frame);
+    else if (frame.type === "grid") onGrid(frame);
+    else onState(frame.state);
   };
 
   return {
@@ -212,15 +228,16 @@ export async function watchTerminal(
   onBytes: (bytes: Uint8Array) => void,
   onReady?: (ack: TermWatchAck) => void,
   onGrid?: (grid: TerminalGrid) => void,
+  onState?: (state: TerminalStreamState) => void,
 ): Promise<{ ack: TermWatchAck; stop: () => Promise<void> }> {
   const channel = new Channel<ArrayBuffer>();
-  const gate = createTerminalFrameGate(onBytes, onGrid);
+  const gate = createTerminalFrameGate(onBytes, onGrid, onState);
   channel.onmessage = (buffer) => {
     const frame = decodeTerminalChannelFrame(buffer);
     if (!frame) return;
     if (frame.type === "bytes") {
       recordTrace("CHANNEL_ONMESSAGE", target.window, frame.bytes);
-    } else {
+    } else if (frame.type === "grid") {
       recordTrace("CHANNEL_GRID", target.window, `${frame.cols}x${frame.rows}`);
     }
     gate.push(frame);
@@ -254,6 +271,15 @@ export async function watchTerminal(
       await invoke("term_unwatch", { window: target.window });
     },
   };
+}
+
+/** Delay before watch attempt `attempt` (0-based). Three quick tries cover an agent that is still
+ *  booting. After that the pane keeps trying for as long as it is mounted, backing off from two
+ *  seconds to thirty so a daemon that is down or starved is not hammered. */
+export function terminalWatchRetryDelay(attempt: number): number {
+  const quick = [0, 300, 900];
+  if (attempt < quick.length) return quick[Math.max(0, attempt)];
+  return Math.min(30_000, 2_000 * 2 ** Math.min(attempt - quick.length, 10));
 }
 
 export function createInputCoalescer(target: TerminalTarget, onError?: (error: unknown) => void) {

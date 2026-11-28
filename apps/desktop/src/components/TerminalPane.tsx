@@ -15,10 +15,12 @@ import {
   recordTrace,
   takeWheelBatch,
   terminalPointerCell,
+  terminalWatchRetryDelay,
   translateKeyboardKey,
   watchTerminal,
   wheelLines,
   type TerminalRenderer,
+  type TerminalStreamState,
   type TerminalTarget,
 } from "../ipc/term";
 import {
@@ -174,8 +176,14 @@ export default function TerminalPane(props: TerminalPaneProps) {
   let retryWatch: (() => void) | undefined;
   // Generation checks prevent a delayed retry from replacing or orphaning a newer watch.
   let watchRun = 0;
+  // Ends the wait before the next watch attempt early: "Retry now", and cleanup.
+  let wakeWatchRetry: (() => void) | undefined;
   const [viewError, setViewError] = createSignal<string | null>(null);
-  const [transportError, setTransportError] = createSignal<string | null>(null);
+  // The watch could not be opened. It is retried automatically for as long as the pane exists.
+  const [watchError, setWatchError] = createSignal<string | null>(null);
+  // Something the user asked for did not happen. Stays until dismissed.
+  const [actionError, setActionError] = createSignal<string | null>(null);
+  const [streamState, setStreamState] = createSignal<TerminalStreamState>("live");
   const [retrying, setRetrying] = createSignal(false);
   const [ready, setReady] = createSignal(false);
   const [finding, setFinding] = createSignal(false);
@@ -243,6 +251,19 @@ export default function TerminalPane(props: TerminalPaneProps) {
   function errorMessage(error: unknown) {
     return error instanceof Error ? error.message : String(error);
   }
+
+  // The alert for a watch that will not open. Hidden behind the Chat view, where the terminal
+  // is not what the user is looking at.
+  const shownWatchError = () => (terminalShown() ? watchError() : null);
+
+  // One quiet line in the header for states that need no action from the user: they resolve by
+  // themselves, and the line goes away when they do.
+  const streamStatus = () => {
+    if (!terminalShown() || shownWatchError()) return null;
+    if (streamState() === "closed") return "Terminal closed";
+    if (streamState() === "stalled") return "Screen out of date, refreshing";
+    return null;
+  };
 
   function followTailIfNeeded() {
     if (
@@ -424,7 +445,12 @@ export default function TerminalPane(props: TerminalPaneProps) {
       if ((props.renderer ?? "dom") !== "dom") await preloadTerminalFont();
       if (disposed) return;
 
-      input = createInputCoalescer(target, (error) => setTransportError(errorMessage(error)));
+      // An input failure says nothing about the stream, so it is not the transport alert and its
+      // button must not reopen a healthy watch.
+      const inputFailed = (error: unknown) => {
+        if (!disposed) setActionError(`Input not delivered: ${errorMessage(error)}`);
+      };
+      input = createInputCoalescer(target, inputFailed);
       const initialApp = readTerminalAppearance();
       const initialTheme = terminalTheme(container, initialApp);
       setPaneBg(initialTheme.background);
@@ -437,7 +463,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
         // because the app's own window cannot navigate off to an external site.
         linkHandler: {
           activate: (_event, uri) => {
-            void openUrl(uri).catch((error: unknown) => setTransportError(errorMessage(error)));
+            void openUrl(uri).catch((error: unknown) => setActionError(`Could not open link: ${errorMessage(error)}`));
           },
         },
         fontFamily: terminalFontFamily(initialApp.fontFamily),
@@ -551,7 +577,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
         const translated = translateKeyboardKey(event);
         if (!translated) return true;
         event.preventDefault();
-        void input?.key(translated).catch((error: unknown) => setTransportError(errorMessage(error)));
+        void input?.key(translated).catch(inputFailed);
         return false;
       });
       terminal.onData((data) => input?.push(data));
@@ -727,7 +753,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
             if (!result.forwarded && !disposed) current.scrollLines(batch.ticks);
           })
           .catch((error) => {
-            if (!disposed) setTransportError(errorMessage(error));
+            if (!disposed) setActionError(`Scroll not delivered: ${errorMessage(error)}`);
           })
           .finally(() => {
             scrollRequestInFlight = false;
@@ -848,19 +874,35 @@ export default function TerminalPane(props: TerminalPaneProps) {
       };
       window.addEventListener("repomon:terminal-appearance-changed", onAppearanceChanged);
 
-      // Retry transient boot failures, using a generation guard so stale attempts cannot replace or
-      // orphan the current watch.
-      const openWatch = async () => {
+      // The host has ended a watch run's stream (its window is gone). Remembered per run so a
+      // close that arrives with the first frames is acted on once that run has settled.
+      let closedRun = 0;
+      const waitForRetry = (ms: number) => new Promise<void>((resolve) => {
+        const timer = setTimeout(done, ms);
+        function done() {
+          clearTimeout(timer);
+          if (wakeWatchRetry === done) wakeWatchRetry = undefined;
+          resolve();
+        }
+        wakeWatchRetry = done;
+      });
+
+      // Open the watch and keep at it for as long as the pane is mounted: three quick tries for
+      // an agent that is still booting, then a capped backoff. A generation guard keeps stale
+      // attempts from replacing or orphaning the current watch. `afterClose` is the quiet variant
+      // used once the host reported the stream closed: the window is most likely gone, which is
+      // not an error to show, but it may be opened again under the same name.
+      const openWatch = async (afterClose = false) => {
         const run = ++watchRun;
         const previousStop = stopWatch;
         stopWatch = undefined;
         if (previousStop) await previousStop().catch(() => undefined);
         if (disposed || run !== watchRun) return;
 
-        const backoffMs = [0, 300, 900];
-        for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
-          if (attempt > 0) {
-            await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]));
+        for (let attempt = 0; ; attempt += 1) {
+          const delay = terminalWatchRetryDelay(afterClose ? attempt + 3 : attempt);
+          if (delay > 0) {
+            await waitForRetry(delay);
             if (disposed || run !== watchRun) return;
           }
           try {
@@ -869,41 +911,53 @@ export default function TerminalPane(props: TerminalPaneProps) {
               (bytes) => {
                 writeIncoming(bytes);
               },
-              (ack) => applyGrid(ack.cols, ack.rows),
+              (ack) => {
+                // Before any queued frame is released, so a state the host sent with the first
+                // frames is not overwritten.
+                setStreamState("live");
+                applyGrid(ack.cols, ack.rows);
+              },
               ({ cols, rows }) => applyGrid(cols, rows),
+              (state) => {
+                if (disposed || run !== watchRun) return;
+                setStreamState(state);
+                if (state !== "closed") return;
+                closedRun = run;
+                if (stopWatch) void openWatch(true);
+              },
             );
             if (disposed || run !== watchRun) {
               await watch.stop();
               return;
             }
-            stopWatch = async () => {
-              if (onAppearanceChanged) {
-                window.removeEventListener("repomon:terminal-appearance-changed", onAppearanceChanged);
-                onAppearanceChanged = undefined;
-              }
-              await watch.stop();
-            };
-            setTransportError(null);
+            // The appearance listener belongs to the pane, not to one watch: a pane that reopens
+            // its watch must keep following theme and font changes. Cleanup removes it.
+            stopWatch = () => watch.stop();
+            setWatchError(null);
+            setRetrying(false);
             if (props.focused && terminalShown() && terminal) terminal.focus();
+            if (closedRun === run) void openWatch(true);
             return;
           } catch (error) {
             if (disposed || run !== watchRun) return;
-            if (attempt === backoffMs.length - 1) setTransportError(errorMessage(error));
+            setRetrying(false);
+            // The quick tries are silent. From the third failure on the pane says what is wrong
+            // and keeps trying by itself.
+            if (!afterClose && attempt >= 2) setWatchError(errorMessage(error));
           }
         }
       };
 
+      // "Retry now": skip the rest of the current wait. The loop above is always the one retrying.
       retryWatch = () => {
         if (disposed || retrying()) return;
         setRetrying(true);
-        void openWatch().finally(() => {
-          if (!disposed) setRetrying(false);
-        });
+        wakeWatchRetry?.();
       };
 
       await openWatch();
     })().catch((error: unknown) => {
-      if (!disposed) setTransportError(errorMessage(error));
+      if (!disposed) setActionError(`Terminal could not start: ${errorMessage(error)}`);
     });
   });
 
@@ -952,6 +1006,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
       clearTimeout(syncTimer);
       syncTimer = undefined;
     }
+    wakeWatchRetry?.();
     input?.dispose();
     input = undefined;
     void stopWatch?.();
@@ -1064,25 +1119,28 @@ export default function TerminalPane(props: TerminalPaneProps) {
           </form>
         </Show>
         <div class="ml-2 flex shrink-0 items-center gap-2">
+          <Show when={streamStatus()}>
+            <span role="status" class="max-w-56 truncate font-mono text-[10px] normal-case tracking-normal text-muted">{streamStatus()}</span>
+          </Show>
           <Show when={!props.shell && !finding()}>
             <Show when={view() === "conversation"}><TranscriptDetailToggle value={detail()} onChange={setDetail} /></Show>
             <ViewToggle value={view()} onChange={setView} />
           </Show>
         </div>
       </div>
-      <Show when={viewError() || (terminalShown() && transportError())}>
+      <Show when={viewError() || actionError() || shownWatchError()}>
         <div
           role="alert"
           class="absolute inset-x-4 top-10 z-20 flex items-center justify-between gap-3 rounded-xl border border-fault/30 bg-surface p-3 text-xs text-fault shadow-lg"
         >
-          <span>{viewError() ? `Could not save view: ${viewError()}` : `Terminal transport unavailable: ${transportError()}`}</span>
+          <span>{viewError() ? `Could not save view: ${viewError()}` : actionError() ?? `Terminal transport unavailable: ${shownWatchError()}`}</span>
           <button
             type="button"
             class="focus-ring shrink-0 rounded-md border border-fault/40 px-2 py-1 font-medium text-fault transition-colors hover:bg-fault/10 disabled:opacity-50"
-            disabled={!viewError() && retrying()}
-            onClick={() => viewError() ? setViewError(null) : retryWatch?.()}
+            disabled={!viewError() && !actionError() && retrying()}
+            onClick={() => viewError() ? setViewError(null) : actionError() ? setActionError(null) : retryWatch?.()}
           >
-            {viewError() ? "Dismiss" : retrying() ? "Retrying…" : "Retry"}
+            {viewError() || actionError() ? "Dismiss" : retrying() ? "Retrying…" : "Retry now"}
           </button>
         </div>
       </Show>

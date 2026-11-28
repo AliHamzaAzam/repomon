@@ -3,14 +3,18 @@ import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FleetStore } from "../stores/fleet";
+import type { TermWatchAck, TerminalGrid, TerminalStreamState } from "../ipc/term";
 import TerminalPane, { devicePixelAlignedInsets } from "./TerminalPane";
 
 const watchTerminalMock = vi.hoisted(() => vi.fn());
 const daemonCallMock = vi.hoisted(() => vi.fn().mockResolvedValue(null));
 const terminalInstances = vi.hoisted(() => [] as Array<{
+  cols: number;
   rows: number;
   refresh: ReturnType<typeof vi.fn>;
   scrollToBottom: ReturnType<typeof vi.fn>;
+  write: (data: string | Uint8Array, callback?: () => void) => void;
+  resize: (cols: number, rows: number) => void;
 }>);
 
 vi.mock("../ipc/term", async () => {
@@ -336,8 +340,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+type WatchCallbacks = {
+  bytes: (bytes: Uint8Array) => void;
+  ready: (ack: TermWatchAck) => void;
+  grid: (grid: TerminalGrid) => void;
+  state: (state: TerminalStreamState) => void;
+};
+
+/** A watch that opens like the real one (the ack is applied before anything else) and hands the
+ *  test the callbacks the host would drive. */
+function openingWatch(ack: TermWatchAck = { cols: 80, rows: 24, generation: 1, sequence: 1 }) {
+  const opened: WatchCallbacks[] = [];
+  const stop = vi.fn().mockResolvedValue(undefined);
+  const open = async (_target: unknown, bytes: WatchCallbacks["bytes"], ready: WatchCallbacks["ready"], grid: WatchCallbacks["grid"], state: WatchCallbacks["state"]) => {
+    ready(ack);
+    opened.push({ bytes, ready, grid, state });
+    return { ack, stop };
+  };
+  return { opened, stop, open };
+}
+
 describe("TerminalPane transport recovery", () => {
-  it("retries a failed watch twice before offering a manual retry", async () => {
+  it("shows a failed watch after three quick tries and offers to retry now", async () => {
     const stop = vi.fn().mockResolvedValue(undefined);
     watchTerminalMock
       .mockRejectedValueOnce(new Error("boot screen still changing"))
@@ -365,7 +389,8 @@ describe("TerminalPane transport recovery", () => {
       "Terminal transport unavailable: watch could not open",
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    // The pane is already retrying by itself. The button only skips the wait.
+    fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
     expect(screen.getByRole("button", { name: "Retrying…" })).toBeDisabled();
     await flushMicrotasks();
     expect(watchTerminalMock).toHaveBeenCalledTimes(4);
@@ -374,8 +399,143 @@ describe("TerminalPane transport recovery", () => {
       expect.any(Function),
       expect.any(Function),
       expect.any(Function),
+      expect.any(Function),
     );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps retrying a failed watch by itself, backing off, until it opens", async () => {
+    watchTerminalMock
+      .mockRejectedValueOnce(new Error("daemon connection is still starting"))
+      .mockRejectedValueOnce(new Error("daemon connection is still starting"))
+      .mockRejectedValueOnce(new Error("daemon connection is still starting"))
+      .mockRejectedValueOnce(new Error("request 'agent.watch_bytes' timed out"))
+      .mockRejectedValueOnce(new Error("request 'agent.watch_bytes' timed out"))
+      .mockResolvedValue({
+        ack: { cols: 120, rows: 40, generation: 1, sequence: 9 },
+        stop: vi.fn().mockResolvedValue(undefined),
+      });
+
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" />);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(900);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("alert")).toHaveTextContent("daemon connection is still starting");
+
+    // Nobody clicks anything from here on.
+    await vi.advanceTimersByTimeAsync(1_999);
+    expect(watchTerminalMock).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(4);
+    // The alert follows the latest failure and the button stays available between tries.
+    expect(screen.getByRole("alert")).toHaveTextContent("request 'agent.watch_bytes' timed out");
+    expect(screen.getByRole("button", { name: "Retry now" })).toBeEnabled();
+
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(5);
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    await vi.advanceTimersByTimeAsync(8_000);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(6);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("stops retrying when the pane is unmounted", async () => {
+    watchTerminalMock.mockRejectedValue(new Error("daemon connection is still starting"));
+    const { unmount } = render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" />);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(900);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(3);
+
+    unmount();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(watchTerminalMock).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("TerminalPane stream state", () => {
+  it("says quietly that the screen is out of date while the host is waiting for a repaint", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+    watch.opened[0].state("stalled");
+    expect(screen.getByRole("status")).toHaveTextContent("Screen out of date, refreshing");
+    // A stall is not a failure: no alert, nothing to click, and the watch is left alone.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(watch.stop).not.toHaveBeenCalled();
+
+    watch.opened[0].state("live");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a state the host sent with the first frames", async () => {
+    // A starved daemon: the watch opens before its first repaint, already marked stalled.
+    watchTerminalMock.mockImplementation(async (_target: unknown, _bytes: unknown, ready: WatchCallbacks["ready"], _grid: unknown, state: WatchCallbacks["state"]) => {
+      const ack = { cols: 80, rows: 24, generation: 1, sequence: 1 };
+      ready(ack);
+      state("stalled");
+      return { ack, stop: vi.fn().mockResolvedValue(undefined) };
+    });
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+    expect(screen.getByRole("status")).toHaveTextContent("Screen out of date, refreshing");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("reports a closed stream quietly and keeps looking for the window", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+
+    watch.opened[0].state("closed");
+    await flushMicrotasks();
+    expect(screen.getByRole("status")).toHaveTextContent("Terminal closed");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    // The ended watch is released on the host.
+    expect(watch.stop).toHaveBeenCalledTimes(1);
+    expect(watchTerminalMock).toHaveBeenCalledTimes(1);
+
+    // The window is still gone: a quiet retry that fails changes nothing on screen.
+    watchTerminalMock.mockRejectedValueOnce(new Error("can't find window: lane-7-1"));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("status")).toHaveTextContent("Terminal closed");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // It was opened again under the same name: the pane comes back without anyone touching it.
+    await vi.advanceTimersByTimeAsync(4_000);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(3);
+    expect(watch.opened).toHaveLength(2);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("ignores a late state from a watch it has already replaced", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+    watch.opened[0].state("closed");
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushMicrotasks();
+    expect(watch.opened).toHaveLength(2);
+
+    watch.opened[0].state("stalled");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 });
 

@@ -11,6 +11,9 @@ use tokio::sync::{broadcast, oneshot};
 use crate::connection::ConnectionSnapshot;
 use crate::terminal::RouteFrame;
 
+/// Per-window byte routes fed by the demux task.
+pub type TerminalRoutes = Arc<Mutex<HashMap<String, broadcast::Sender<Arc<RouteFrame>>>>>;
+
 /// Room for a burst of UI events while the webview's forwarder is busy. A forwarder that still
 /// falls behind tells its listeners so (`event.client.lagged`) instead of dropping silently.
 const UI_EVENT_CAPACITY: usize = 1024;
@@ -23,7 +26,7 @@ pub struct AppState {
     /// Per-window byte routes fed by the demux task: each `event.agent.bytes` chunk is
     /// matched, decoded, and routed exactly once instead of being cloned into every mounted
     /// pane's own subscription and filtered N-1 times.
-    pub terminal_routes: Arc<Mutex<HashMap<String, broadcast::Sender<Arc<RouteFrame>>>>>,
+    pub terminal_routes: TerminalRoutes,
     /// Non-bytes daemon events, re-broadcast by the demux for `daemon_subscribe` - so UI
     /// event listeners never receive (and drop) the byte firehose.
     pub ui_events: broadcast::Sender<Notification>,
