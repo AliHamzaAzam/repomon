@@ -77,9 +77,16 @@ describe("ConversationPane", () => {
     await screen.findByText(/Do you want to proceed/);
     expect(screen.getByRole("textbox", { name:"Reply to codex" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name:"No" }));
-    await waitFor(() => expect(daemonCall).toHaveBeenCalledWith("agent.answer", { lane_id:7, window:"lane-7/1", choice:1, expect_summary:"Bash command \u2014 Do you want to proceed?" }));
+    await waitFor(() => expect(daemonCall).toHaveBeenCalledWith("agent.answer", { lane_id:7, window:"lane-7/1", choice:1, expect_summary:"Bash command: Do you want to proceed?" }));
     await waitFor(() => expect(screen.getByRole("textbox", { name:"Reply to codex" })).not.toBeDisabled());
     expect(dialogSummary({ ...dialog, question:"x".repeat(140) })).toHaveLength(120);
+    // Mirrors PendingDialog::summary() in the daemon exactly: "{title}: {question}", or the
+    // question alone, and past 120 characters the first 119 plus an ellipsis.
+    expect(dialogSummary(dialog)).toBe("Bash command: Do you want to proceed?");
+    expect(dialogSummary({ ...dialog, title: null })).toBe("Do you want to proceed?");
+    const long = dialogSummary({ ...dialog, question:"x".repeat(140) });
+    expect(long).toBe(`Bash command: ${"x".repeat(105)}…`);
+    expect(dialogSummary({ ...dialog, title: null, question:"y".repeat(120) })).toBe("y".repeat(120));
   });
   it("drives the decision with digits, arrow keys, and Enter, and drops a trailing period from the label", async () => {
     const dialog = { title:null, question:"Do you want to proceed?", body:[], options:[{number:1,text:"Type something."},{number:2,text:"Leave it"},{number:3,text:"Cancel"}], selected:0 };

@@ -46,8 +46,14 @@ export function activityLabel(activity: ActivitySnapshot): string | null {
   return parts.length ? `${activity.verb}… (${parts.join(", ")})` : `${activity.verb}…`;
 }
 
+// Must produce exactly what the daemon's `PendingDialog::summary()` produces
+// (crates/repomon-core/src/agent/prompt.rs): "{title}: {question}" when the dialog has a title,
+// else the question alone, cut to 120 characters as the first 119 plus an ellipsis. `agent.answer`
+// compares this string for equality with the daemon's own, as its guard against answering a
+// dialog that changed underneath the operator, so any drift here refuses every titled dialog
+// with "dialog changed".
 export function dialogSummary(dialog: PendingDialog): string {
-  const text = dialog.title != null ? `${dialog.title} \u2014 ${dialog.question}` : dialog.question;
+  const text = dialog.title != null ? `${dialog.title}: ${dialog.question}` : dialog.question;
   const chars = [...text];
   return chars.length > 120 ? chars.slice(0, 119).join("") + "…" : text;
 }
