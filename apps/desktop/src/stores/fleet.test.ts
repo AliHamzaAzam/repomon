@@ -7,9 +7,12 @@ import type { AccountUsage, AgentSession, Lane, Repo, UsageRefreshResult } from 
 import {
   agentState,
   controllerAgentState,
+  HINT_FLOOR_MS,
+  LOAD_BACKOFF_MS,
   controllerSummary,
   createFleetStore,
   fleetCounts,
+  fleetEventWeight,
   isControllerRepo,
   isUnconfirmed,
   laneIndicator,
@@ -929,5 +932,143 @@ describe("holding what one snapshot left out", () => {
       expect(h.fleet.costToday()).toBe(4.5);
       expect(h.fleet.error()).toBeNull();
     } finally { h.teardown(); }
+  });
+});
+
+describe("which daemon events reload the fleet, and how soon", () => {
+  const empty = () => ({ repos: [], lanes: [], usage: [], terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null });
+  const of = (method: `event.${string}`, params: unknown = {}) => ({ jsonrpc: "2.0" as const, method, params });
+
+  function harness(options: { focused?: () => boolean } = {}) {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockImplementation(options.focused ?? (() => true));
+    let event!: Parameters<FleetSource["subscribe"]>[0];
+    let failing = false;
+    const load = vi.fn(async () => { if (failing) throw new Error("request 'lane.list' timed out"); return empty(); });
+    const source: FleetSource = { load, refreshUsage: async () => {}, subscribe: async (next) => { event = next; return () => {}; } };
+    const view = createRoot((dispose) => { const fleet = createFleetStore(source); fleet.start(); return { fleet, dispose }; });
+    return {
+      ...view,
+      load,
+      emit: (method: `event.${string}`, params: unknown = {}) => event(of(method, params)),
+      fail: (value: boolean) => { failing = value; },
+      end: () => { view.fleet.stop(); view.dispose(); vi.useRealTimers(); vi.restoreAllMocks(); },
+    };
+  }
+
+  it("sorts events into ignore, prompt, hint and resync", () => {
+    for (const method of ["event.agent.bytes", "event.agent.output", "event.agent.grid", "event.agent.transcript", "event.orchestrator.output", "event.ext.changed", "event.message.stored"] as const) {
+      expect(fleetEventWeight(of(method))).toBe("ignore");
+    }
+    for (const method of ["event.agent.status", "event.agent.stream_closed", "event.lane.created", "event.lane.deleted", "event.lane.changed", "event.repo.added", "event.repo.removed", "event.config.changed", "event.usage.changed", "event.usage.refreshed", "event.notification", "event.orchestrator.status"] as const) {
+      expect(fleetEventWeight(of(method))).toBe("prompt");
+    }
+    // One name, two meanings: a file written under a watched root, or a structural change.
+    expect(fleetEventWeight(of("event.repo.changed", { path: "/code/repomon", kind: "Worktree" }))).toBe("hint");
+    expect(fleetEventWeight(of("event.repo.changed", { path: null }))).toBe("prompt");
+    expect(fleetEventWeight(of("event.repo.changed", { repo_id: 2, hidden: true }))).toBe("prompt");
+    expect(fleetEventWeight(of("event.repo.changed", { reordered: true }))).toBe("prompt");
+    expect(fleetEventWeight(of("event.file.changed", { lane_id: 1, path: "src/a.ts" }))).toBe("hint");
+    // An event this client has never heard of is never missed and never urgent.
+    expect(fleetEventWeight(of("event.something.new"))).toBe("hint");
+    expect(fleetEventWeight(of("event.client.lagged"))).toBe("resync");
+    expect(fleetEventWeight(of("event.daemon.rebound"))).toBe("resync");
+  });
+
+  it("holds file-change hints to the floor however fast they arrive", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const before = h.load.mock.calls.length;
+      // An agent writing files: four hints a second for three seconds, with the heartbeat running.
+      for (let tick = 0; tick < 12; tick += 1) {
+        h.emit("event.repo.changed", { path: "/code/repomon", kind: "Worktree" });
+        h.emit("event.file.changed", { lane_id: 1, path: "src/a.ts" });
+        await vi.advanceTimersByTimeAsync(250);
+      }
+      const loads = h.load.mock.calls.length - before;
+      // Without the floor this was one load per event burst (a dozen); the 1.2 s heartbeat alone is 2.
+      expect(loads).toBeGreaterThanOrEqual(2);
+      expect(loads).toBeLessThanOrEqual(Math.ceil(3_000 / HINT_FLOOR_MS) + 2);
+    } finally { h.end(); }
+  });
+
+  it("still reloads inside the debounce for an event that changes fleet data, even with a hint pending", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const before = h.load.mock.calls.length;
+      h.emit("event.repo.changed", { path: "/code/repomon", kind: "Worktree" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(h.load.mock.calls.length).toBe(before);
+      h.emit("event.agent.status", { lane_id: 1, window: "lane-1", status: "waiting" });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(h.load.mock.calls.length).toBe(before + 1);
+    } finally { h.end(); }
+  });
+
+  it("backs off automatic loads after failures and returns to the heartbeat once one succeeds", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.fail(true);
+      const before = h.load.mock.calls.length;
+      // Thirty seconds of a failing daemon. The heartbeat alone would be 25 loads; prompt events
+      // on top would have made it one every 60 ms.
+      for (let elapsed = 0; elapsed < 30_000; elapsed += 100) {
+        h.emit("event.agent.status", { lane_id: 1 });
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      const failed = h.load.mock.calls.length - before;
+      expect(h.fleet.error()).toMatch(/timed out/);
+      expect(failed).toBeGreaterThanOrEqual(3);
+      expect(failed).toBeLessThanOrEqual(8);
+
+      h.fail(false);
+      await vi.advanceTimersByTimeAsync(LOAD_BACKOFF_MS[LOAD_BACKOFF_MS.length - 1] + 1_200);
+      expect(h.fleet.error()).toBeNull();
+      const recovered = h.load.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(3_600);
+      expect(h.load.mock.calls.length - recovered).toBeGreaterThanOrEqual(3);
+    } finally { h.end(); }
+  });
+
+  it("lets an explicit refresh through the backoff", async () => {
+    const h = harness();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.fail(true);
+      await h.fleet.refresh();
+      await h.fleet.refresh();
+      await h.fleet.refresh();
+      const before = h.load.mock.calls.length;
+      h.fail(false);
+      await h.fleet.refresh();
+      expect(h.load.mock.calls.length).toBe(before + 1);
+      expect(h.fleet.error()).toBeNull();
+    } finally { h.end(); }
+  });
+
+  it("reloads at once when the native forwarder reports dropped events, in the background and mid-backoff too", async () => {
+    let focused = true;
+    const h = harness({ focused: () => focused });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      h.fail(true);
+      await h.fleet.refresh();
+      await h.fleet.refresh();
+      h.fail(false);
+      focused = false;
+      window.dispatchEvent(new Event("blur"));
+      const before = h.load.mock.calls.length;
+      h.emit("event.agent.status", { lane_id: 1 });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(h.load.mock.calls.length).toBe(before);
+
+      h.emit("event.client.lagged");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.load.mock.calls.length).toBe(before + 1);
+      expect(h.fleet.error()).toBeNull();
+    } finally { h.end(); }
   });
 });

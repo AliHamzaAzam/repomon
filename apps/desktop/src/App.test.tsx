@@ -1,11 +1,12 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
 import type { ConnectionSnapshot, ConnectionSource } from "./ipc/connection";
 import type { FleetSource } from "./stores/fleet";
 import { formatChord } from "./keymap";
 import { SHORTCUTS_HINT_LAUNCH_COUNT_KEY } from "./stores/uiSettings";
+import { resetConnectionEpochForTests } from "./stores/connectionEpoch";
 
 function sourceFor(snapshot: ConnectionSnapshot): ConnectionSource {
   return {
@@ -179,6 +180,34 @@ describe("Repomon desktop shell", () => {
     expect(mounted.querySelector("section")).toBe(section);
     expect(bay.querySelector(".home-screen")).toBeNull();
   }, 20_000);
+
+  it("reloads the fleet when the native connection was re-established, and only then", async () => {
+    resetConnectionEpochForTests();
+    const base: ConnectionSnapshot = { phase: "connected", endpoint: "/tmp/repomon.sock", message: null, hint: null, log_path: null, daemon: null };
+    // `epoch` is the native client's connection generation; older shells do not send it.
+    const withEpoch = (epoch: number) => ({ ...base, epoch }) as ConnectionSnapshot;
+    let push!: (snapshot: ConnectionSnapshot) => void;
+    const connectionSource: ConnectionSource = {
+      current: async () => withEpoch(1),
+      subscribe: async (onSnapshot) => { push = onSnapshot; return () => undefined; },
+    };
+    const load = vi.fn(async () => ({ repos: [], lanes: [], usage: [], terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null }));
+    const fleetSource: FleetSource = { load, refreshUsage: async () => undefined, subscribe: async () => () => undefined };
+    render(() => <App connectionSource={connectionSource} fleetSource={fleetSource} />);
+
+    await waitFor(() => expect(load).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const before = load.mock.calls.length;
+
+    // The status poll republishes the same snapshot every two seconds: not a reconnect.
+    push(withEpoch(1));
+    push(base);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(load.mock.calls.length).toBe(before);
+
+    push(withEpoch(2));
+    await waitFor(() => expect(load.mock.calls.length).toBe(before + 1));
+  });
 
   it("drives the Extensions panel from the keymap table, not a bare digit", async () => {
     // Scoped to this render's container: earlier tests in this file leave their DOM mounted

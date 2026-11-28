@@ -431,6 +431,66 @@ function byPriority(a: Lane, b: Lane): number {
   return Date.parse(b.last_activity_at) - Date.parse(a.last_activity_at);
 }
 
+/// How soon an event that changes fleet data is reflected.
+const EVENT_DEBOUNCE_MS = 60;
+/// The least time between two loads when the only reason for the second is a hint that something
+/// on disk moved. Those hints arrive several times a second while any agent is writing.
+export const HINT_FLOOR_MS = 1_000;
+/// How long automatic loads wait after one, two, three... consecutive failed loads. A daemon that
+/// is failing because it is busy is not helped by being asked again at once.
+export const LOAD_BACKOFF_MS = [1_200, 2_500, 5_000, 10_000, 15_000];
+
+/// What a daemon event means for the fleet snapshot:
+/// - `ignore`: it carries nothing the snapshot holds (terminal bytes, transcript deltas).
+/// - `prompt`: fleet data changed; reload within the event debounce.
+/// - `hint`: something on disk moved and the snapshot may be a little behind; reload, but no more
+///   often than the hint floor. The heartbeat would pick it up anyway.
+/// - `resync`: events were lost or the daemon moved; reload now, whatever else is pending.
+export type FleetEventWeight = "ignore" | "prompt" | "hint" | "resync";
+
+const IGNORED_EVENTS: ReadonlySet<string> = new Set([
+  "event.agent.bytes",
+  "event.agent.output",
+  "event.agent.grid",
+  // A streaming conversation fires this once per token; reloading the fleet on each reconciled
+  // the whole lane store many times a second and starved every mounted pane.
+  "event.agent.transcript",
+  "event.orchestrator.output",
+  "event.ext.changed",
+  "event.message.stored",
+]);
+
+const PROMPT_EVENTS: ReadonlySet<string> = new Set([
+  "event.agent.status",
+  "event.agent.stream_closed",
+  "event.lane.created",
+  "event.lane.deleted",
+  "event.lane.changed",
+  "event.repo.added",
+  "event.repo.removed",
+  "event.config.changed",
+  "event.usage.changed",
+  "event.usage.refreshed",
+  "event.notification",
+  "event.orchestrator.status",
+]);
+
+export function fleetEventWeight(event: DaemonEvent): FleetEventWeight {
+  if (IGNORED_EVENTS.has(event.method)) return "ignore";
+  // The native event forwarder dropped events for this window, or the daemon rebound its socket.
+  if (event.method === "event.client.lagged" || event.method === "event.daemon.rebound") return "resync";
+  if (PROMPT_EVENTS.has(event.method)) return "prompt";
+  if (event.method === "event.repo.changed") {
+    // The daemon uses this one name for two things: a file under a watched root changed (it
+    // names the path, and fires for every write any agent makes), and a structural change to
+    // the repo list or the open shells (no path).
+    const path = (event.params as { path?: unknown } | null | undefined)?.path;
+    return typeof path === "string" && path !== "" ? "hint" : "prompt";
+  }
+  // `event.file.changed` and anything this client does not know yet: never missed, never urgent.
+  return "hint";
+}
+
 export function createFleetStore(source: FleetSource = daemonFleetSource) {
   // Keyed reconciliation preserves unchanged row identity and hover state across heartbeat updates.
   const [repoStore, setRepoStore] = createStore<Repo[]>([]);
@@ -525,25 +585,50 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   let loadToken = 0;
   let loadPromise: Promise<void> | undefined;
   let followupPromise: Promise<void> | undefined;
+  // Whether the queued follow-up was asked for explicitly (see `requestLoad`).
+  let followupExplicit = false;
+  // Consecutive failed loads, and the time before which automatic loads stay away.
+  let failedLoads = 0;
+  let retryNotBefore = 0;
+  let lastLoadStartedAt = 0;
 
-  function refresh(): Promise<void> {
+  /// One load at a time, with at most one queued behind it. `explicit` is a load someone asked
+  /// for (the operator, or an action that just changed something); the heartbeat and daemon
+  /// events are not, and those wait out the backoff that follows a failed load.
+  function requestLoad(explicit: boolean): Promise<void> {
     if (!active) return Promise.resolve();
     if (loadPromise) {
+      if (explicit) followupExplicit = true;
       if (!followupPromise) {
         const token = loadToken;
         const next = loadPromise.then(() => {
           if (followupPromise === next) followupPromise = undefined;
-          if (active && token === loadToken) return refresh();
+          const wanted = followupExplicit;
+          followupExplicit = false;
+          if (!active || token !== loadToken) return;
+          if (!wanted && Date.now() < retryNotBefore) return;
+          return requestLoad(wanted);
         });
         followupPromise = next;
       }
       return followupPromise;
     }
+    if (!explicit && Date.now() < retryNotBefore) return Promise.resolve();
+    lastLoadStartedAt = Date.now();
     const pending = load(loadToken).finally(() => {
       if (loadPromise === pending) loadPromise = undefined;
     });
     loadPromise = pending;
     return pending;
+  }
+
+  function refresh(): Promise<void> {
+    return requestLoad(true);
+  }
+
+  /// The heartbeat's and the event stream's load: skipped while backing off.
+  function autoRefresh(): void {
+    void requestLoad(false);
   }
 
   async function load(token: number) {
@@ -574,6 +659,8 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       }
       setSynced(true);
       setError(null);
+      failedLoads = 0;
+      retryNotBefore = 0;
       const current = selectedLaneId();
       // Never auto-select into a repo the user hid, and drop the selection if the repo it lives
       // in was just hidden.
@@ -585,7 +672,11 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
         setSelectedLaneIdRaw([...ordinary].sort(byPriority)[0]?.id ?? null);
       }
     } catch (cause) {
-      if (active && token === loadToken) setError(cause instanceof Error ? cause.message : String(cause));
+      if (active && token === loadToken) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+        failedLoads += 1;
+        retryNotBefore = Date.now() + LOAD_BACKOFF_MS[Math.min(failedLoads, LOAD_BACKOFF_MS.length) - 1];
+      }
     } finally {
       if (active && token === loadToken) setLoading(false);
     }
@@ -646,12 +737,10 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   }
 
   function usageEvent(event: DaemonEvent) {
-    // Terminal frames and transcript deltas do not change fleet-level metadata (repos, lanes,
-    // usage). A streaming conversation fires event.agent.transcript once per token; treating that
-    // as a fleet-wide refresh trigger reconciled the whole lane store many times a second and
-    // starved every other mounted pane, terminals included. The 1.2s heartbeat poll still picks
-    // up whatever this misses (headline, last_activity_at).
-    if (["event.agent.bytes", "event.agent.output", "event.agent.grid", "event.agent.transcript"].includes(event.method)) return;
+    // Not every event is a reason to reload six RPCs' worth of fleet. The heartbeat still picks
+    // up whatever an ignored or throttled event would have shown (headline, last_activity_at).
+    const weight = fleetEventWeight(event);
+    if (weight === "ignore") return;
     noteRemovalEvent(event);
     if (event.method === "event.usage.refreshed") {
       const result = event.params as UsageRefreshed | undefined;
@@ -666,7 +755,9 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
         }
       }
     }
-    queueRefresh();
+    if (weight === "resync") resync();
+    else if (weight === "prompt") scheduleRefresh(EVENT_DEBOUNCE_MS);
+    else scheduleRefresh(Math.max(EVENT_DEBOUNCE_MS, HINT_FLOOR_MS - (Date.now() - lastLoadStartedAt)));
   }
 
   async function refreshUsage() {
@@ -704,12 +795,32 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     return result;
   }
 
-  function queueRefresh() {
-    if (!active || !isForeground() || refreshTimer !== undefined) return;
+  let refreshDueAt = 0;
+
+  /// Reload after `delay`, keeping whichever pending reload is due sooner. Event-driven reloads
+  /// are a foreground courtesy: a background window is served by the slow poll alone, and a
+  /// reload queued in the foreground does not run if focus has left by the time it is due.
+  function scheduleRefresh(delay: number) {
+    if (!active || !isForeground()) return;
+    const due = Date.now() + delay;
+    if (refreshTimer !== undefined) {
+      if (refreshDueAt <= due) return;
+      clearTimeout(refreshTimer);
+    }
+    refreshDueAt = due;
     refreshTimer = setTimeout(() => {
       refreshTimer = undefined;
-      if (active && isForeground()) void refresh();
-    }, 60);
+      if (active && isForeground()) autoRefresh();
+    }, delay);
+  }
+
+  /// Reload everything now: events were lost, or the connection to the daemon was re-established
+  /// and whatever happened in between was never announced. Not subject to the hint floor, the
+  /// foreground policy or the failure backoff.
+  function resync(): Promise<void> {
+    if (refreshTimer !== undefined) clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    return refresh();
   }
 
   function start() {
@@ -718,7 +829,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     const token = loadToken;
     void refresh();
     // Heartbeat poll at 1.2s cadence to ensure fast UI updates without excessive overhead.
-    stopPolling = startVisibilityPolling(() => void refresh(), 1200);
+    stopPolling = startVisibilityPolling(autoRefresh, 1200);
     subscriptionReady = source
       .subscribe(usageEvent)
       .then((stop) => {
@@ -732,6 +843,9 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     active = false;
     loadToken += 1;
     followupPromise = undefined;
+    followupExplicit = false;
+    failedLoads = 0;
+    retryNotBefore = 0;
     if (refreshTimer !== undefined) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     setLoading(false);
@@ -789,6 +903,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     visibleLanes,
     counts,
     refresh,
+    resync,
     forget,
     refreshUsage,
     start,

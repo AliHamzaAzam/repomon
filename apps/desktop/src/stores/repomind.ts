@@ -120,7 +120,22 @@ export function createRepomindStore(source: RepomindSource = daemonRepomindSourc
   }
 
   function onEvent(event: DaemonEvent) {
-    if (event.method === "event.repo.changed" || event.method.startsWith("event.repomind.")) {
+    // The native forwarder dropped events: whatever this store reacts to may have been among them.
+    if (event.method === "event.client.lagged") {
+      void refresh();
+      return;
+    }
+    if (event.method === "event.repo.changed") {
+      // The daemon sends this for every file an agent writes under any watched repo, naming the
+      // path. Only a change inside the repomind home (or one that names no path) can move what
+      // this store shows.
+      const path = (event.params as { path?: unknown } | null | undefined)?.path;
+      const home = status()?.home;
+      if (typeof path === "string" && path !== "" && home && !path.startsWith(home)) return;
+      queueRefresh();
+      return;
+    }
+    if (event.method.startsWith("event.repomind.")) {
       queueRefresh();
       return;
     }

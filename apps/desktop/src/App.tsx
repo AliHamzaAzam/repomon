@@ -44,6 +44,7 @@ import { createRepomindStore } from "./stores/repomind";
 import { createMessageStore } from "./stores/messages";
 import { createWorkspaceStore } from "./stores/workspace";
 import { readOnboardingStep } from "./stores/onboarding";
+import { noteConnectionEpoch } from "./stores/connectionEpoch";
 import {
   notifyLayoutChanged,
   readOnboardingCompleted,
@@ -186,6 +187,17 @@ function App(props: AppProps) {
       fleetStarted = false;
       fleet.stop();
     }
+  });
+
+  // The native client re-established its daemon connection. Its subscriptions were replayed
+  // blind and anything announced in the gap was missed, so ask again instead of waiting for a
+  // poll. `epoch` is optional: an older native shell does not send it.
+  createEffect(() => {
+    const epoch = (connection() as { epoch?: unknown }).epoch;
+    if (!noteConnectionEpoch(epoch)) return;
+    void fleet.resync();
+    void repomind.refresh();
+    void messages.refresh().catch(() => undefined);
   });
 
   createEffect(() => {

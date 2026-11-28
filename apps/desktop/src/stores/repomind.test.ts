@@ -77,6 +77,45 @@ describe("addGoal", () => {
 });
 
 
+describe("Repomind event filtering", () => {
+  it("ignores file changes outside the home, and re-reads at once when events were dropped", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let emit!: Parameters<import("./repomind").RepomindSource["subscribe"]>[0];
+    const status = vi.fn(async () => ({ home: "/home/me/repomind" }) as import("../bindings").RepomindStatus);
+    const store = createRepomindStore({
+      status,
+      boot: async () => {},
+      export: async () => {},
+      subscribe: async (sink) => { emit = sink; return () => {}; },
+    });
+    const event = (method: `event.${string}`, params = {}) => emit({ jsonrpc: "2.0", method, params });
+    store.start();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveBeenCalledTimes(1);
+
+      // Every file an agent writes anywhere in the fleet arrives as this event.
+      for (let i = 0; i < 50; i += 1) event("event.repo.changed", { path: "/code/repomon", kind: "Worktree" });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(status).toHaveBeenCalledTimes(1);
+
+      event("event.repo.changed", { path: "/home/me/repomind", kind: "Worktree" });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(status).toHaveBeenCalledTimes(2);
+
+      // A structural change names no path and still counts.
+      event("event.repo.changed", { path: null });
+      await vi.advanceTimersByTimeAsync(60);
+      expect(status).toHaveBeenCalledTimes(3);
+
+      event("event.client.lagged");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(status).toHaveBeenCalledTimes(4);
+    } finally { store.stop(); vi.useRealTimers(); vi.restoreAllMocks(); }
+  });
+});
+
 describe("Repomind event refreshes", () => {
   it("coalesces bursts, gates background events, resumes on focus and cancels on stop", async () => {
     vi.useFakeTimers();
