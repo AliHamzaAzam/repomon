@@ -96,6 +96,8 @@ function stubs(repos: Repo[], lanes: Lane[], sortMode = "default") {
     runningOnly: () => false,
     setRunningOnly: vi.fn(),
     loading: () => false,
+    synced: () => true,
+    loadFailures: () => 0,
     counts: () => ({ urgent: 0, running: 0, idle: 0 }),
     focusedUsage: () => null,
     sortMode: () => sortMode,
@@ -148,6 +150,26 @@ describe("fleet sidebar hiding", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Hidden \(1\)/i }));
     expect(screen.queryByTitle("Show beta again")).not.toBeInTheDocument();
+  });
+
+  it("says it is connecting, not that there are no repositories, before the first snapshot", () => {
+    const { fleet, actions } = stubs([], []);
+    Object.assign(fleet, { synced: () => false });
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getByText("Connecting to the daemon…")).toBeInTheDocument();
+    expect(screen.queryByText("No repositories yet")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Add repository/ })).not.toBeInTheDocument();
+  });
+
+  it("names an unreachable daemon once loads keep failing, still without the empty state", () => {
+    const { fleet, actions } = stubs([], []);
+    Object.assign(fleet, { synced: () => false, loadFailures: () => 2 });
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getByText("Can't reach the daemon yet")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show log" })).toBeInTheDocument();
+    expect(screen.queryByText("No repositories yet")).not.toBeInTheDocument();
   });
 
   it("does not claim there are no repositories when they are merely hidden", () => {

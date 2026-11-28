@@ -45,20 +45,20 @@ export default function ConnectionTrouble(props: ConnectionTroubleProps) {
   }
 
   return (
-    <div class="flex min-w-0 items-center gap-2 pl-3.5" data-testid="connection-trouble">
+    <div class="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1" data-testid="connection-trouble">
       <Show when={props.snapshot.hint}>
         {(hint) => (
-          <span class="truncate min-w-0 font-sans text-[11px] text-attention" title={hint()}>
+          <span class="min-w-0 font-sans text-[11px] text-foreground" title={hint()}>
             {hint()}
           </span>
         )}
       </Show>
-      <span class="min-w-0 truncate text-[10px] text-muted" title={props.snapshot.endpoint}>
+      <span class="connection-trouble__endpoint min-w-0 max-w-[18rem] truncate font-mono text-[10px] text-muted" title={props.snapshot.endpoint}>
         {props.snapshot.endpoint}
       </span>
       <button
         type="button"
-        class="focus-ring flex shrink-0 cursor-pointer items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 font-sans text-[10px] font-medium text-foreground transition-colors hover:bg-raised"
+        class="focus-ring flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-line bg-surface px-2 font-sans text-[11px] font-medium text-foreground transition-colors hover:bg-background"
         onClick={() => void showLog()}
         title={props.snapshot.log_path ?? "Open the daemon log"}
       >
@@ -67,7 +67,7 @@ export default function ConnectionTrouble(props: ConnectionTroubleProps) {
       </button>
       <button
         type="button"
-        class="focus-ring flex shrink-0 cursor-pointer items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 font-sans text-[10px] font-medium text-foreground transition-colors hover:bg-raised"
+        class="focus-ring flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-line bg-surface px-2 font-sans text-[11px] font-medium text-foreground transition-colors hover:bg-background"
         onClick={() => void copyDiagnostics()}
       >
         <Show when={copied()} fallback={<IconCopy size={10} class="text-muted" />}>
@@ -77,7 +77,7 @@ export default function ConnectionTrouble(props: ConnectionTroubleProps) {
       </button>
       <Show when={failure()}>
         {(message) => (
-          <span class="truncate font-sans text-[10px] text-fault" title={message()}>
+          <span class="min-w-0 font-sans text-[11px] text-fault" title={message()}>
             {message()}
           </span>
         )}

@@ -22,6 +22,8 @@ import UsageMeter, { meterLevel } from "./UsageMeter";
 import Modal from "./Modal";
 import { reorderAround } from "./ordering";
 import LaneRowMenu from "./LaneRowMenu";
+import { openDaemonLog } from "../ipc/boot";
+import { plural } from "../plural";
 import RepoExtMenu from "./RepoExtMenu";
 import RepomindRow, { RepomindRowMenu, type RepomindMenuAction } from "./RepomindRow";
 import {
@@ -239,7 +241,7 @@ function LaneRow(props: {
                   when={sessionCount() === 0}
                   fallback={
                     <span
-                      class={`size-1.5 rounded-full ${
+                      class={`lane-dot size-1.5 rounded-full ${
                         indicator().tone === "signal"
                           ? "bg-signal"
                           : indicator().tone === "attention"
@@ -570,6 +572,60 @@ function RepoRenameModal(props: {
   );
 }
 
+/// How long the sidebar waits on a first snapshot before it says the daemon is unreachable.
+const FIRST_SYNC_PATIENCE_MS = 5000;
+
+/// What the fleet list shows before the daemon has answered once. Until then nobody knows
+/// whether there are repositories, so this must never be the "No repositories yet" empty state:
+/// to someone whose daemon is slow or down, that reads as their fleet having been deleted.
+function FleetWaiting(props: { fleet: FleetStore; actions: ActionsStore }) {
+  const [patient, setPatient] = createSignal(true);
+  onMount(() => {
+    const timer = setTimeout(() => setPatient(false), FIRST_SYNC_PATIENCE_MS);
+    onCleanup(() => clearTimeout(timer));
+  });
+  const waiting = () => patient() && props.fleet.loadFailures() < 2;
+  return (
+    <Show
+      when={waiting()}
+      fallback={
+        <div class="m-2 rounded-xl border border-line bg-surface/40 p-3.5 text-center text-xs leading-relaxed" data-testid="fleet-unreachable">
+          <p class="font-semibold text-foreground">Can't reach the daemon yet</p>
+          <p class="mt-1 text-[11px] text-muted">Your repositories and agents are untouched. Repomon keeps trying.</p>
+          <div class="mt-2.5 flex flex-wrap justify-center gap-1.5">
+            <button
+              type="button"
+              class="focus-ring h-6 rounded-md border border-line bg-surface px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-raised"
+              onClick={() => void openDaemonLog().catch(() => undefined)}
+            >
+              Show log
+            </button>
+            <button
+              type="button"
+              class="focus-ring h-6 rounded-md border border-line bg-surface px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-raised"
+              onClick={() => props.actions.openSettingsTab("system")}
+            >
+              System health
+            </button>
+          </div>
+        </div>
+      }
+    >
+      <div role="status" aria-label="Connecting to the daemon" data-testid="fleet-skeleton">
+        <p class="px-2 pb-1.5 pt-1 text-[11px] text-muted">Connecting to the daemon…</p>
+        <For each={[72, 56, 64, 48, 60, 52]}>
+          {(width) => (
+            <div class="fleet-skeleton" aria-hidden="true">
+              <span class="fleet-skeleton__bar" style={{ width: `${width}%` }} />
+              <span class="fleet-skeleton__bar is-short" style={{ width: `${Math.round(width * 0.6)}%` }} />
+            </div>
+          )}
+        </For>
+      </div>
+    </Show>
+  );
+}
+
 export default function FleetSidebar(props: FleetSidebarProps) {
   const [extMenu, setExtMenu] = createSignal<{ repoId: number; x: number; y: number } | null>(null);
   const [laneMenu, setLaneMenu] = createSignal<{ lane: Lane; x: number; y: number } | null>(null);
@@ -886,7 +942,7 @@ export default function FleetSidebar(props: FleetSidebarProps) {
       </Show>
 
       <div class="min-h-0 flex-1 overflow-y-auto px-2 py-2">
-        <Show when={!props.fleet.loading() || props.fleet.lanes().length} fallback={<p class="p-3 text-xs text-muted">Syncing fleet…</p>}>
+        <Show when={props.fleet.synced()} fallback={<FleetWaiting fleet={props.fleet} actions={props.actions} />}>
           <For each={props.fleet.visibleRepos()}>
             {(repo) => {
               const laneList = createMemo(() =>
@@ -975,9 +1031,9 @@ export default function FleetSidebar(props: FleetSidebarProps) {
                         </div>
                         <span
                           class="ml-0.5 rounded bg-raised px-1.5 font-mono text-[10px] text-muted"
-                          title={`${laneList().length} lane${laneList().length === 1 ? "" : "s"} in ${repoDisplayName(repo)}`}
+                          title={`${plural(laneList().length, "lane")} in ${repoDisplayName(repo)}`}
                         >
-                          {laneList().length} lanes
+                          {plural(laneList().length, "lane")}
                         </span>
                       </span>
                     </div>

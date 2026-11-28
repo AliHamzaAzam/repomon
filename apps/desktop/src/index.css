@@ -370,6 +370,15 @@ summary:focus-visible,
   pointer-events: none;
 }
 
+/* A hidden pane keeps its header mounted, and its Terminal/Chat switch with it. The switch's
+   gooey layer carries an SVG filter, and a filtered layer inside a `visibility: hidden` pane
+   still rasterises over the visible pane's switch in Chromium, smearing it into a blur with no
+   labels. A pane nobody can see has no use for the effect. */
+.warm-terminal-hidden .view-toggle__liquid,
+.warm-panel-hidden .view-toggle__liquid {
+  display: none;
+}
+
 .terminal-layout.is-focused {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -1053,16 +1062,258 @@ summary:focus-visible,
   animation: connection-breathe 1.4s ease-in-out infinite;
 }
 
+/* Reconnecting is a wait, not a failure: the light goes neutral and keeps the calm breath of
+   the other waiting phases. Fault is kept for a daemon that has actually stopped. */
 .status-light.is-retrying {
+  background: var(--muted);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--muted) 22%, transparent);
+  animation: connection-breathe 1.4s ease-in-out infinite;
+}
+
+.status-light.is-stopped {
   background: var(--fault);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--fault) 22%, transparent);
-  animation: connection-breathe 1s ease-in-out infinite;
 }
 
 @keyframes connection-breathe {
   50% {
     opacity: 0.4;
     transform: scale(0.85);
+  }
+}
+
+/* The degraded-daemon strip. A row of the app grid between the title bar and the workspace, so
+   it takes its own height and covers nothing; one line in the common case, a second line only
+   when a failure carries a message, a hint and the recovery actions. */
+.connection-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+  padding: 6px 14px;
+  color: var(--foreground);
+  font-size: 11px;
+  line-height: 1.45;
+  container: connection-strip / inline-size;
+  animation: surface-in-down var(--motion-snap) var(--ease-snap);
+}
+
+.connection-strip__main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.connection-strip__lead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.connection-strip__lead .status-light {
+  align-self: center;
+  flex: none;
+}
+
+.connection-strip__title {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.connection-strip.is-stopped .connection-strip__title {
+  color: var(--fault);
+}
+
+.connection-strip__detail,
+.connection-strip.is-recovered {
+  min-width: 0;
+  color: var(--muted);
+}
+
+.connection-strip__action {
+  flex: none;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  padding: 0 8px;
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  transition: background-color var(--motion-tap) var(--ease-tap);
+}
+
+.connection-strip__action:hover {
+  background: var(--background);
+}
+
+.connection-strip__trouble {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+  padding-left: calc(0.45rem + 8px);
+}
+
+/* The socket path is the least useful part of the recovery line and the longest; a narrow
+   strip drops it (the rail's status button still names it) so the line stays to one or two rows.
+   A container query, so the six named viewport breakpoints stay the only media queries. */
+@container connection-strip (max-width: 1100px) {
+  .connection-trouble__endpoint {
+    display: none;
+  }
+}
+
+.connection-strip__message {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+  font: 10px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+/* While the strip is up the fleet on screen is the last confirmed snapshot, not a live one.
+   Status dots lose their fill and halo and the badges go neutral, so nothing reads as running
+   right now; the state word stays, at full muted contrast. The same treatment marks a single
+   row the daemon stopped reporting (`data-stale`, held by fleetRetention). Home and Chat can key
+   their own marks off `.mission-grid[data-connection="stale"]`. */
+.mission-grid[data-connection="stale"] .lane-pulse,
+.mission-grid[data-connection="stale"] .lane-dot,
+[data-stale="true"] .lane-pulse,
+[data-stale="true"] .lane-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+
+.mission-grid[data-connection="stale"] .lane-status,
+[data-stale="true"] .lane-status {
+  border-style: dashed;
+  border-color: var(--line);
+  background: transparent;
+  color: var(--muted);
+}
+
+/* Placeholder rows for the fleet list before the first snapshot. Same height as a stacked lane
+   row, so the list does not jump when the real rows arrive. */
+.fleet-skeleton {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 7px;
+  height: 45px;
+  padding: 0 10px;
+}
+
+.fleet-skeleton__bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--raised);
+  animation: connection-breathe 1.4s ease-in-out infinite;
+  transform-origin: left center;
+}
+
+.fleet-skeleton__bar.is-short {
+  height: 6px;
+}
+
+/* Toasts sit bottom left, above the connection rail and inside the fleet column (18rem, 15rem
+   in a narrow window), so they never cover the workspace. Every other corner holds a control
+   that must stay reachable while a toast is up: the pane toolbar top right, the chat composer's
+   send button bottom right. */
+.toast-stack {
+  position: fixed;
+  left: 12px;
+  bottom: 44px;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* 208px in a 1040px window, 264px from about 1390px up: always inside the fleet column. */
+  width: clamp(13rem, 19vw, 16.5rem);
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  padding: 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 14px 40px var(--shadow);
+  pointer-events: auto;
+  animation: surface-in-up var(--motion-snap) var(--ease-snap);
+}
+
+.toast.is-fault {
+  border-color: color-mix(in srgb, var(--fault) 30%, var(--line));
+}
+
+.toast__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.toast__title {
+  font-weight: 600;
+}
+
+.toast.is-fault .toast__title {
+  color: var(--fault);
+}
+
+.toast__text {
+  overflow-wrap: anywhere;
+}
+
+.toast__raw {
+  color: var(--muted);
+  font: 10px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.toast__close {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin: -2px -2px 0 0;
+  border-radius: 0.25rem;
+  color: var(--muted);
+}
+
+.toast__close:hover {
+  color: var(--foreground);
+}
+
+/* Enter motion shared by surfaces that appear on their own: the strip drops in from the edge it
+   hangs off, toasts and dialogs rise into place. Leaving is immediate, so nothing lingers over
+   the work it covered. The global reduced-motion rule below collapses both. */
+@keyframes surface-in-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes surface-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
   }
 }
 
