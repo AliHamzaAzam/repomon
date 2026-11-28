@@ -164,24 +164,204 @@ pub enum ConnectOutcome {
 /// What the scanner does with one registry entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScanAction {
-    /// Live host owned by us: adopt (list it, drive it).
+    /// Live host owned by us and verified this pass: adopt (list it, drive it).
     Adopt,
-    /// Leave it alone (foreign owner, busy pipe, or hello failed on a live pipe).
+    /// Could not be verified this pass, but it was verified before and its pipe still exists:
+    /// keep listing it from what it last said.
+    Carry,
+    /// Leave it alone and do not list it (foreign owner, or never verified and not answering).
     Skip,
     /// Stale registry entry: delete the JSON file (PROTOCOL.md §8).
     Gc,
 }
 
-/// Adopts only verified owned hosts, removes entries only after failed connection, and skips busy
-/// or unverifiable live pipes without modifying them.
-pub fn scan_action(connect: ConnectOutcome, hello_owner: Option<&str>, me: &str) -> ScanAction {
+/// Decides what one scan pass does with a registry entry.
+///
+/// Only a pipe that is definitely gone removes a window. A pipe that exists but is busy, or a
+/// `hello` that failed, timed out or made no sense, says nothing about whether the host is
+/// alive: on a starved machine that is simply what a healthy host looks like. Treating it as
+/// "not there this pass" made agents vanish from the fleet whenever the CPU was saturated, so a
+/// host that was verified before is carried forward instead. A host never verified (the first
+/// scan after a daemon start) has nothing to carry and stays skipped until it answers.
+pub fn scan_action(
+    connect: ConnectOutcome,
+    hello_owner: Option<&str>,
+    me: &str,
+    previously_verified: bool,
+) -> ScanAction {
+    let unverified = if previously_verified {
+        ScanAction::Carry
+    } else {
+        ScanAction::Skip
+    };
     match connect {
         ConnectOutcome::Absent => ScanAction::Gc,
-        ConnectOutcome::Busy => ScanAction::Skip,
+        ConnectOutcome::Busy => unverified,
         ConnectOutcome::Connected => match hello_owner {
             Some(owner) if owner == me => ScanAction::Adopt,
-            _ => ScanAction::Skip,
+            // It answered, and it is someone else's: back off (PROTOCOL.md §6).
+            Some(_) => ScanAction::Skip,
+            None => unverified,
         },
+    }
+}
+
+/// Applies a scan decision to the remembered set and returns what the scan lists for `window`.
+///
+/// `known` holds the last verified answer per window. `fresh` is this pass's verified answer and
+/// is only consulted for [`ScanAction::Adopt`].
+pub fn resolve_scan_entry<T: Clone>(
+    known: &mut std::collections::HashMap<String, T>,
+    window: &str,
+    action: ScanAction,
+    fresh: Option<T>,
+) -> Option<T> {
+    match action {
+        ScanAction::Adopt => {
+            let fresh = fresh?;
+            known.insert(window.to_string(), fresh.clone());
+            Some(fresh)
+        }
+        ScanAction::Carry => known.get(window).cloned(),
+        ScanAction::Skip | ScanAction::Gc => {
+            known.remove(window);
+            None
+        }
+    }
+}
+
+/// Forgets remembered windows whose registry file is gone: a host removes its own file when it
+/// exits, so there is nothing left to carry.
+///
+/// Only windows in `known_before`, the set remembered when the scan listed the directory, are
+/// candidates. A window remembered while the scan was running (a host spawned in the meantime,
+/// whose file the listing may have missed) is not this scan's to forget.
+pub fn forget_unregistered<T>(
+    known: &mut std::collections::HashMap<String, T>,
+    known_before: &std::collections::HashSet<String>,
+    registered: &std::collections::HashSet<String>,
+) {
+    known.retain(|window, _| registered.contains(window) || !known_before.contains(window));
+}
+
+/// A host did not answer within its deadline. The request may or may not have been carried out,
+/// so this is never "the window is absent" and must never be retried blindly.
+pub fn host_timeout(window: &str, limit: std::time::Duration) -> Error {
+    Error::Agent(format!(
+        "host for window {window} did not answer within {}s",
+        limit.as_secs()
+    ))
+}
+
+/// Whether `e` is [`host_timeout`].
+pub fn is_host_timeout(e: &Error) -> bool {
+    matches!(e, Error::Agent(msg)
+        if msg.starts_with("host for window ") && msg.contains(" did not answer within "))
+}
+
+/// Shares one in-flight computation among concurrent callers, and serves the previous result
+/// while a new one is being computed.
+///
+/// The registry scan connects to every host. Several daemon loops ask for it at once, and when
+/// each ran its own scan they raced for every host's pipe instances and multiplied the load at
+/// exactly the moment the machine was slowest. Here one caller scans; the rest take the last
+/// completed result rather than queueing behind a slow scan, unless that result was explicitly
+/// invalidated, in which case they wait for a scan that started afterwards.
+pub struct ScanGate<T> {
+    state: std::sync::Mutex<GateState<T>>,
+    finished: std::sync::Condvar,
+}
+
+struct GateState<T> {
+    last: Option<(std::time::Instant, T)>,
+    /// Bumped by `invalidate`. A computation only publishes its result if this did not move
+    /// while it ran.
+    epoch: u64,
+    running: bool,
+}
+
+impl<T: Clone> Default for ScanGate<T> {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState {
+                last: None,
+                epoch: 0,
+                running: false,
+            }),
+            finished: std::sync::Condvar::new(),
+        }
+    }
+}
+
+impl<T: Clone> ScanGate<T> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState<T>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drops the remembered result. No caller is served anything computed before this call.
+    pub fn invalidate(&self) {
+        let mut state = self.lock();
+        state.last = None;
+        state.epoch += 1;
+    }
+
+    /// The result, computed by this caller or shared from another.
+    pub fn get(&self, ttl: std::time::Duration, compute: impl FnOnce() -> T) -> T {
+        let epoch = {
+            let mut state = self.lock();
+            loop {
+                // Fresh, or stale while someone is already refreshing it.
+                if let Some((at, value)) = &state.last
+                    && (at.elapsed() < ttl || state.running)
+                {
+                    return value.clone();
+                }
+                if !state.running {
+                    break;
+                }
+                state = self.finished.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.running = true;
+            state.epoch
+        };
+        // Clears `running` and wakes waiters even if `compute` panics.
+        let mut flight = Flight {
+            gate: self,
+            epoch,
+            result: None,
+        };
+        let value = compute();
+        flight.result = Some(value.clone());
+        value
+    }
+}
+
+struct Flight<'a, T: Clone> {
+    gate: &'a ScanGate<T>,
+    epoch: u64,
+    result: Option<T>,
+}
+
+impl<T: Clone> Drop for Flight<'_, T> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock();
+        state.running = false;
+        if let Some(value) = self.result.take()
+            && state.epoch == self.epoch
+        {
+            state.last = Some((std::time::Instant::now(), value));
+        }
+        drop(state);
+        self.gate.finished.notify_all();
+    }
+}
+
+/// Runs the calling process one priority class above the agents it supervises. Windows only;
+/// elsewhere this does nothing. See `repomon_host::priority` for why and for what children get.
+pub fn raise_supervisor_priority() {
+    #[cfg(windows)]
+    if let Err(error) = repomon_host::priority::raise_above_normal() {
+        tracing::warn!(%error, "could not raise the process priority class");
     }
 }
 
@@ -299,19 +479,34 @@ mod host_backend {
     };
     use super::super::tmux::TmuxRuntime;
     use super::{
-        ConnectOutcome, ScanAction, WINDOWS_BACKGROUND_PROCESS_FLAGS, attach_command_for,
-        exact_target_of, host_spawn_args, is_supported_agent_program, scan_action,
-        split_spawn_program, target_of, user_shell_from, window_from_target,
+        ConnectOutcome, ScanAction, ScanGate, WINDOWS_BACKGROUND_PROCESS_FLAGS, attach_command_for,
+        exact_target_of, forget_unregistered, host_spawn_args, host_timeout, is_host_timeout,
+        is_supported_agent_program, resolve_scan_entry, scan_action, split_spawn_program,
+        target_of, user_shell_from, window_from_target,
     };
     use crate::error::{Error, Result};
     use crate::model::LaneId;
 
-    /// How long a spawn waits for the fresh host's pipe to answer `hello`.
-    const SPAWN_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-    /// Busy-retry ceiling for ordinary control connects (mirrors `transport::connect`).
-    const BUSY_CEILING: Duration = Duration::from_secs(2);
-    /// Shorter ceiling for registry scans, which touch every host per call.
-    const SCAN_BUSY_CEILING: Duration = Duration::from_millis(250);
+    /// How long a spawn waits for the fresh host's pipe to answer `hello`. The host creates its
+    /// ConPTY and starts the agent before it listens, which takes far longer than usual when the
+    /// machine is saturated; giving up early reported a failed spawn for an agent that then came
+    /// up anyway.
+    const SPAWN_HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Busy-retry ceiling for ordinary control connects. Busy means the host is alive and slow
+    /// to listen again, so waiting is right; the ceiling only bounds a host that never returns.
+    const BUSY_CEILING: Duration = Duration::from_secs(5);
+    /// Busy-retry ceiling for registry scans, which touch every host per call. It can stay
+    /// short: a host that is still busy when it runs out is carried forward from its last
+    /// verified answer rather than dropped, so a longer wait would buy nothing and one stuck
+    /// host would stall the scan for everyone.
+    const SCAN_BUSY_CEILING: Duration = Duration::from_millis(500);
+    /// How long a control request (capture, send, resize, ...) may take before the host is
+    /// treated as not answering. Generous for a starved machine, yet finite, so a stuck host
+    /// cannot pin a daemon thread and its window's slot for good. Matches the tmux side.
+    const CONTROL_DEADLINE: Duration = Duration::from_secs(10);
+    /// Deadline for a scan's `hello`. Shorter than [`CONTROL_DEADLINE`] for the same reason the
+    /// busy ceiling is short: a miss costs nothing, because the host is carried forward.
+    const SCAN_HELLO_DEADLINE: Duration = Duration::from_secs(2);
 
     static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
     static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(0);
@@ -395,10 +590,181 @@ mod host_backend {
         Ok(v.get("ok").cloned().unwrap_or(serde_json::Value::Null))
     }
 
+    /// [`roundtrip`] that gives up at `limit`.
+    ///
+    /// A synchronous pipe read has no timeout of its own, so the deadline cancels the pending
+    /// I/O from a watchdog thread. The result is [`host_timeout`], deliberately not an
+    /// `Error::Io`: the host may have received the request and may still carry it out, so the
+    /// caller must drop the connection (its framing is now unknown) and must not send the
+    /// request again. Only the pooled-request retry acts on `Error::Io`.
+    fn roundtrip_within(
+        f: &mut File,
+        dec: &mut FrameDecoder,
+        op: Op,
+        limit: Duration,
+        window: &str,
+    ) -> Result<serde_json::Value> {
+        // `f` is borrowed for this whole call, so its handle outlives the armed deadline.
+        let deadline = io_deadline::Deadline::arm(f, limit);
+        let result = roundtrip(f, dec, op);
+        let fired = deadline.disarm();
+        match result {
+            Err(Error::Io(_)) if fired => Err(host_timeout(window, limit)),
+            other => other,
+        }
+    }
+
+    /// Deadlines for synchronous pipe I/O: one shared watchdog thread that cancels the pending
+    /// operation on a handle once its time is up.
+    mod io_deadline {
+        use std::collections::HashMap;
+        use std::fs::File;
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::IO::CancelIoEx;
+
+        /// A cancel only reaches I/O that is already pending. The owner may be between its write
+        /// and its read when the deadline passes, so once fired the watchdog keeps cancelling at
+        /// this interval until the owner disarms.
+        const RECANCEL_EVERY: Duration = Duration::from_millis(50);
+
+        struct Armed {
+            due: Instant,
+            /// The pipe handle, as an integer so the registry is `Send`.
+            handle: usize,
+            fired: bool,
+        }
+
+        #[derive(Default)]
+        struct Registry {
+            next_id: u64,
+            armed: HashMap<u64, Armed>,
+        }
+
+        struct Shared {
+            registry: Mutex<Registry>,
+            changed: Condvar,
+        }
+
+        impl Shared {
+            fn lock(&self) -> MutexGuard<'_, Registry> {
+                self.registry.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+
+        fn shared() -> &'static Shared {
+            static SHARED: OnceLock<&'static Shared> = OnceLock::new();
+            SHARED.get_or_init(|| {
+                let shared: &'static Shared = Box::leak(Box::new(Shared {
+                    registry: Mutex::new(Registry::default()),
+                    changed: Condvar::new(),
+                }));
+                // If the thread cannot be created nothing is ever cancelled, which is the
+                // unbounded wait this module replaces: degraded, not broken.
+                let _ = std::thread::Builder::new()
+                    .name("repomon-host-io-deadline".into())
+                    .spawn(move || watch(shared));
+                shared
+            })
+        }
+
+        fn watch(shared: &'static Shared) {
+            let mut registry = shared.lock();
+            loop {
+                let now = Instant::now();
+                let mut next: Option<Instant> = None;
+                for armed in registry.armed.values_mut() {
+                    if armed.due <= now {
+                        // Cancelled while holding the registry lock. `Deadline::take` needs the
+                        // same lock to disarm, so a handle that has been disarmed (and may since
+                        // have been closed) is never passed to `CancelIoEx`.
+                        //
+                        // SAFETY: the handle is open for as long as its entry is armed (the
+                        // contract of `Deadline::arm`). Cancelling when nothing is pending is a
+                        // harmless failure.
+                        unsafe { CancelIoEx(armed.handle as HANDLE, std::ptr::null()) };
+                        armed.fired = true;
+                        armed.due = now + RECANCEL_EVERY;
+                    }
+                    next = Some(next.map_or(armed.due, |soonest| soonest.min(armed.due)));
+                }
+                registry = match next {
+                    Some(due) => {
+                        let wait = due.saturating_duration_since(Instant::now());
+                        shared
+                            .changed
+                            .wait_timeout(registry, wait)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    }
+                    None => shared
+                        .changed
+                        .wait(registry)
+                        .unwrap_or_else(|e| e.into_inner()),
+                };
+            }
+        }
+
+        /// An armed deadline on one handle. Dropping it disarms.
+        pub(super) struct Deadline {
+            id: u64,
+        }
+
+        impl Deadline {
+            /// Arms a deadline `limit` from now on `file`'s handle.
+            ///
+            /// The caller must keep `file` open until the returned value is disarmed or dropped.
+            /// Every caller arms and disarms inside one function that borrows the file for its
+            /// whole body.
+            pub(super) fn arm(file: &File, limit: Duration) -> Deadline {
+                let shared = shared();
+                let mut registry = shared.lock();
+                let id = registry.next_id;
+                registry.next_id += 1;
+                registry.armed.insert(
+                    id,
+                    Armed {
+                        due: Instant::now() + limit,
+                        handle: file.as_raw_handle() as usize,
+                        fired: false,
+                    },
+                );
+                drop(registry);
+                shared.changed.notify_one();
+                Deadline { id }
+            }
+
+            /// Disarms, reporting whether the deadline passed while armed.
+            pub(super) fn disarm(self) -> bool {
+                self.take()
+            }
+
+            fn take(&self) -> bool {
+                shared()
+                    .lock()
+                    .armed
+                    .remove(&self.id)
+                    .is_some_and(|armed| armed.fired)
+            }
+        }
+
+        impl Drop for Deadline {
+            fn drop(&mut self) {
+                self.take();
+            }
+        }
+    }
+
     /// One live, adopted host as a registry scan sees it.
     #[derive(Clone)]
     struct LiveHost {
         hello: HelloInfo,
+        /// Whether `hello` was read on this pass. When false the host is carried forward from
+        /// its last verified answer, so everything in `hello` that changes over time is stale.
+        verified: bool,
     }
 
     /// A pooled control connection to one window's host: the open pipe plus its frame
@@ -436,8 +802,9 @@ mod host_backend {
         });
     }
 
-    /// The last registry scan with the instant it was taken, shared across overlay passes.
-    type ScanCache = Arc<Mutex<Option<(Instant, Vec<LiveHost>)>>>;
+    /// The last verified `hello` per window, kept so a host that cannot be verified on one pass
+    /// (busy pipe, slow or failed `hello`) is still listed. See [`scan_action`].
+    type KnownHosts = Arc<Mutex<HashMap<String, HelloInfo>>>;
 
     /// One pooled control connection slot per window. The outer lock guards the map, the inner
     /// one serializes requests to a single window without blocking the others.
@@ -456,8 +823,10 @@ mod host_backend {
         /// Live byte-stream readers, one per window at most (trait contract).
         streams: Arc<Mutex<HashMap<String, ActiveStream>>>,
         /// Reuse a brief registry snapshot so one overlay’s callers do not each reconnect to every
-        /// host.
-        scan_cache: ScanCache,
+        /// host, and let concurrent callers share one scan.
+        scan_gate: Arc<ScanGate<Vec<LiveHost>>>,
+        /// What each host last said about itself, for carrying an unverifiable host forward.
+        known: KnownHosts,
         /// Pooled control connections, one slot per window. Requests to one window serialize
         /// on the slot (roundtrips are sub-ms on a local pipe); different windows don't block
         /// each other.
@@ -480,16 +849,34 @@ mod host_backend {
                 owner: owner.into(),
                 data_dir: data_dir.into(),
                 streams: Arc::new(Mutex::new(HashMap::new())),
-                scan_cache: Arc::new(Mutex::new(None)),
+                scan_gate: Arc::new(ScanGate::default()),
+                known: Arc::new(Mutex::new(HashMap::new())),
                 control: Arc::new(Mutex::new(HashMap::new())),
             }
+        }
+
+        fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, HelloInfo>> {
+            self.known.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// The pooled control slot for `window`, created on first use.
+        fn slot(&self, window: &str) -> Arc<Mutex<Option<ControlConn>>> {
+            let mut pool = self.control.lock().unwrap_or_else(|e| e.into_inner());
+            pool.entry(window.to_string()).or_default().clone()
+        }
+
+        fn forget_slot(&self, window: &str) {
+            self.control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(window);
         }
 
         /// Drop the cached scan so the next `scan()` re-reads reality. Called whenever this
         /// daemon changes the set of hosts (spawn/kill) - external changes are covered by the
         /// TTL.
         fn invalidate_scan(&self) {
-            *self.scan_cache.lock().expect("scan cache lock") = None;
+            self.scan_gate.invalidate();
         }
 
         fn hosts_dir(&self) -> PathBuf {
@@ -527,17 +914,28 @@ mod host_backend {
         }
 
         /// Reuse the control connection and reconnect once on transport failure; never retry a
-        /// host-answered error because its operation has already executed.
+        /// host-answered error because its operation has already executed, and never retry a
+        /// timeout because its operation may have.
         fn request(&self, window: &str, op: Op) -> Result<serde_json::Value> {
-            let slot = {
-                let mut pool = self.control.lock().expect("control pool lock");
-                pool.entry(window.to_string()).or_default().clone()
-            };
-            let mut conn = slot.lock().expect("control conn lock");
+            self.request_within(window, op, CONTROL_DEADLINE)
+        }
+
+        /// [`request`](Self::request) with an explicit deadline for each exchange.
+        fn request_within(
+            &self,
+            window: &str,
+            op: Op,
+            limit: Duration,
+        ) -> Result<serde_json::Value> {
+            let slot = self.slot(window);
+            let mut conn = slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = conn.as_mut() {
-                match roundtrip(&mut c.file, &mut c.dec, op.clone()) {
+                match roundtrip_within(&mut c.file, &mut c.dec, op.clone(), limit, window) {
                     Ok(v) => return Ok(v),
+                    // The pooled connection was dead before the host saw anything usable.
                     Err(Error::Io(_)) => *conn = None,
+                    // Host-answered errors and timeouts: the connection is finished either way,
+                    // and the request is not sent again.
                     Err(e) => {
                         *conn = None;
                         return Err(e);
@@ -550,7 +948,7 @@ mod host_backend {
                         file,
                         dec: FrameDecoder::new(),
                     };
-                    let v = roundtrip(&mut c.file, &mut c.dec, op)?;
+                    let v = roundtrip_within(&mut c.file, &mut c.dec, op, limit, window)?;
                     *conn = Some(c);
                     Ok(v)
                 }
@@ -571,64 +969,200 @@ mod host_backend {
             }
         }
 
-        /// Return owned live hosts and remove disconnected registry entries, sharing scans through
-        /// the short-lived cache.
+        /// Return owned live hosts and remove disconnected registry entries. Concurrent callers
+        /// share one scan, and a caller arriving while a scan runs is served the previous result.
         fn scan(&self) -> Vec<LiveHost> {
-            {
-                let cache = self.scan_cache.lock().expect("scan cache lock");
-                if let Some((at, hosts)) = &*cache {
-                    if at.elapsed() < SCAN_CACHE_TTL {
-                        return hosts.clone();
-                    }
-                }
-            }
-            let fresh = self.scan_fresh();
-            *self.scan_cache.lock().expect("scan cache lock") =
-                Some((Instant::now(), fresh.clone()));
-            fresh
+            self.scan_gate.get(SCAN_CACHE_TTL, || self.scan_fresh())
         }
 
-        fn scan_fresh(&self) -> Vec<LiveHost> {
-            let dir = self.hosts_dir();
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+        /// Every window name that is taken: the listed windows plus every name with a registry
+        /// file. A registry file that survives a scan belongs to a host whose pipe exists, even
+        /// when that host could not be verified (busy, or not yet seen by this daemon), so its
+        /// name must not be handed out again.
+        pub fn occupied_windows(&self) -> Vec<String> {
+            let mut names: Vec<String> = self.scan().into_iter().map(|h| h.hello.window).collect();
+            names.extend(self.registered_windows());
+            names.sort();
+            names.dedup();
+            names
+        }
+
+        /// Window names with a registry file in this session, whether or not their host answers.
+        fn registered_windows(&self) -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(self.hosts_dir()) else {
                 return Vec::new();
             };
-            let mut live = Vec::new();
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&path) else {
-                    continue;
-                };
-                let Ok(reg) = serde_json::from_slice::<RegistryEntry>(&bytes) else {
-                    continue; // unreadable/foreign file: not ours to judge
-                };
-                if reg.session != self.session {
-                    continue;
-                }
-                let (outcome, hello) = match connect_pipe(&reg.pipe, SCAN_BUSY_CEILING) {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+                .filter_map(|path| path.file_stem()?.to_str().map(str::to_string))
+                .collect()
+        }
+
+        /// Ask one registered host who it is.
+        ///
+        /// The pooled control connection is preferred: it needs no new pipe instance, so a
+        /// routine scan no longer competes for the host's spare listeners. A fresh connection is
+        /// made only when there is none, and is then kept in the pool.
+        fn probe(&self, reg: &RegistryEntry) -> (ConnectOutcome, Option<HelloInfo>) {
+            let hello_of = |ok: serde_json::Value| serde_json::from_value::<HelloInfo>(ok).ok();
+            if reg.pipe != self.pipe_name(&reg.window) {
+                // Not a pipe the pool could reach by window name: probe it on its own.
+                return match connect_pipe(&reg.pipe, SCAN_BUSY_CEILING) {
                     Connect::Ok(mut f) => {
-                        let hello = roundtrip(&mut f, &mut FrameDecoder::new(), Op::Hello)
-                            .ok()
-                            .and_then(|ok| serde_json::from_value::<HelloInfo>(ok).ok());
+                        let hello = roundtrip_within(
+                            &mut f,
+                            &mut FrameDecoder::new(),
+                            Op::Hello,
+                            SCAN_HELLO_DEADLINE,
+                            &reg.window,
+                        )
+                        .ok()
+                        .and_then(hello_of);
                         (ConnectOutcome::Connected, hello)
                     }
                     Connect::Absent => (ConnectOutcome::Absent, None),
                     Connect::Busy => (ConnectOutcome::Busy, None),
                 };
-                let owner = hello.as_ref().map(|h| h.owner.as_str());
-                match scan_action(outcome, owner, &self.owner) {
-                    ScanAction::Adopt => live.push(LiveHost {
-                        hello: hello.expect("adopt implies hello"),
-                    }),
-                    ScanAction::Skip => {}
-                    ScanAction::Gc => {
-                        let _ = std::fs::remove_file(&path);
+            }
+            let slot = self.slot(&reg.window);
+            let mut conn = match slot.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                // A request is in flight on this window. Do not queue behind it: nothing was
+                // learned this pass.
+                Err(std::sync::TryLockError::WouldBlock) => return (ConnectOutcome::Busy, None),
+            };
+            if let Some(c) = conn.as_mut() {
+                match roundtrip_within(
+                    &mut c.file,
+                    &mut c.dec,
+                    Op::Hello,
+                    SCAN_HELLO_DEADLINE,
+                    &reg.window,
+                ) {
+                    Ok(ok) => return (ConnectOutcome::Connected, hello_of(ok)),
+                    Err(e) => {
+                        *conn = None;
+                        if is_host_timeout(&e) {
+                            // The pipe is there and the host is slow: alive, unverified.
+                            return (ConnectOutcome::Connected, None);
+                        }
+                        // The connection died. Only a fresh connect can tell a host that is
+                        // gone from one that merely dropped this connection.
                     }
                 }
             }
+            match connect_pipe(&reg.pipe, SCAN_BUSY_CEILING) {
+                Connect::Ok(file) => {
+                    let mut c = ControlConn {
+                        file,
+                        dec: FrameDecoder::new(),
+                    };
+                    match roundtrip_within(
+                        &mut c.file,
+                        &mut c.dec,
+                        Op::Hello,
+                        SCAN_HELLO_DEADLINE,
+                        &reg.window,
+                    ) {
+                        Ok(ok) => {
+                            *conn = Some(c);
+                            (ConnectOutcome::Connected, hello_of(ok))
+                        }
+                        Err(_) => (ConnectOutcome::Connected, None),
+                    }
+                }
+                Connect::Absent => (ConnectOutcome::Absent, None),
+                Connect::Busy => (ConnectOutcome::Busy, None),
+            }
+        }
+
+        fn scan_fresh(&self) -> Vec<LiveHost> {
+            let dir = self.hosts_dir();
+            let known_before: std::collections::HashSet<String> =
+                self.known().keys().cloned().collect();
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // No registry directory, so no hosts.
+                    forget_unregistered(
+                        &mut self.known(),
+                        &known_before,
+                        &std::collections::HashSet::new(),
+                    );
+                    return Vec::new();
+                }
+                // The directory could not be read this once. That says nothing about the hosts.
+                Err(_) => {
+                    let mut live: Vec<LiveHost> = self
+                        .known()
+                        .values()
+                        .cloned()
+                        .map(|hello| LiveHost {
+                            hello,
+                            verified: false,
+                        })
+                        .collect();
+                    live.sort_by_key(|a| a.hello.started_at);
+                    return live;
+                }
+            };
+            let mut live = Vec::new();
+            let mut registered = std::collections::HashSet::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let parsed = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<RegistryEntry>(&bytes).ok());
+                let Some(reg) = parsed else {
+                    // Unreadable right now (a scanner holding the file) or not ours to judge. If
+                    // the file is named for a window we have verified, keep listing that window.
+                    let carried = path.file_stem().and_then(|s| s.to_str()).and_then(|stem| {
+                        Some((stem.to_string(), self.known().get(stem).cloned()?))
+                    });
+                    if let Some((window, hello)) = carried {
+                        registered.insert(window);
+                        live.push(LiveHost {
+                            hello,
+                            verified: false,
+                        });
+                    }
+                    continue;
+                };
+                if reg.session != self.session {
+                    continue;
+                }
+                registered.insert(reg.window.clone());
+                let (outcome, hello) = self.probe(&reg);
+                // Decide and record under one lock. A host that `spawn_host` verified while this
+                // probe was running must count as verified here, not be dropped as unknown.
+                let (action, listed) = {
+                    let mut known = self.known();
+                    let owner = hello.as_ref().map(|h| h.owner.as_str());
+                    let action =
+                        scan_action(outcome, owner, &self.owner, known.contains_key(&reg.window));
+                    (
+                        action,
+                        resolve_scan_entry(&mut known, &reg.window, action, hello),
+                    )
+                };
+                if action == ScanAction::Gc {
+                    let _ = std::fs::remove_file(&path);
+                    self.forget_slot(&reg.window);
+                }
+                if let Some(hello) = listed {
+                    live.push(LiveHost {
+                        hello,
+                        verified: action == ScanAction::Adopt,
+                    });
+                }
+            }
+            forget_unregistered(&mut self.known(), &known_before, &registered);
             live.sort_by_key(|a| a.hello.started_at);
             live
         }
@@ -645,6 +1179,8 @@ mod host_backend {
             let host = Self::host_binary().ok_or_else(|| {
                 Error::Agent("repomon-agent-host.exe not found (beside repomond or on PATH)".into())
             })?;
+            let pipe = self.pipe_name(window);
+            self.wait_until_free(window, &pipe)?;
             let args = host_spawn_args(
                 &self.session,
                 window,
@@ -662,14 +1198,24 @@ mod host_backend {
                 .creation_flags(WINDOWS_BACKGROUND_PROCESS_FLAGS)
                 .spawn()
                 .map_err(Error::Io)?;
-            let pipe = self.pipe_name(window);
             let deadline = Instant::now() + SPAWN_HELLO_TIMEOUT;
             loop {
-                if let Connect::Ok(mut f) = connect_pipe(&pipe, SCAN_BUSY_CEILING)
-                    && roundtrip(&mut f, &mut FrameDecoder::new(), Op::Hello).is_ok()
-                {
-                    self.invalidate_scan();
-                    return Ok(());
+                if let Connect::Ok(file) = connect_pipe(&pipe, SCAN_BUSY_CEILING) {
+                    let mut conn = ControlConn {
+                        file,
+                        dec: FrameDecoder::new(),
+                    };
+                    if let Ok(ok) = roundtrip_within(
+                        &mut conn.file,
+                        &mut conn.dec,
+                        Op::Hello,
+                        SCAN_HELLO_DEADLINE,
+                        window,
+                    ) {
+                        self.remember_spawned(window, ok, conn);
+                        self.invalidate_scan();
+                        return Ok(());
+                    }
                 }
                 if let Ok(Some(status)) = child.try_wait() {
                     return Err(Error::Agent(format!(
@@ -677,12 +1223,66 @@ mod host_backend {
                     )));
                 }
                 if Instant::now() >= deadline {
+                    // The caller is about to be told this spawn failed. A host left running
+                    // would come up later as an agent nobody tracks, already holding its task,
+                    // and a retry would put a second agent on the same work. Stop it: ending the
+                    // host closes its ConPTY, which ends the agent. Its registry file, if it got
+                    // as far as writing one, is collected by the next scan once the pipe is gone.
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.known().remove(window);
+                    self.forget_slot(window);
+                    self.invalidate_scan();
                     return Err(Error::Agent(format!(
-                        "repomon-agent-host for window {window} did not come up in {}s",
+                        "repomon-agent-host for window {window} did not come up in {}s and was stopped",
                         SPAWN_HELLO_TIMEOUT.as_secs()
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// Refuse to start a host on a name that already has one.
+        ///
+        /// A second host for the same window cannot create the pipe and exits, but only after it
+        /// has started its agent, and the `hello` that then answers comes from the *first* host,
+        /// so the spawn used to report success for a window it never started. A pipe that exists
+        /// means a host is there, answering or not. Callers that replace a window kill it first,
+        /// so a pipe that is still winding down gets a moment to go away.
+        fn wait_until_free(&self, window: &str, pipe: &str) -> Result<()> {
+            const WINDING_DOWN: Duration = Duration::from_secs(1);
+            let deadline = Instant::now() + WINDING_DOWN;
+            loop {
+                if matches!(connect_pipe(pipe, Duration::ZERO), Connect::Absent) {
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::Agent(format!(
+                        "window {window} already has a running host; not starting a second one"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        /// Record a host this daemon just started as verified, and keep the connection.
+        ///
+        /// Without this a brand-new host that is busy on the first scan after its spawn (it is
+        /// still starting its agent) has no verified answer to be carried from and would drop
+        /// out of the window list a moment after appearing in it.
+        fn remember_spawned(&self, window: &str, hello: serde_json::Value, conn: ControlConn) {
+            let Ok(hello) = serde_json::from_value::<HelloInfo>(hello) else {
+                return;
+            };
+            if hello.owner != self.owner || hello.window != window {
+                return;
+            }
+            self.known().insert(window.to_string(), hello);
+            let slot = self.slot(window);
+            if let Ok(mut pooled) = slot.try_lock()
+                && pooled.is_none()
+            {
+                *pooled = Some(conn);
             }
         }
 
@@ -760,13 +1360,22 @@ mod host_backend {
         }
 
         fn list_windows_with_activity(&self) -> Result<Vec<WindowActivity>> {
+            // The orphan reaper spares a window with recent activity. A host that could not be
+            // verified this pass is most likely busy, and its remembered activity time only gets
+            // older while it stays that way, so report it as active now: the reaper must not
+            // kill a window on the strength of an answer the host never gave.
+            let now = chrono::Utc::now().timestamp();
             Ok(self
                 .scan()
                 .into_iter()
                 .map(|h| WindowActivity {
                     name: h.hello.window,
                     cwd: PathBuf::from(h.hello.cwd),
-                    last_activity: h.hello.last_activity,
+                    last_activity: if h.verified {
+                        h.hello.last_activity
+                    } else {
+                        now
+                    },
                 })
                 .collect())
         }
@@ -784,11 +1393,40 @@ mod host_backend {
             Some(counts)
         }
 
+        /// Ask the host itself, over the pooled control connection, instead of reading a scan.
+        ///
+        /// Only a pipe that does not exist means the window is gone. A busy pipe, a late answer
+        /// or a broken connection to a pipe that is still there is `Err`: unknown, which a
+        /// caller must not read as dead. A scan can legitimately omit a host it has never
+        /// verified, and a launch check that polled the scan killed healthy new agents on a busy
+        /// machine.
+        fn window_is_alive(&self, window: &str) -> Result<bool> {
+            let window = window_from_target(&self.session, window);
+            match self.request_within(&window, Op::Hello, SCAN_HELLO_DEADLINE) {
+                Ok(ok) => {
+                    if let Ok(hello) = serde_json::from_value::<HelloInfo>(ok)
+                        && hello.owner == self.owner
+                        && hello.window == window
+                    {
+                        let newly_verified = self.known().insert(window, hello).is_none();
+                        // A caller that reads "alive" here and then lists the windows must find
+                        // it listed, not a cached scan from before it was verified.
+                        if newly_verified {
+                            self.invalidate_scan();
+                        }
+                    }
+                    Ok(true)
+                }
+                Err(e) if is_absent(&e) => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+
         fn spawn(&self, lane: LaneId, spec: &SpawnSpec) -> Result<String> {
             // Slot allocation must see reality, not a ≤400ms-old cache: a stale window list
             // here could hand out a just-taken slot.
             self.invalidate_scan();
-            let taken = self.windows_for(lane).unwrap_or_default();
+            let taken = TmuxRuntime::lane_windows_in(&self.occupied_windows(), lane);
             // Allocate above the highest live slot to preserve spawn order across gaps.
             let next = taken
                 .last()
@@ -912,11 +1550,10 @@ mod host_backend {
         fn kill_named(&self, window: &str) -> Result<()> {
             // The host answers `ok` then exits, removing its own registry entry.
             self.request(window, Op::Kill)?;
+            // Deliberately gone: it must not be carried forward while its pipe winds down.
+            self.known().remove(window);
             self.invalidate_scan();
-            self.control
-                .lock()
-                .expect("control pool lock")
-                .remove(window);
+            self.forget_slot(window);
             Ok(())
         }
 
@@ -949,8 +1586,15 @@ mod host_backend {
             };
             let mut dec = FrameDecoder::new();
             // The subscribe response arrives on the same connection; the same decoder may
-            // already hold the first stream frames behind it - hand both to the pump.
-            roundtrip(&mut file, &mut dec, Op::SubscribeBytes)?;
+            // already hold the first stream frames behind it - hand both to the pump. Only this
+            // handshake is bounded: the pump's reads wait for output by design.
+            roundtrip_within(
+                &mut file,
+                &mut dec,
+                Op::SubscribeBytes,
+                CONTROL_DEADLINE,
+                window,
+            )?;
 
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             let stop = Arc::new(AtomicBool::new(false));
@@ -1182,33 +1826,242 @@ mod tests {
 
     #[test]
     fn scan_adopts_own_live_hosts_only() {
+        for known in [false, true] {
+            assert_eq!(
+                scan_action(ConnectOutcome::Connected, Some("me"), "me", known),
+                ScanAction::Adopt
+            );
+            // Foreign owner: back off - never adopt, reap, or kill (PROTOCOL.md §6). It answered,
+            // so there is nothing unverified to carry.
+            assert_eq!(
+                scan_action(ConnectOutcome::Connected, Some("other"), "me", known),
+                ScanAction::Skip
+            );
+        }
+        // Live pipe but hello failed, on a host never verified: leave it alone, never GC a
+        // connectable pipe.
         assert_eq!(
-            scan_action(ConnectOutcome::Connected, Some("me"), "me"),
-            ScanAction::Adopt
-        );
-        // Foreign owner: back off - never adopt, reap, or kill (PROTOCOL.md §6).
-        assert_eq!(
-            scan_action(ConnectOutcome::Connected, Some("other"), "me"),
-            ScanAction::Skip
-        );
-        // Live pipe but hello failed: leave it alone, never GC a connectable pipe.
-        assert_eq!(
-            scan_action(ConnectOutcome::Connected, None, "me"),
+            scan_action(ConnectOutcome::Connected, None, "me", false),
             ScanAction::Skip
         );
     }
 
     #[test]
     fn scan_gcs_only_dead_pipes() {
+        // A pipe that is gone is the only thing that removes a window, verified before or not.
+        for known in [false, true] {
+            assert_eq!(
+                scan_action(ConnectOutcome::Absent, None, "me", known),
+                ScanAction::Gc
+            );
+        }
+        // Busy = alive: never GC, and never adopt a host that has not been verified.
         assert_eq!(
-            scan_action(ConnectOutcome::Absent, None, "me"),
-            ScanAction::Gc
-        );
-        // Busy = alive: never GC, never adopt this pass.
-        assert_eq!(
-            scan_action(ConnectOutcome::Busy, None, "me"),
+            scan_action(ConnectOutcome::Busy, None, "me", false),
             ScanAction::Skip
         );
+    }
+
+    #[test]
+    fn scan_carries_a_verified_host_it_cannot_verify_this_pass() {
+        // A starved host: its pipe is busy, or it connects and the hello is late or broken.
+        assert_eq!(
+            scan_action(ConnectOutcome::Busy, None, "me", true),
+            ScanAction::Carry
+        );
+        assert_eq!(
+            scan_action(ConnectOutcome::Connected, None, "me", true),
+            ScanAction::Carry
+        );
+    }
+
+    #[test]
+    fn a_busy_host_stays_listed_until_its_pipe_is_gone() {
+        use std::collections::{HashMap, HashSet};
+        let mut known: HashMap<String, &str> = HashMap::new();
+        let pass = |known: &mut HashMap<String, &'static str>,
+                    connect: ConnectOutcome,
+                    hello: Option<&'static str>| {
+            let action = scan_action(
+                connect,
+                hello.map(|_| "me"),
+                "me",
+                known.contains_key("lane-3"),
+            );
+            resolve_scan_entry(known, "lane-3", action, hello)
+        };
+
+        // Never verified and busy: nothing to list yet.
+        assert_eq!(pass(&mut known, ConnectOutcome::Busy, None), None);
+        // Verified: listed and remembered.
+        assert_eq!(
+            pass(&mut known, ConnectOutcome::Connected, Some("hello-1")),
+            Some("hello-1")
+        );
+        // Starved for several passes: still listed, from its last verified answer.
+        for outcome in [
+            ConnectOutcome::Busy,
+            ConnectOutcome::Connected,
+            ConnectOutcome::Busy,
+        ] {
+            assert_eq!(pass(&mut known, outcome, None), Some("hello-1"));
+        }
+        // Answers again: the fresh answer replaces the carried one.
+        assert_eq!(
+            pass(&mut known, ConnectOutcome::Connected, Some("hello-2")),
+            Some("hello-2")
+        );
+        // The pipe is gone: removed at once, and not resurrected by a later busy reading of a
+        // reused name.
+        assert_eq!(pass(&mut known, ConnectOutcome::Absent, None), None);
+        assert!(known.is_empty());
+        assert_eq!(pass(&mut known, ConnectOutcome::Busy, None), None);
+
+        // A host that exited cleanly removed its own registry file: forget it too.
+        known.insert("lane-3".into(), "hello-3");
+        known.insert("lane-4".into(), "hello-4");
+        let before: HashSet<String> = known.keys().cloned().collect();
+        // A host spawned while the scan was running, whose file the listing missed, is kept.
+        known.insert("lane-5".into(), "hello-5");
+        forget_unregistered(&mut known, &before, &HashSet::from(["lane-4".to_string()]));
+        let mut left: Vec<_> = known.keys().cloned().collect();
+        left.sort();
+        assert_eq!(left, vec!["lane-4", "lane-5"]);
+    }
+
+    #[test]
+    fn a_host_claimed_by_another_owner_is_forgotten() {
+        let mut known = std::collections::HashMap::from([("lane-1".to_string(), "mine")]);
+        let action = scan_action(ConnectOutcome::Connected, Some("other"), "me", true);
+        assert_eq!(resolve_scan_entry(&mut known, "lane-1", action, None), None);
+        assert!(known.is_empty());
+    }
+
+    #[test]
+    fn host_timeouts_are_neither_absent_nor_anything_else() {
+        let timeout = host_timeout("lane-7", std::time::Duration::from_secs(10));
+        assert!(is_host_timeout(&timeout));
+        assert!(
+            timeout
+                .to_string()
+                .ends_with("host for window lane-7 did not answer within 10s")
+        );
+        assert!(!is_host_timeout(&Error::Agent(
+            "can't find window lane-7".into()
+        )));
+        assert!(!is_host_timeout(&Error::Agent(
+            "host pipe for window lane-7 is busy".into()
+        )));
+    }
+
+    #[test]
+    fn scan_gate_shares_one_scan_and_serves_the_last_result_meanwhile() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let gate = Arc::new(ScanGate::<usize>::default());
+        let scans = Arc::new(AtomicUsize::new(0));
+        let ttl = Duration::from_secs(60);
+
+        // First caller computes; a second within the TTL shares the result.
+        let count = |scans: &AtomicUsize| scans.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(gate.get(ttl, || count(&scans)), 1);
+        assert_eq!(gate.get(ttl, || count(&scans)), 1);
+
+        // Expired, with a slow scan in flight: other callers get the previous result at once
+        // instead of starting scans of their own.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let slow = {
+            let (gate, scans, entered, release) = (
+                gate.clone(),
+                scans.clone(),
+                entered.clone(),
+                release.clone(),
+            );
+            std::thread::spawn(move || {
+                gate.get(Duration::ZERO, || {
+                    entered.wait();
+                    release.wait();
+                    count(&scans)
+                })
+            })
+        };
+        entered.wait();
+        assert_eq!(
+            gate.get(Duration::ZERO, || unreachable!("a scan is already running")),
+            1
+        );
+        release.wait();
+        assert_eq!(slow.join().unwrap(), 2);
+        assert_eq!(scans.load(Ordering::SeqCst), 2);
+        assert_eq!(gate.get(ttl, || count(&scans)), 2);
+    }
+
+    #[test]
+    fn scan_gate_never_serves_a_result_from_before_an_invalidation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let gate = Arc::new(ScanGate::<usize>::default());
+        let scans = Arc::new(AtomicUsize::new(0));
+        let ttl = Duration::from_secs(60);
+        let count = |scans: &AtomicUsize| scans.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_eq!(gate.get(ttl, || count(&scans)), 1);
+
+        // Invalidated: the cached result is not served, even though it is within the TTL.
+        gate.invalidate();
+        assert_eq!(gate.get(ttl, || count(&scans)), 2);
+
+        // Invalidated while a scan runs: that scan's result predates the change, so a waiting
+        // caller scans again rather than taking it, and it is not cached.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let stale = {
+            let (gate, scans, entered, release) = (
+                gate.clone(),
+                scans.clone(),
+                entered.clone(),
+                release.clone(),
+            );
+            std::thread::spawn(move || {
+                gate.get(Duration::ZERO, || {
+                    entered.wait();
+                    release.wait();
+                    count(&scans)
+                })
+            })
+        };
+        entered.wait();
+        gate.invalidate();
+        let waiter = {
+            let (gate, scans) = (gate.clone(), scans.clone());
+            std::thread::spawn(move || gate.get(ttl, || count(&scans)))
+        };
+        // The waiter has no result it may be served, so it must block until the scan ends.
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        release.wait();
+        assert_eq!(stale.join().unwrap(), 3);
+        assert_eq!(waiter.join().unwrap(), 4);
+        assert_eq!(
+            gate.get(ttl, || unreachable!("the fresh scan is cached")),
+            4
+        );
+    }
+
+    #[test]
+    fn scan_gate_recovers_when_a_scan_panics() {
+        let gate = std::sync::Arc::new(ScanGate::<usize>::default());
+        let crashed = {
+            let gate = gate.clone();
+            std::thread::spawn(move || gate.get(std::time::Duration::ZERO, || panic!("scan died")))
+        };
+        assert!(crashed.join().is_err());
+        // The gate is not left marked as running: the next caller scans.
+        assert_eq!(gate.get(std::time::Duration::ZERO, || 7), 7);
     }
 
     #[test]
