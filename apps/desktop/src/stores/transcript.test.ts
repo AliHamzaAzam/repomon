@@ -446,3 +446,41 @@ describe("a watch that fails without saying anything about the conversation", ()
     } finally { view.dispose(); vi.useRealTimers(); }
   });
 });
+
+describe("what reaches the transcript cache, and when", () => {
+  const identity = JSON.stringify({ lane_id: 1, window: "lane-1" });
+
+  it("does not rewrite the cached page for a streamed text update, and saves the final text on teardown", async () => {
+    let emit!: (event: DaemonEvent) => void;
+    vi.mocked(subscribeDaemon).mockImplementation(async (callback) => { emit = callback; return vi.fn(); });
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => (method === "agent.transcript_watch" && (args[0] as { on: boolean }).on
+      ? { items: [{ id: "a1", kind: "assistant", role: "assistant", text: "Wri", at: null, partial: true }], next_before: null, order: ["a1"] } as never
+      : null));
+    const token = (text: string, extra: object[] = [], order = ["a1"]) => emit({
+      jsonrpc: "2.0", method: "event.agent.transcript",
+      params: { lane_id: 1, window: "lane-1", subscription_id: 1, items: [{ id: "a1", kind: "assistant", role: "assistant", text, at: null, partial: true }, ...extra], removed_ids: [], next_before: null, order },
+    });
+    const view = createRoot((dispose) => ({ transcript: createTranscript(() => ({ lane_id: 1, window: "lane-1" })), dispose }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const seated = getCachedTranscriptPage(identity);
+    expect(seated?.rows.map((r) => r.item.text)).toEqual(["Wri"]);
+
+    // A reply streaming in: the store follows every token, the cache is left alone.
+    token("Writ");
+    token("Writing");
+    token("Writing the answer");
+    expect(view.transcript.rows()[0].item.text).toBe("Writing the answer");
+    expect(getCachedTranscriptPage(identity)).toBe(seated);
+
+    // A new row is a structural change: the cache is brought up to date, text included.
+    token("Writing the answer", [{ id: "t1", kind: "tool_call", role: "tools", text: "ran", at: null, name: "exec" }], ["a1", "t1"]);
+    expect(getCachedTranscriptPage(identity)?.rows.map((r) => r.item.text)).toEqual(["Writing the answer", "ran"]);
+
+    token("Writing the answer, finished", [], ["a1", "t1"]);
+    expect(getCachedTranscriptPage(identity)?.rows[0].item.text).toBe("Writing the answer");
+    view.dispose();
+    // Tearing the watch down saves what was last on screen for the next mount.
+    expect(getCachedTranscriptPage(identity)?.rows[0].item.text).toBe("Writing the answer, finished");
+  });
+});

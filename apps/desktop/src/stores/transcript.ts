@@ -115,8 +115,12 @@ export function createTranscript(target: () => TranscriptTarget | null) {
   // param. Reset alongside lastOrderKey whenever the pane identity changes.
   let seenInOrder = new Set<string>();
 
+  // Whether the last `apply` added, removed or moved a row, as opposed to rewriting the text of
+  // rows already seated. Read by the caller that decides whether the cached page needs rewriting.
+  let lastApplyStructural = false;
   const apply = (rows: ConversationRow[], removed: string[] = [], prepend = false, order?: string[]): boolean => {
     const structural = prepend || removed.length > 0 || rows.some((row) => !indexByKey.has(row.key));
+    lastApplyStructural = structural;
     // A metadata-only push (activity or input_states ticking with no row content changed) calls
     // apply([]) with an unchanged order; skip the revision bump so the follow-scroll effect below
     // does not run on updates that changed nothing visible - it depends on revision alone.
@@ -139,6 +143,7 @@ export function createTranscript(target: () => TranscriptTarget | null) {
           setState("rows", reconcile(orderRows([...state.rows], order, seenInOrder), { key: "key" }));
           rebuildIndex();
           changed = true;
+          lastApplyStructural = true;
         }
         lastOrderKey = key;
       }
@@ -219,7 +224,10 @@ export function createTranscript(target: () => TranscriptTarget | null) {
       if (!paged) { setNextBefore(value.next_before); setRemaining(value.older_message_count ?? null); }
       if (value.activity !== undefined) setActivity(value.activity);
       if (value.input_states !== undefined) setInputStates(value.input_states);
-      if (changed) persistPage();
+      // A streamed reply upserts one row per token. Copying every loaded row into the cache
+      // each time made a long conversation cost a full pass per token; the cache is rewritten
+      // when the set or order of rows changes, and once more when this watch is torn down.
+      if (changed && lastApplyStructural) persistPage();
     };
     const flushBuffered = () => {
       initialized = true;
@@ -320,6 +328,9 @@ export function createTranscript(target: () => TranscriptTarget | null) {
     rewatchActive = rewatch;
     queue(open);
     onCleanup(() => {
+      // The text streamed since the last structural change is only in the store: save it so the
+      // next mount of this identity paints what was last on screen.
+      if (initialized && run === epoch) persistPage();
       disposed = true;
       if (rewatchActive === rewatch) rewatchActive = undefined;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
