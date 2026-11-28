@@ -5,9 +5,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import AttachmentComposer from "./AttachmentComposer";
 import type { CommandCatalog } from "../../bindings";
+import { readComposerDraft, resetComposerDraftsForTests } from "../../stores/composerDrafts";
 vi.mock("@tauri-apps/api/core", () => ({ invoke:vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open:vi.fn() }));
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); resetComposerDraftsForTests(); });
 
 const emptyCatalog: CommandCatalog = { commands: [], models: [], model_command: null, efforts: [], effort_command: null };
 function props(overrides: Partial<Parameters<typeof AttachmentComposer>[0]> = {}) {
@@ -19,6 +20,68 @@ function props(overrides: Partial<Parameters<typeof AttachmentComposer>[0]> = {}
     ...overrides,
   };
 }
+
+describe("composer drafts across a remount", () => {
+  it("brings back unsent text and attachments when the pane is mounted again", async () => {
+    vi.mocked(open).mockResolvedValue(["/Users/me/notes.md"]);
+    const first = render(() => <AttachmentComposer {...props({ draftKey: "7:lane-7" })} />);
+    fireEvent.input(screen.getByRole("textbox"), { target: { value: "half a thought" } });
+    fireEvent.click(screen.getByRole("button", { name: "Attach images or files" }));
+    await screen.findByText("notes.md");
+    first.unmount();
+
+    render(() => <AttachmentComposer {...props({ draftKey: "7:lane-7" })} />);
+    expect(screen.getByRole("textbox")).toHaveValue("half a thought");
+    expect(screen.getByText("notes.md")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send reply" })).not.toBeDisabled();
+  });
+
+  it("keeps each pane's draft to itself", () => {
+    const first = render(() => <AttachmentComposer {...props({ draftKey: "7:lane-7" })} />);
+    fireEvent.input(screen.getByRole("textbox"), { target: { value: "for the first agent" } });
+    first.unmount();
+
+    const second = render(() => <AttachmentComposer {...props({ draftKey: "7:lane-7-2" })} />);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    second.unmount();
+
+    // A composer with no key keeps nothing, as before.
+    const bare = render(() => <AttachmentComposer {...props()} />);
+    fireEvent.input(screen.getByRole("textbox"), { target: { value: "throwaway" } });
+    bare.unmount();
+    render(() => <AttachmentComposer {...props()} />);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("forgets the draft once it was sent, and keeps it when the send failed", async () => {
+    const send = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const first = render(() => <AttachmentComposer {...props({ draftKey: "7:lane-7", onSend: send })} />);
+    fireEvent.input(screen.getByRole("textbox"), { target: { value: "ship it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(readComposerDraft("7:lane-7")?.text).toBe("ship it");
+
+    fireEvent.click(screen.getByRole("button", { name: "Send reply" }));
+    await waitFor(() => expect(screen.getByRole("textbox")).toHaveValue(""));
+    expect(readComposerDraft("7:lane-7")).toBeUndefined();
+    first.unmount();
+
+    render(() => <AttachmentComposer {...props({ draftKey: "7:lane-7" })} />);
+    expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+
+  it("does not turn a recalled history entry into a draft until the operator edits it", () => {
+    const first = render(() => <AttachmentComposer {...props({ draftKey: "7:lane-7", history: ["earlier prompt"] })} />);
+    const field = screen.getByRole("textbox");
+    fireEvent.keyDown(field, { key: "ArrowUp" });
+    expect(field).toHaveValue("earlier prompt");
+    expect(readComposerDraft("7:lane-7")).toBeUndefined();
+
+    fireEvent.input(field, { target: { value: "earlier prompt, revised" } });
+    expect(readComposerDraft("7:lane-7")?.text).toBe("earlier prompt, revised");
+    first.unmount();
+  });
+});
 
 describe("chat attachments", () => {
   it("shows picked paths as removable chips and preserves the draft on send failure", async () => {

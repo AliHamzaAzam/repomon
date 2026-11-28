@@ -17,6 +17,7 @@ import { isAgentCommand, resolveCommand } from "./agentCommands";
 import { createCommandCatalog } from "../stores/commandCatalog";
 import { createInputHistory } from "../stores/inputHistory";
 import { markChatLatency } from "../ipc/chatLatency";
+import { composerDraftKey } from "../stores/composerDrafts";
 import "./conversation.css";
 
 // Session-level activity ("Whisking... (33s, 1.1k tokens)"), distinct from the per-message
@@ -635,6 +636,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
       <AttachmentComposer kind={props.kind} model={transcript.activity()?.model ?? model()} disabled={!!dialog()} busy={busy()} onSelectEffort={(id) => void selectEffort(id)} onSend={send}
         catalog={catalog()} catalogError={!!catalogError()} catalogLoading={catalogLoading()} onSelectModel={(id) => void selectModel(id)}
         displayed={displayed}
+        draftKey={composerDraftKey(props.target.lane_id, props.target.window)}
         history={inputHistory().entries.map((entry) => entry.text)} historyUnavailable={inputHistory().source === "none"} historyError={inputHistoryError()} />
     </footer>
     </div>

@@ -6,6 +6,7 @@ import type { TranscriptItem } from "../bindings";
 import { daemonCall, subscribeDaemon } from "../ipc/rpc";
 import { markChatLatency } from "../ipc/chatLatency";
 import { resetTranscriptCacheForTests } from "../stores/transcriptCache";
+import { resetComposerDraftsForTests } from "../stores/composerDrafts";
 import ConversationPane, { activityLabel, dialogSummary, groupTurnWork } from "./ConversationPane";
 vi.mock("../ipc/rpc", () => ({ daemonCall:vi.fn(), subscribeDaemon:vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl:vi.fn() }));
@@ -30,7 +31,7 @@ beforeEach(() => {
     return null;
   });
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); resetComposerDraftsForTests(); });
 const mount = () => render(() => <ConversationPane target={target} kind="codex" visible onTerminal={vi.fn()} />);
 describe("ConversationPane", () => {
   it("renders a partial immediately and replaces it in the same DOM row, retaining loaded history", async () => {
@@ -585,6 +586,23 @@ describe("cached first paint and the skeleton loading state (round 6 item 2)", (
     expect(screen.getByRole("status", { name: "Opening conversation" })).toBeInTheDocument();
     expect(screen.queryByText("Opening conversation…")).not.toBeInTheDocument();
     expect(result.container.querySelectorAll(".conversation-skeleton-row")).toHaveLength(3);
+  });
+
+  it("brings an unsent reply back when the pane is mounted again, and only for that window", async () => {
+    const first = mount();
+    await screen.findByText("Still writing");
+    fireEvent.input(screen.getByRole("textbox", { name: "Reply to codex" }), { target: { value: "do not lose this" } });
+    first.unmount();
+    cleanup();
+
+    const again = mount();
+    await screen.findByText("Still writing");
+    expect(screen.getByRole("textbox", { name: "Reply to codex" })).toHaveValue("do not lose this");
+    again.unmount();
+    cleanup();
+
+    render(() => <ConversationPane target={{ ...target, window: "lane-7/2" }} kind="codex" visible onTerminal={vi.fn()} />);
+    expect(screen.getByRole("textbox", { name: "Reply to codex" })).toHaveValue("");
   });
 
   it("paints the previously loaded page instantly on a fresh mount of the exact same window, with no skeleton", async () => {
