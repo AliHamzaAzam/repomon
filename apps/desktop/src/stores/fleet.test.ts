@@ -847,6 +847,30 @@ describe("holding what one snapshot left out", () => {
     } finally { h.teardown(); }
   });
 
+  it("goes Home with one line of explanation when the held lane in view runs out of grace", async () => {
+    vi.useFakeTimers();
+    const h = harness({ lanes: [first(), second()] });
+    try {
+      await h.fleet.refresh();
+      h.fleet.setSelectedLaneId(20);
+      h.set({ lanes: [first()] });
+      for (let i = 0; i < 5; i += 1) await h.fleet.refresh();
+      expect(h.fleet.selectedLaneId()).toBe(20);
+      expect(h.fleet.laneNotice()).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(RETAIN_MIN_MS);
+      await h.fleet.refresh();
+      // Never another lane: lane 10 is right there and must not be picked.
+      expect(h.fleet.lanes().map((item) => item.id)).toEqual([10]);
+      expect(h.fleet.selectedLaneId()).toBeNull();
+      expect(h.fleet.homeSelected()).toBe(true);
+      expect(h.fleet.laneNotice()).toMatch(/is no longer reported by the daemon\.$/);
+
+      h.fleet.dismissLaneNotice();
+      expect(h.fleet.laneNotice()).toBeNull();
+    } finally { h.teardown(); vi.useRealTimers(); }
+  });
+
   it("keeps an agent window its lane stopped listing, then lets it go once the absence is believable", async () => {
     vi.useFakeTimers();
     const h = harness({ lanes: [second()] });
@@ -881,7 +905,11 @@ describe("holding what one snapshot left out", () => {
       h.set({ lanes: [first()] });
       await h.fleet.refresh();
       expect(h.fleet.lanes().map((item) => item.id)).toEqual([10]);
-      expect(h.fleet.selectedLaneId()).toBe(10);
+      // The lane in view is gone on request: the fallback is Home, never some other lane, and a
+      // removal the operator asked for needs no notice.
+      expect(h.fleet.selectedLaneId()).toBeNull();
+      expect(h.fleet.homeSelected()).toBe(true);
+      expect(h.fleet.laneNotice()).toBeNull();
     } finally { h.teardown(); }
   });
 
