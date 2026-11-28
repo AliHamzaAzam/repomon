@@ -59,6 +59,10 @@ export interface RpcFailure {
   data: unknown | null;
 }
 
+/** Delivered in place of daemon events this webview was too slow to receive. Anything may have
+ *  changed in the gap: stores refetch. */
+export const CLIENT_LAGGED_EVENT = "event.client.lagged";
+
 export class DaemonRpcError extends Error implements RpcFailure {
   readonly code: number;
   readonly data: unknown | null;
@@ -567,16 +571,70 @@ export async function daemonCall<M extends RpcMethod>(
   }
 }
 
+type DaemonListener = { onEvent: (event: DaemonEvent) => void; active: boolean };
+
+// One native subscription for the whole webview. Every `daemon_subscribe` call makes the host
+// serialize each daemon event once more, so a subscription per store start or per pane shown
+// multiplied the work on the busiest path in the app. The host now forwards each event once and
+// this dispatcher hands it to whoever is listening.
+const daemonListeners = new Set<DaemonListener>();
+let nativeSubscription: Promise<void> | null = null;
+
+function dispatchDaemonEvent(event: DaemonEvent) {
+  // Snapshot: a listener may unsubscribe itself or others while handling the event.
+  for (const listener of [...daemonListeners]) {
+    if (!listener.active) continue;
+    try {
+      listener.onEvent(event);
+    } catch (error) {
+      // Each listener used to own its channel, so one that threw could not starve the rest.
+      // Keep that, and still let the error surface as uncaught.
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  }
+}
+
+function ensureNativeSubscription(): Promise<void> {
+  if (!nativeSubscription) {
+    const channel = new Channel<DaemonEvent>();
+    channel.onmessage = dispatchDaemonEvent;
+    const attempt = invoke<void>("daemon_subscribe", { onEvent: channel });
+    nativeSubscription = attempt;
+    // A refused subscription (the daemon connection is still starting) is not remembered: the
+    // next caller tries again, exactly as each caller used to on its own.
+    attempt.catch(() => {
+      if (nativeSubscription === attempt) nativeSubscription = null;
+    });
+  }
+  return nativeSubscription;
+}
+
+/** Listen to daemon events. Resolves once the host is forwarding them, with a function that stops
+ *  this listener. Rejects when the host cannot subscribe yet. */
 export async function subscribeDaemon(
   onEvent: (event: DaemonEvent) => void,
 ): Promise<() => void> {
-  const channel = new Channel<DaemonEvent>();
-  let active = true;
-  channel.onmessage = (event) => {
-    if (active) onEvent(event);
+  const listener: DaemonListener = { onEvent, active: true };
+  // Registered before the host answers so no event between its answer and this function
+  // resuming is missed.
+  daemonListeners.add(listener);
+  const stop = () => {
+    listener.active = false;
+    daemonListeners.delete(listener);
   };
-  await invoke("daemon_subscribe", { onEvent: channel });
-  return () => {
-    active = false;
-  };
+  try {
+    await ensureNativeSubscription();
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return stop;
+}
+
+/** Test seam: forget the native subscription so a test starts from a fresh webview. */
+export function resetDaemonSubscriptionForTests() {
+  daemonListeners.clear();
+  nativeSubscription = null;
 }
