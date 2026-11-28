@@ -5,7 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FleetStore } from "../stores/fleet";
 import { DaemonRpcError } from "../ipc/rpc";
 import type { TermWatchAck, TerminalGrid, TerminalStreamState } from "../ipc/term";
-import TerminalPane, { SYNC_WRITE_HOLD_MS, devicePixelAlignedInsets } from "./TerminalPane";
+import TerminalPane, {
+  SYNC_WRITE_HOLD_MS,
+  WEBGL_RELEASE_AFTER_HIDDEN_MS,
+  WEBGL_RETRY_DELAYS_MS,
+  devicePixelAlignedInsets,
+} from "./TerminalPane";
 
 const watchTerminalMock = vi.hoisted(() => vi.fn());
 const daemonCallMock = vi.hoisted(() => vi.fn().mockResolvedValue(null));
@@ -19,6 +24,7 @@ const terminalInstances = vi.hoisted(() => [] as Array<{
   dataHandler?: (data: string) => void;
   keyHandler?: (event: KeyboardEvent) => boolean;
 }>);
+const webglInstances = vi.hoisted(() => [] as Array<{ disposed: boolean; lose: () => void }>);
 
 vi.mock("../ipc/term", async () => {
   const actual = await vi.importActual<typeof import("../ipc/term")>("../ipc/term");
@@ -103,8 +109,13 @@ vi.mock("@xterm/addon-clipboard", () => ({ ClipboardAddon: class {} }));
 vi.mock("@xterm/addon-unicode11", () => ({ Unicode11Addon: class {} }));
 vi.mock("@xterm/addon-webgl", () => ({
   WebglAddon: class {
-    onContextLoss() {}
-    dispose() {}
+    disposed = false;
+    private contextLost?: () => void;
+    constructor() { webglInstances.push(this); }
+    onContextLoss(handler: () => void) { this.contextLost = handler; }
+    /** What the browser does when it evicts this pane's WebGL context. */
+    lose() { this.contextLost?.(); }
+    dispose() { this.disposed = true; }
   },
 }));
 
@@ -130,6 +141,7 @@ beforeEach(() => {
   daemonCallMock.mockClear();
   markChatLatencyMock.mockClear();
   terminalInstances.splice(0);
+  webglInstances.splice(0);
 });
 
 describe("TerminalPane multitasking tail follow", () => {
@@ -727,6 +739,111 @@ describe("TerminalPane input delivery", () => {
 
     watch.opened[0].bytes(Uint8Array.of(121));
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+});
+
+describe("TerminalPane WebGL renderer", () => {
+  it("gets the WebGL renderer back after a lost context, a bounded number of times", async () => {
+    watchTerminalMock.mockImplementation(openingWatch().open);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" renderer="auto" visible />);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(1);
+
+    for (const [index, delay] of WEBGL_RETRY_DELAYS_MS.entries()) {
+      webglInstances[index].lose();
+      expect(webglInstances[index].disposed).toBe(true);
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(webglInstances).toHaveLength(index + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      await flushMicrotasks();
+      expect(webglInstances).toHaveLength(index + 2);
+    }
+
+    // The budget is spent: the pane stays on the DOM renderer rather than fight for a context.
+    webglInstances[WEBGL_RETRY_DELAYS_MS.length].lose();
+    await vi.advanceTimersByTimeAsync(600_000);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(WEBGL_RETRY_DELAYS_MS.length + 1);
+  });
+
+  it("retries a context lost while hidden when the pane is next shown", async () => {
+    watchTerminalMock.mockImplementation(openingWatch().open);
+    const [visible, setVisible] = createSignal(true);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" renderer="auto" visible={visible()} />);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(1);
+
+    setVisible(false);
+    webglInstances[0].lose();
+    await vi.advanceTimersByTimeAsync(WEBGL_RETRY_DELAYS_MS[0] * 2);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(1);
+
+    setVisible(true);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(2);
+    expect(webglInstances[1].disposed).toBe(false);
+  });
+
+  it("gives the WebGL context back while hidden for a while and takes one again when shown", async () => {
+    watchTerminalMock.mockImplementation(openingWatch().open);
+    const [visible, setVisible] = createSignal(true);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" renderer="auto" visible={visible()} />);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(1);
+
+    // A quick switch away and back keeps the context.
+    setVisible(false);
+    await vi.advanceTimersByTimeAsync(WEBGL_RELEASE_AFTER_HIDDEN_MS - 1);
+    setVisible(true);
+    await vi.advanceTimersByTimeAsync(WEBGL_RELEASE_AFTER_HIDDEN_MS);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(1);
+    expect(webglInstances[0].disposed).toBe(false);
+
+    // Hidden for good: the context goes back to the browser, the emulator and its stream stay.
+    setVisible(false);
+    await vi.advanceTimersByTimeAsync(WEBGL_RELEASE_AFTER_HIDDEN_MS);
+    await flushMicrotasks();
+    expect(webglInstances[0].disposed).toBe(true);
+    expect(webglInstances).toHaveLength(1);
+    expect(terminalInstances).toHaveLength(1);
+    expect(watchTerminalMock).toHaveBeenCalledTimes(1);
+
+    setVisible(true);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(2);
+    expect(webglInstances[1].disposed).toBe(false);
+    expect(terminalInstances).toHaveLength(1);
+    expect(watchTerminalMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not take a WebGL context for a warm pane until it is shown", async () => {
+    watchTerminalMock.mockImplementation(openingWatch().open);
+    const [visible, setVisible] = createSignal(false);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" renderer="auto" visible={visible()} />);
+    await flushMicrotasks();
+    await vi.advanceTimersByTimeAsync(WEBGL_RELEASE_AFTER_HIDDEN_MS);
+    expect(webglInstances).toHaveLength(0);
+
+    setVisible(true);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(1);
+  });
+
+  it("drops WebGL at once when the DOM renderer is chosen", async () => {
+    watchTerminalMock.mockImplementation(openingWatch().open);
+    const [renderer, setRenderer] = createSignal<"auto" | "dom">("auto");
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" renderer={renderer()} visible />);
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(1);
+
+    setRenderer("dom");
+    await flushMicrotasks();
+    expect(webglInstances[0].disposed).toBe(true);
+    setRenderer("auto");
+    await flushMicrotasks();
+    expect(webglInstances).toHaveLength(2);
   });
 });
 

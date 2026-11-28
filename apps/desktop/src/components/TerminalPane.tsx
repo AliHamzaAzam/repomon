@@ -102,6 +102,16 @@ const VISIBLE_LAYOUT_RETRY_FRAMES = 30;
 // the bytes around them, so painting at the current grid after a short wait is safe.
 export const SYNC_WRITE_HOLD_MS = 250;
 
+// Waits before each attempt to get the WebGL renderer back after its context was lost, which
+// also bounds how often a pane tries. Losing it for good leaves the pane on the DOM renderer,
+// by far the slowest way to run a busy terminal.
+export const WEBGL_RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
+
+// A pane hidden this long gives its WebGL context back and takes a new one when shown. Browsers
+// cap live contexts and evict the oldest, so warm panes holding one each is what loses contexts
+// in the first place. The wait keeps quick switches between panes from churning.
+export const WEBGL_RELEASE_AFTER_HIDDEN_MS = 20_000;
+
 // Read once: the trace is a debugging aid and must cost nothing per chunk when it is off.
 const traceOn = terminalTraceEnabled();
 
@@ -191,6 +201,13 @@ export default function TerminalPane(props: TerminalPaneProps) {
   let holdTimer: ReturnType<typeof setTimeout> | undefined;
   // Ends the wait before the next watch attempt early: "Retry now", and cleanup.
   let wakeWatchRetry: (() => void) | undefined;
+  let requestSync: ((immediate?: boolean) => void) | undefined;
+  // What the renderer was last asked to become, which is not always what is loaded yet.
+  let rendererTarget: "dom" | "webgl" = "dom";
+  let webglLost = false;
+  let webglRetries = 0;
+  let webglRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let webglReleaseTimer: ReturnType<typeof setTimeout> | undefined;
   // Mirrors the "unconfirmed" input state so the output path can clear it without reading a
   // signal for every chunk.
   let inputUnconfirmed = false;
@@ -379,6 +396,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
 
   async function applyRenderer(requested: TerminalRenderer) {
     const epoch = ++rendererEpoch;
+    rendererTarget = requested === "dom" ? "dom" : "webgl";
     webgl?.dispose();
     webgl = undefined;
     if (requested === "dom" || !terminal) return;
@@ -393,15 +411,55 @@ export default function TerminalPane(props: TerminalPaneProps) {
         return;
       }
       webgl = addon;
+      webglLost = false;
       addon.onContextLoss(() => {
         if (webgl !== addon) return;
         addon.dispose();
         webgl = undefined;
+        rendererTarget = "dom";
+        webglLost = true;
+        scheduleWebglRetry();
       });
+      // The two renderers measure cells slightly differently, so the grid that fit one may be a
+      // column off for the other. A no-op when the proposal is unchanged.
+      if (props.visible !== false) requestSync?.(true);
     } catch {
       webgl?.dispose();
       webgl = undefined;
+      rendererTarget = "dom";
+      // Counted like a lost context, so a machine without WebGL is asked a few times on later
+      // shows and then left alone.
+      webglLost = true;
     }
+  }
+
+  function clearWebglTimers() {
+    if (webglRetryTimer !== undefined) clearTimeout(webglRetryTimer);
+    if (webglReleaseTimer !== undefined) clearTimeout(webglReleaseTimer);
+    webglRetryTimer = undefined;
+    webglReleaseTimer = undefined;
+  }
+
+  // Bring the WebGL renderer up for a pane that is on screen and wants it. After a lost context
+  // this is a retry and counts against the pane's budget; after a release while hidden it is
+  // just the pane taking its context back.
+  function restoreWebgl() {
+    const requested = props.renderer ?? "dom";
+    if (disposed || requested === "dom" || rendererTarget !== "dom" || props.visible === false) return;
+    if (webglLost) {
+      if (webglRetries >= WEBGL_RETRY_DELAYS_MS.length) return;
+      webglRetries += 1;
+    }
+    void applyRenderer(requested);
+  }
+
+  function scheduleWebglRetry() {
+    if (disposed || webglRetryTimer !== undefined || webglRetries >= WEBGL_RETRY_DELAYS_MS.length) return;
+    webglRetryTimer = setTimeout(() => {
+      webglRetryTimer = undefined;
+      // A pane hidden by now retries when it is next shown instead.
+      restoreWebgl();
+    }, WEBGL_RETRY_DELAYS_MS[webglRetries]);
   }
 
   function find(next: boolean) {
@@ -419,9 +477,32 @@ export default function TerminalPane(props: TerminalPaneProps) {
     });
   }
 
-  createEffect(() => {
+  createEffect((previous: TerminalRenderer | undefined) => {
     const requested = props.renderer ?? "dom";
-    if (ready()) void applyRenderer(requested);
+    const visible = props.visible !== false;
+    if (!ready()) return previous;
+    if (webglReleaseTimer !== undefined) {
+      clearTimeout(webglReleaseTimer);
+      webglReleaseTimer = undefined;
+    }
+    if (requested !== previous) {
+      // A new choice in Settings is a fresh start, including for a pane that had given up.
+      webglLost = false;
+      webglRetries = 0;
+      if (webglRetryTimer !== undefined) clearTimeout(webglRetryTimer);
+      webglRetryTimer = undefined;
+    }
+    if (requested === "dom") {
+      if (rendererTarget !== "dom" || webgl) void applyRenderer("dom");
+    } else if (visible) {
+      restoreWebgl();
+    } else if (rendererTarget !== "dom") {
+      webglReleaseTimer = setTimeout(() => {
+        webglReleaseTimer = undefined;
+        if (!disposed && props.visible === false) void applyRenderer("dom");
+      }, WEBGL_RELEASE_AFTER_HIDDEN_MS);
+    }
+    return requested;
   });
 
   createEffect(() => {
@@ -780,6 +861,8 @@ export default function TerminalPane(props: TerminalPaneProps) {
         }
       };
 
+      requestSync = requestSyncSize;
+
       // Accumulate fractional movement and issue at most one remote scroll at a time. New movement
       // is merged while the request is in flight, so long trackpad gestures cannot build a tail.
       let wheelAccum = 0;
@@ -1074,6 +1157,8 @@ export default function TerminalPane(props: TerminalPaneProps) {
       clearTimeout(holdTimer);
       holdTimer = undefined;
     }
+    clearWebglTimers();
+    requestSync = undefined;
     wakeWatchRetry?.();
     input?.dispose();
     input = undefined;
