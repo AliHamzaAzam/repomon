@@ -15,10 +15,15 @@ import {
   recordTrace,
   takeWheelBatch,
   terminalPointerCell,
+  terminalTraceEnabled,
+  terminalWatchRetryDelay,
   translateKeyboardKey,
   watchTerminal,
   wheelLines,
+  type InputDelivery,
+  type TerminalGrid,
   type TerminalRenderer,
+  type TerminalStreamState,
   type TerminalTarget,
 } from "../ipc/term";
 import {
@@ -90,6 +95,25 @@ export function devicePixelAlignedInsets(
 // Retry until CSS assigns visible cell geometry, with a frame limit for panes that remain
 // collapsed.
 const VISIBLE_LAYOUT_RETRY_FRAMES = 30;
+
+// Longest that incoming output waits for a resize in flight. The resize call can take as long as
+// the daemon takes to answer, which on a starved machine is many seconds, and a pane that shows
+// nothing for that long reads as frozen. Grid changes also arrive in the stream, in order with
+// the bytes around them, so painting at the current grid after a short wait is safe.
+export const SYNC_WRITE_HOLD_MS = 250;
+
+// Waits before each attempt to get the WebGL renderer back after its context was lost, which
+// also bounds how often a pane tries. Losing it for good leaves the pane on the DOM renderer,
+// by far the slowest way to run a busy terminal.
+export const WEBGL_RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
+
+// A pane hidden this long gives its WebGL context back and takes a new one when shown. Browsers
+// cap live contexts and evict the oldest, so warm panes holding one each is what loses contexts
+// in the first place. The wait keeps quick switches between panes from churning.
+export const WEBGL_RELEASE_AFTER_HIDDEN_MS = 20_000;
+
+// Read once: the trace is a debugging aid and must cost nothing per chunk when it is off.
+const traceOn = terminalTraceEnabled();
 
 function terminalTheme(element: HTMLElement, appearance?: TerminalAppearance) {
   // The theme vars hold modern color syntax (space-separated hsl()) that xterm's color
@@ -174,15 +198,37 @@ export default function TerminalPane(props: TerminalPaneProps) {
   let retryWatch: (() => void) | undefined;
   // Generation checks prevent a delayed retry from replacing or orphaning a newer watch.
   let watchRun = 0;
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
+  // Ends the wait before the next watch attempt early: "Retry now", and cleanup.
+  let wakeWatchRetry: (() => void) | undefined;
+  let requestSync: ((immediate?: boolean) => void) | undefined;
+  // What the renderer was last asked to become, which is not always what is loaded yet.
+  let rendererTarget: "dom" | "webgl" = "dom";
+  let webglLost = false;
+  let webglRetries = 0;
+  let webglRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let webglReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+  // Mirrors the "unconfirmed" input state so the output path can clear it without reading a
+  // signal for every chunk.
+  let inputUnconfirmed = false;
   const [viewError, setViewError] = createSignal<string | null>(null);
-  const [transportError, setTransportError] = createSignal<string | null>(null);
+  // The watch could not be opened. It is retried automatically for as long as the pane exists.
+  const [watchError, setWatchError] = createSignal<string | null>(null);
+  // Something the user asked for did not happen. Stays until dismissed.
+  const [actionError, setActionError] = createSignal<string | null>(null);
+  const [streamState, setStreamState] = createSignal<TerminalStreamState>("live");
+  const [inputState, setInputState] = createSignal<"ok" | "delayed" | "unconfirmed">("ok");
   const [retrying, setRetrying] = createSignal(false);
   const [ready, setReady] = createSignal(false);
   const [finding, setFinding] = createSignal(false);
   const [query, setQuery] = createSignal("");
   const [detail, setDetail] = createSignal<TranscriptDetail>("normal");
   const [headline, setHeadline] = createSignal<string | null>(null);
-  const lane = createMemo(() => props.fleet?.lanes().find((item) => item.id === props.laneId));
+  // Sticky: a fleet poll that briefly misses the lane or the session (a slow daemon answers with a
+  // partial list) must not change what this pane is. The previous answer stands until the fleet
+  // says something else about the same lane and window.
+  const findLane = () => props.fleet?.lanes().find((item) => item.id === props.laneId);
+  const lane = createMemo<ReturnType<typeof findLane>>((previous) => findLane() ?? (previous?.id === props.laneId ? previous : undefined));
   const taskTitle = () => headline()?.trim() || lane()?.worktree.branch || lane()?.worktree.name || props.label;
   createEffect(() => {
     const laneId = props.laneId;
@@ -192,7 +238,10 @@ export default function TerminalPane(props: TerminalPaneProps) {
     onCleanup(() => { disposed = true; });
   });
   const [localView, setLocalView] = createSignal<AgentView>("terminal");
-  const windowSession = createMemo(() => props.fleet?.lanes().find((item) => item.id === props.laneId)?.agent_sessions?.find((agent) => agent.tmux_window === props.window));
+  const findWindowSession = () => findLane()?.agent_sessions?.find((agent) => agent.tmux_window === props.window);
+  // Without this a one-poll gap flips the agent kind to "agent", drops the session id, retargets
+  // the conversation and can switch the pane between Chat and Terminal, then flips it all back.
+  const windowSession = createMemo<ReturnType<typeof findWindowSession>>((previous) => findWindowSession() ?? (previous?.tmux_window === props.window ? previous : undefined));
   const agentKind = createMemo(() => windowSession()?.agent ?? "agent");
   // Looked up fresh by (laneId, window) rather than trusting props.sessionId, which is threaded
   // down through TerminalWorkspace's target-stabilization cache and can lag behind a window
@@ -243,6 +292,21 @@ export default function TerminalPane(props: TerminalPaneProps) {
   function errorMessage(error: unknown) {
     return error instanceof Error ? error.message : String(error);
   }
+
+  // The alert for a watch that will not open. Hidden behind the Chat view, where the terminal
+  // is not what the user is looking at.
+  const shownWatchError = () => (terminalShown() ? watchError() : null);
+
+  // One quiet line in the header for states that need no action from the user: they resolve by
+  // themselves, and the line goes away when they do.
+  const streamStatus = () => {
+    if (!terminalShown() || shownWatchError()) return null;
+    if (streamState() === "closed") return "Terminal closed";
+    if (streamState() === "stalled") return "Screen out of date, refreshing";
+    if (inputState() === "delayed") return "Input delayed";
+    if (inputState() === "unconfirmed") return "Input not confirmed";
+    return null;
+  };
 
   function followTailIfNeeded() {
     if (
@@ -332,6 +396,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
 
   async function applyRenderer(requested: TerminalRenderer) {
     const epoch = ++rendererEpoch;
+    rendererTarget = requested === "dom" ? "dom" : "webgl";
     webgl?.dispose();
     webgl = undefined;
     if (requested === "dom" || !terminal) return;
@@ -346,15 +411,55 @@ export default function TerminalPane(props: TerminalPaneProps) {
         return;
       }
       webgl = addon;
+      webglLost = false;
       addon.onContextLoss(() => {
         if (webgl !== addon) return;
         addon.dispose();
         webgl = undefined;
+        rendererTarget = "dom";
+        webglLost = true;
+        scheduleWebglRetry();
       });
+      // The two renderers measure cells slightly differently, so the grid that fit one may be a
+      // column off for the other. A no-op when the proposal is unchanged.
+      if (props.visible !== false) requestSync?.(true);
     } catch {
       webgl?.dispose();
       webgl = undefined;
+      rendererTarget = "dom";
+      // Counted like a lost context, so a machine without WebGL is asked a few times on later
+      // shows and then left alone.
+      webglLost = true;
     }
+  }
+
+  function clearWebglTimers() {
+    if (webglRetryTimer !== undefined) clearTimeout(webglRetryTimer);
+    if (webglReleaseTimer !== undefined) clearTimeout(webglReleaseTimer);
+    webglRetryTimer = undefined;
+    webglReleaseTimer = undefined;
+  }
+
+  // Bring the WebGL renderer up for a pane that is on screen and wants it. After a lost context
+  // this is a retry and counts against the pane's budget; after a release while hidden it is
+  // just the pane taking its context back.
+  function restoreWebgl() {
+    const requested = props.renderer ?? "dom";
+    if (disposed || requested === "dom" || rendererTarget !== "dom" || props.visible === false) return;
+    if (webglLost) {
+      if (webglRetries >= WEBGL_RETRY_DELAYS_MS.length) return;
+      webglRetries += 1;
+    }
+    void applyRenderer(requested);
+  }
+
+  function scheduleWebglRetry() {
+    if (disposed || webglRetryTimer !== undefined || webglRetries >= WEBGL_RETRY_DELAYS_MS.length) return;
+    webglRetryTimer = setTimeout(() => {
+      webglRetryTimer = undefined;
+      // A pane hidden by now retries when it is next shown instead.
+      restoreWebgl();
+    }, WEBGL_RETRY_DELAYS_MS[webglRetries]);
   }
 
   function find(next: boolean) {
@@ -372,9 +477,32 @@ export default function TerminalPane(props: TerminalPaneProps) {
     });
   }
 
-  createEffect(() => {
+  createEffect((previous: TerminalRenderer | undefined) => {
     const requested = props.renderer ?? "dom";
-    if (ready()) void applyRenderer(requested);
+    const visible = props.visible !== false;
+    if (!ready()) return previous;
+    if (webglReleaseTimer !== undefined) {
+      clearTimeout(webglReleaseTimer);
+      webglReleaseTimer = undefined;
+    }
+    if (requested !== previous) {
+      // A new choice in Settings is a fresh start, including for a pane that had given up.
+      webglLost = false;
+      webglRetries = 0;
+      if (webglRetryTimer !== undefined) clearTimeout(webglRetryTimer);
+      webglRetryTimer = undefined;
+    }
+    if (requested === "dom") {
+      if (rendererTarget !== "dom" || webgl) void applyRenderer("dom");
+    } else if (visible) {
+      restoreWebgl();
+    } else if (rendererTarget !== "dom") {
+      webglReleaseTimer = setTimeout(() => {
+        webglReleaseTimer = undefined;
+        if (!disposed && props.visible === false) void applyRenderer("dom");
+      }, WEBGL_RELEASE_AFTER_HIDDEN_MS);
+    }
+    return requested;
   });
 
   createEffect(() => {
@@ -424,7 +552,18 @@ export default function TerminalPane(props: TerminalPaneProps) {
       if ((props.renderer ?? "dom") !== "dom") await preloadTerminalFont();
       if (disposed) return;
 
-      input = createInputCoalescer(target, (error) => setTransportError(errorMessage(error)));
+      input = createInputCoalescer(target, (delivery: InputDelivery) => {
+        if (disposed) return;
+        if (delivery.state === "failed") {
+          // Typed text was thrown away. That is worth an alert, unlike a delay.
+          inputUnconfirmed = false;
+          setInputState("ok");
+          setActionError(`Input not delivered: ${delivery.message}`);
+          return;
+        }
+        inputUnconfirmed = delivery.state === "unconfirmed";
+        setInputState(delivery.state);
+      });
       const initialApp = readTerminalAppearance();
       const initialTheme = terminalTheme(container, initialApp);
       setPaneBg(initialTheme.background);
@@ -437,7 +576,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
         // because the app's own window cannot navigate off to an external site.
         linkHandler: {
           activate: (_event, uri) => {
-            void openUrl(uri).catch((error: unknown) => setTransportError(errorMessage(error)));
+            void openUrl(uri).catch((error: unknown) => setActionError(`Could not open link: ${errorMessage(error)}`));
           },
         },
         fontFamily: terminalFontFamily(initialApp.fontFamily),
@@ -551,7 +690,9 @@ export default function TerminalPane(props: TerminalPaneProps) {
         const translated = translateKeyboardKey(event);
         if (!translated) return true;
         event.preventDefault();
-        void input?.key(translated).catch((error: unknown) => setTransportError(errorMessage(error)));
+        // Queued behind whatever was typed before it. A key that cannot be delivered is reported
+        // through the input state above, with the rest of the queue it took down with it.
+        void input?.key(translated).catch(() => undefined);
         return false;
       });
       terminal.onData((data) => input?.push(data));
@@ -559,26 +700,55 @@ export default function TerminalPane(props: TerminalPaneProps) {
       // Use the backend-confirmed grid because width mismatches corrupt cursor-relative repaint
       // sequences.
       let confirmedGrid: { cols: number; rows: number } | null = null;
-      const bufferedWrites: (string | Uint8Array)[] = [];
+      // Output and in-stream grid changes held back while a resize is in flight, in arrival
+      // order: a grid change applied ahead of the bytes that preceded it would repaint them at
+      // the wrong width.
+      let heldFrames: (string | Uint8Array | TerminalGrid)[] = [];
+      let holdingWrites = false;
 
       function writeIncoming(bytes: string | Uint8Array) {
         if (disposed || !terminal) return;
-        if (syncInFlight) {
-          recordTrace("BUFFERED_WRITE", props.window, bytes);
-          bufferedWrites.push(bytes);
+        if (inputUnconfirmed) {
+          // The pane is producing output again, so the input the daemon never confirmed is no
+          // longer the thing to report.
+          inputUnconfirmed = false;
+          setInputState("ok");
+        }
+        if (holdingWrites) {
+          if (traceOn) recordTrace("BUFFERED_WRITE", props.window, bytes);
+          heldFrames.push(bytes);
         } else {
-          recordTrace("XTERM_DIRECT_WRITE", props.window, bytes);
+          if (traceOn) recordTrace("XTERM_DIRECT_WRITE", props.window, bytes);
           terminal.write(bytes, followTailIfNeeded);
         }
       }
 
-      function flushBufferedWrites() {
-        if (disposed || !terminal || syncInFlight) return;
-        while (bufferedWrites.length > 0) {
-          const chunk = bufferedWrites.shift();
-          if (chunk && !disposed && terminal) {
-            recordTrace("XTERM_FLUSHED_WRITE", props.window, chunk);
-            terminal.write(chunk, followTailIfNeeded);
+      function incomingGrid(grid: TerminalGrid) {
+        if (holdingWrites) heldFrames.push(grid);
+        else applyGrid(grid.cols, grid.rows);
+      }
+
+      function beginWriteHold() {
+        holdingWrites = true;
+        if (holdTimer !== undefined) clearTimeout(holdTimer);
+        holdTimer = setTimeout(endWriteHold, SYNC_WRITE_HOLD_MS);
+      }
+
+      // Runs when the resize answers or when the hold has lasted long enough, whichever is first.
+      function endWriteHold() {
+        if (holdTimer !== undefined) clearTimeout(holdTimer);
+        holdTimer = undefined;
+        if (!holdingWrites) return;
+        holdingWrites = false;
+        const frames = heldFrames;
+        heldFrames = [];
+        for (const frame of frames) {
+          if (disposed || !terminal) return;
+          if (typeof frame === "string" || frame instanceof Uint8Array) {
+            if (traceOn) recordTrace("XTERM_FLUSHED_WRITE", props.window, frame);
+            terminal.write(frame, followTailIfNeeded);
+          } else {
+            applyGrid(frame.cols, frame.rows);
           }
         }
       }
@@ -640,6 +810,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
           return;
         }
         syncInFlight = true;
+        beginWriteHold();
 
         try {
           const args = { lane_id: props.laneId, window: props.window, cols, rows };
@@ -656,7 +827,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
           }
         } finally {
           syncInFlight = false;
-          flushBufferedWrites();
+          endWriteHold();
           if (pendingSync && !disposed) {
             pendingSync = false;
             requestSyncSize(true);
@@ -689,6 +860,8 @@ export default function TerminalPane(props: TerminalPaneProps) {
           }, 60);
         }
       };
+
+      requestSync = requestSyncSize;
 
       // Accumulate fractional movement and issue at most one remote scroll at a time. New movement
       // is merged while the request is in flight, so long trackpad gestures cannot build a tail.
@@ -727,7 +900,7 @@ export default function TerminalPane(props: TerminalPaneProps) {
             if (!result.forwarded && !disposed) current.scrollLines(batch.ticks);
           })
           .catch((error) => {
-            if (!disposed) setTransportError(errorMessage(error));
+            if (!disposed) setActionError(`Scroll not delivered: ${errorMessage(error)}`);
           })
           .finally(() => {
             scrollRequestInFlight = false;
@@ -848,19 +1021,35 @@ export default function TerminalPane(props: TerminalPaneProps) {
       };
       window.addEventListener("repomon:terminal-appearance-changed", onAppearanceChanged);
 
-      // Retry transient boot failures, using a generation guard so stale attempts cannot replace or
-      // orphan the current watch.
-      const openWatch = async () => {
+      // The host has ended a watch run's stream (its window is gone). Remembered per run so a
+      // close that arrives with the first frames is acted on once that run has settled.
+      let closedRun = 0;
+      const waitForRetry = (ms: number) => new Promise<void>((resolve) => {
+        const timer = setTimeout(done, ms);
+        function done() {
+          clearTimeout(timer);
+          if (wakeWatchRetry === done) wakeWatchRetry = undefined;
+          resolve();
+        }
+        wakeWatchRetry = done;
+      });
+
+      // Open the watch and keep at it for as long as the pane is mounted: three quick tries for
+      // an agent that is still booting, then a capped backoff. A generation guard keeps stale
+      // attempts from replacing or orphaning the current watch. `afterClose` is the quiet variant
+      // used once the host reported the stream closed: the window is most likely gone, which is
+      // not an error to show, but it may be opened again under the same name.
+      const openWatch = async (afterClose = false) => {
         const run = ++watchRun;
         const previousStop = stopWatch;
         stopWatch = undefined;
         if (previousStop) await previousStop().catch(() => undefined);
         if (disposed || run !== watchRun) return;
 
-        const backoffMs = [0, 300, 900];
-        for (let attempt = 0; attempt < backoffMs.length; attempt += 1) {
-          if (attempt > 0) {
-            await new Promise((resolve) => setTimeout(resolve, backoffMs[attempt]));
+        for (let attempt = 0; ; attempt += 1) {
+          const delay = terminalWatchRetryDelay(afterClose ? attempt + 3 : attempt);
+          if (delay > 0) {
+            await waitForRetry(delay);
             if (disposed || run !== watchRun) return;
           }
           try {
@@ -869,41 +1058,53 @@ export default function TerminalPane(props: TerminalPaneProps) {
               (bytes) => {
                 writeIncoming(bytes);
               },
-              (ack) => applyGrid(ack.cols, ack.rows),
-              ({ cols, rows }) => applyGrid(cols, rows),
+              (ack) => {
+                // Before any queued frame is released, so a state the host sent with the first
+                // frames is not overwritten.
+                setStreamState("live");
+                applyGrid(ack.cols, ack.rows);
+              },
+              incomingGrid,
+              (state) => {
+                if (disposed || run !== watchRun) return;
+                setStreamState(state);
+                if (state !== "closed") return;
+                closedRun = run;
+                if (stopWatch) void openWatch(true);
+              },
             );
             if (disposed || run !== watchRun) {
               await watch.stop();
               return;
             }
-            stopWatch = async () => {
-              if (onAppearanceChanged) {
-                window.removeEventListener("repomon:terminal-appearance-changed", onAppearanceChanged);
-                onAppearanceChanged = undefined;
-              }
-              await watch.stop();
-            };
-            setTransportError(null);
+            // The appearance listener belongs to the pane, not to one watch: a pane that reopens
+            // its watch must keep following theme and font changes. Cleanup removes it.
+            stopWatch = () => watch.stop();
+            setWatchError(null);
+            setRetrying(false);
             if (props.focused && terminalShown() && terminal) terminal.focus();
+            if (closedRun === run) void openWatch(true);
             return;
           } catch (error) {
             if (disposed || run !== watchRun) return;
-            if (attempt === backoffMs.length - 1) setTransportError(errorMessage(error));
+            setRetrying(false);
+            // The quick tries are silent. From the third failure on the pane says what is wrong
+            // and keeps trying by itself.
+            if (!afterClose && attempt >= 2) setWatchError(errorMessage(error));
           }
         }
       };
 
+      // "Retry now": skip the rest of the current wait. The loop above is always the one retrying.
       retryWatch = () => {
         if (disposed || retrying()) return;
         setRetrying(true);
-        void openWatch().finally(() => {
-          if (!disposed) setRetrying(false);
-        });
+        wakeWatchRetry?.();
       };
 
       await openWatch();
     })().catch((error: unknown) => {
-      if (!disposed) setTransportError(errorMessage(error));
+      if (!disposed) setActionError(`Terminal could not start: ${errorMessage(error)}`);
     });
   });
 
@@ -952,6 +1153,13 @@ export default function TerminalPane(props: TerminalPaneProps) {
       clearTimeout(syncTimer);
       syncTimer = undefined;
     }
+    if (holdTimer !== undefined) {
+      clearTimeout(holdTimer);
+      holdTimer = undefined;
+    }
+    clearWebglTimers();
+    requestSync = undefined;
+    wakeWatchRetry?.();
     input?.dispose();
     input = undefined;
     void stopWatch?.();
@@ -1064,25 +1272,28 @@ export default function TerminalPane(props: TerminalPaneProps) {
           </form>
         </Show>
         <div class="ml-2 flex shrink-0 items-center gap-2">
+          <Show when={streamStatus()}>
+            <span role="status" class="max-w-56 truncate font-mono text-[10px] normal-case tracking-normal text-muted">{streamStatus()}</span>
+          </Show>
           <Show when={!props.shell && !finding()}>
             <Show when={view() === "conversation"}><TranscriptDetailToggle value={detail()} onChange={setDetail} /></Show>
             <ViewToggle value={view()} onChange={setView} />
           </Show>
         </div>
       </div>
-      <Show when={viewError() || (terminalShown() && transportError())}>
+      <Show when={viewError() || actionError() || shownWatchError()}>
         <div
           role="alert"
           class="absolute inset-x-4 top-10 z-20 flex items-center justify-between gap-3 rounded-xl border border-fault/30 bg-surface p-3 text-xs text-fault shadow-lg"
         >
-          <span>{viewError() ? `Could not save view: ${viewError()}` : `Terminal transport unavailable: ${transportError()}`}</span>
+          <span>{viewError() ? `Could not save view: ${viewError()}` : actionError() ?? `Terminal transport unavailable: ${shownWatchError()}`}</span>
           <button
             type="button"
             class="focus-ring shrink-0 rounded-md border border-fault/40 px-2 py-1 font-medium text-fault transition-colors hover:bg-fault/10 disabled:opacity-50"
-            disabled={!viewError() && retrying()}
-            onClick={() => viewError() ? setViewError(null) : retryWatch?.()}
+            disabled={!viewError() && !actionError() && retrying()}
+            onClick={() => viewError() ? setViewError(null) : actionError() ? setActionError(null) : retryWatch?.()}
           >
-            {viewError() ? "Dismiss" : retrying() ? "Retrying…" : "Retry"}
+            {viewError() || actionError() ? "Dismiss" : retrying() ? "Retrying…" : "Retry now"}
           </button>
         </div>
       </Show>
