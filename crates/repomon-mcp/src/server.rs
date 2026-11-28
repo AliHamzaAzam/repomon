@@ -336,7 +336,10 @@ impl Server {
         }
 
         let agent = match a.agent {
-            Some(name) => name,
+            Some(name) => {
+                self.require_known_agent(&name).await?;
+                name
+            }
             None => self.default_agent().await,
         };
         let mut res: Value = self
@@ -1077,6 +1080,32 @@ impl Server {
         }))
     }
 
+    /// Refuses an agent name the daemon does not offer. The name comes from the model, and the
+    /// daemon would run an unregistered one as a program, so a prompt-injected controller must
+    /// not be able to choose what gets executed: only a built-in kind or an agent registered on
+    /// this machine is accepted.
+    async fn require_known_agent(&self, name: &str) -> Result<(), String> {
+        use repomon_core::model::AgentKind;
+        if !matches!(AgentKind::from_kind_str(name), AgentKind::Other(_)) {
+            return Ok(());
+        }
+        let choices = self
+            .client
+            .call_typed::<Vec<AgentChoice>>("agent.detect", None)
+            .await
+            .map_err(rpc_err)?;
+        if known_agent_name(name, &choices) {
+            return Ok(());
+        }
+        let mut names: Vec<&str> = choices.iter().map(|c| c.name.as_str()).collect();
+        names.sort_unstable();
+        Err(format!(
+            "unknown agent '{name}'. Available agents: {}. A new agent has to be registered by \
+             the operator before it can be spawned.",
+            names.join(", ")
+        ))
+    }
+
     async fn default_agent(&self) -> String {
         match self
             .client
@@ -1413,6 +1442,12 @@ pub fn target_window(
 
 fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))
+}
+
+/// Whether `name` is one of the agents the daemon offers (built-in kinds it detected and the
+/// operator's registered ones).
+fn known_agent_name(name: &str, choices: &[AgentChoice]) -> bool {
+    choices.iter().any(|choice| choice.name == name)
 }
 
 fn rpc_err(e: anyhow::Error) -> String {
@@ -1840,6 +1875,24 @@ fn tool_catalog() -> Vec<ToolDef> {
 mod tests {
     use super::*;
     use crate::fleet::AgentDigest;
+
+    /// The model picks the agent name; only names the daemon offers may be forwarded.
+    #[test]
+    fn only_offered_agents_count_as_known() {
+        let choice = |name: &str| AgentChoice {
+            name: name.into(),
+            command: name.into(),
+            detected: true,
+            custom: false,
+            default: false,
+        };
+        let choices = [choice("claude-code"), choice("codex"), choice("my-wrapper")];
+        assert!(known_agent_name("my-wrapper", &choices));
+        assert!(known_agent_name("codex", &choices));
+        assert!(!known_agent_name("touch /tmp/pwned; exec sh", &choices));
+        assert!(!known_agent_name("/tmp/evil", &choices));
+        assert!(!known_agent_name("", &choices));
+    }
 
     /// The persona must describe repository notes and journal tools as the fleet memory workflow.
     #[test]

@@ -3693,8 +3693,14 @@ pub async fn dispatch(
                 {
                     (cmd, AgentKind::ClaudeCode)
                 } else {
-                    let k = AgentKind::from_kind_str(&p.agent);
-                    (k.command().to_string(), k)
+                    match AgentKind::from_kind_str(&p.agent) {
+                        AgentKind::Other(name) => {
+                            let command =
+                                unregistered_agent_command(&name, &sess.kind)?.to_string();
+                            (command, AgentKind::Other(name))
+                        }
+                        k => (k.command().to_string(), k),
+                    }
                 }
             };
             // Apply backend-specific launch options without changing the command when no options
@@ -3927,6 +3933,15 @@ pub async fn dispatch(
             }
             let session_id = p.session_id.clone();
             let adopt_kind = kind.clone();
+            // A custom agent is re-launched with the command it is registered under. The name
+            // itself is only ever run for the local operator, and only as a plain program.
+            let custom_program = match &kind {
+                AgentKind::Other(name) => Some(match customs.get(name) {
+                    Some(command) => command.clone(),
+                    None => unregistered_agent_command(name, &sess.kind)?.to_string(),
+                }),
+                _ => None,
+            };
             let mut spec = tokio::task::spawn_blocking(move || match adopt_kind {
                 AgentKind::ClaudeCode => {
                     let (config_dir, resume) = match &session_id {
@@ -3983,10 +3998,10 @@ pub async fn dispatch(
                     cwd: path,
                     env: Vec::new(),
                 },
-                AgentKind::Other(ref cmd) => {
+                AgentKind::Other(_) => {
                     // Custom agent: re-launch the configured command. No session-resume support.
                     SpawnSpec {
-                        program: cmd.clone(),
+                        program: custom_program.unwrap_or_default(),
                         args: Vec::new(),
                         cwd: path,
                         env: Vec::new(),
@@ -7750,6 +7765,45 @@ fn window_placeholder_session(lane: &Lane, kind: AgentKind, window: String) -> A
 
 /// Accept only nonempty alphanumeric, underscore, or hyphen session ids to prevent shell injection
 /// in resume commands.
+/// The command to run for an agent name that is neither a built-in kind nor registered in the
+/// config.
+///
+/// A managed window's command line is handed to a shell, and `agent.spawn` and `agent.adopt` are
+/// reachable by paired remote devices and, through the fleet tools, by agents. Running such a
+/// name as given let any of them execute an arbitrary shell command with no agent and no
+/// permission dialog in between. So a remote caller may only name agents that already exist on
+/// this machine, and a local caller may name a program directly but never a shell fragment.
+/// Registering a command (`agent.add`, or `[agents]` in config.toml) stays local-only and is the
+/// way to run anything with arguments.
+fn unregistered_agent_command<'a>(
+    name: &'a str,
+    caller: &crate::conn::ConnKind,
+) -> Result<&'a str, RpcError> {
+    if matches!(caller, crate::conn::ConnKind::Remote { .. }) {
+        return Err(RpcError::invalid_params(format!(
+            "unknown agent '{name}': add it on the computer running Repomon first"
+        )));
+    }
+    if !plain_program_name(name) {
+        return Err(RpcError::invalid_params(format!(
+            "unknown agent '{name}': not a registered agent or a plain program name"
+        )));
+    }
+    Ok(name)
+}
+
+/// A bare program name or path with nothing a shell would interpret: no whitespace, quoting,
+/// substitution, redirection, separators or leading dash.
+fn plain_program_name(s: &str) -> bool {
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.' | '/' | '+' | '@')
+            // Drive letters and separators in a Windows path, where no shell is involved.
+            || (cfg!(windows) && matches!(c, ':' | '\\'))
+    };
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(allowed)
+}
+
 fn valid_session_id(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -10430,6 +10484,53 @@ mod tests {
         assert!(!valid_session_id("a b"));
         assert!(!valid_session_id("a|b"));
         assert!(!valid_session_id("../../etc"));
+    }
+
+    #[test]
+    fn an_unregistered_agent_name_is_never_run_as_a_shell_fragment() {
+        use crate::conn::ConnKind;
+        let local = ConnKind::Local;
+        let paired = ConnKind::Remote {
+            device: Some("phone".into()),
+        };
+        let shared_token = ConnKind::Remote { device: None };
+
+        // The local operator may name a program or a path directly.
+        for name in [
+            "my-agent",
+            "./bin/agent.sh",
+            "/opt/tools/agent",
+            "agent_v2+x",
+        ] {
+            assert_eq!(unregistered_agent_command(name, &local).unwrap(), name);
+        }
+        // Nothing a shell would interpret gets through, from anyone.
+        for name in [
+            "touch /tmp/pwned; exec sh",
+            "sh -c id",
+            "agent --flag",
+            "$(id)",
+            "a`whoami`",
+            "a|b",
+            "a&b",
+            "a>b",
+            "a\nb",
+            "FOO=bar agent",
+            "'agent'",
+            "-rf",
+            "",
+        ] {
+            assert!(
+                unregistered_agent_command(name, &local).is_err(),
+                "{name:?} must be refused"
+            );
+        }
+        // A remote device can only use agents that already exist on this machine, however
+        // harmless the name looks.
+        for caller in [&paired, &shared_token] {
+            assert!(unregistered_agent_command("my-agent", caller).is_err());
+            assert!(unregistered_agent_command("touch /tmp/pwned; exec sh", caller).is_err());
+        }
     }
 
     #[test]
