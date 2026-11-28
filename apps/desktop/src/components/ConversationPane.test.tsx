@@ -20,6 +20,8 @@ function update(incoming: TranscriptItem[], removed_ids: string[] = [], override
 }
 beforeEach(() => {
   resetTranscriptCacheForTests();
+  // The pane polls for a pending dialog only while its window is in the foreground.
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   items = [row("live:1", "Still writing", true)];
   vi.mocked(subscribeDaemon).mockImplementation(async (callback) => { emit = callback; return vi.fn(); });
   vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
@@ -656,6 +658,53 @@ describe("adaptive dialog polling (round 6 item 3)", () => {
     setShown(false);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(daemonCall).not.toHaveBeenCalledWith("agent.prompt", expect.anything());
+  });
+
+  it("does not poll agent.prompt from a window that is not in the foreground, and resumes on focus", async () => {
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    mount();
+    await screen.findByText("Still writing");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(daemonCall).not.toHaveBeenCalledWith("agent.prompt", expect.anything());
+
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(daemonCall).toHaveBeenCalledWith("agent.prompt", { lane_id: 7, window: "lane-7/1" }));
+  });
+
+  it("drops the reply of a poll that left before the operator answered, instead of putting the dialog back", async () => {
+    const dialog = { title: "Bash command", question: "Do you want to proceed?", body: ["bun run build"], options: [{ number: 1, text: "Yes" }, { number: 2, text: "No" }], selected: 0 };
+    // An agent mid-turn, so the safety-net poll runs every second rather than every eight.
+    const original = vi.mocked(daemonCall).getMockImplementation()!;
+    let prompts = 0;
+    let releaseSlowPoll!: (value: { dialog: typeof dialog }) => void;
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.transcript_watch" && (args[0] as { on: boolean }).on) {
+        return { items, next_before: 120, activity: { verb: "Thinking", elapsed_seconds: 3, token_count: null, thought_seconds: null, model: null, effort: null } } as never;
+      }
+      if (method === "agent.prompt") {
+        prompts += 1;
+        // Answer the first poll after the watch has reported the running turn, so the next
+        // poll is scheduled at the active cadence.
+        if (prompts === 1) { await new Promise((resolve) => setTimeout(resolve, 40)); return { dialog } as never; }
+        // The second poll is slow: it left while the dialog was still up.
+        return new Promise((resolve) => { releaseSlowPoll = resolve as typeof releaseSlowPoll; }) as never;
+      }
+      if (method === "agent.answer") return { answered: "No", sent: ["2"] } as never;
+      return original(method, ...args);
+    });
+    mount();
+    await screen.findByRole("button", { name: "No" });
+    await waitFor(() => expect(prompts).toBe(2), { timeout: 3000 });
+
+    fireEvent.click(screen.getByRole("button", { name: "No" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Reply to codex" })).not.toBeDisabled());
+
+    // The slow poll finally answers, with the dialog as it stood before the answer.
+    releaseSlowPoll({ dialog });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(screen.getByRole("textbox", { name: "Reply to codex" })).not.toBeDisabled();
+    expect(screen.queryByRole("button", { name: "No" })).not.toBeInTheDocument();
   });
 
   it("latches a dialog straight from the transcript's own dialog item, even while agent.prompt never resolves", async () => {

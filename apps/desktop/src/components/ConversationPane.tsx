@@ -18,6 +18,7 @@ import { createCommandCatalog } from "../stores/commandCatalog";
 import { createInputHistory } from "../stores/inputHistory";
 import { markChatLatency } from "../ipc/chatLatency";
 import { composerDraftKey } from "../stores/composerDrafts";
+import { isForeground } from "../stores/visibilityPolling";
 import "./conversation.css";
 
 // Session-level activity ("Whisking... (33s, 1.1k tokens)"), distinct from the per-message
@@ -363,6 +364,9 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
   // one - that stays the poll's job (and `answer()`'s own optimistic clear), since a scan pass
   // that has not run yet is not evidence the prompt is gone.
   createEffect(() => { const found = transcriptDialog(); if (found) setDialog(found); });
+  // Moves every time the operator answers a dialog. A poll that left before the answer describes
+  // the pane as it was then, so its reply must not put the answered dialog back.
+  let dialogEpoch = 0;
   createEffect(() => {
     // Only a pane that is both visible and actually on the chat view is worth a live RPC poll; a
     // mounted-but-backgrounded Terminal-view or off-screen pane relies on the transcript-derived
@@ -373,29 +377,44 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     let polling = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
-      if (disposed) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      // A window that is hidden or not focused stops here: each poll costs the daemon a pane
+      // capture, and nobody can answer a dialog in a window they are not in. The transcript's
+      // own dialog item still latches above, and the poll resumes the moment focus returns.
+      if (disposed || !isForeground()) return;
       // Nothing running means a new dialog can only appear alongside transcript activity this
       // effect will already react to; back off to an occasional safety-net poll instead of once
       // a second so a quiet, fully idle pane stops costing the daemon's single connection.
       timer = setTimeout(() => void poll(), transcript.activity() ? 1000 : 8000);
     };
     const poll = async () => {
-      if (polling || disposed) return;
+      if (polling || disposed || !isForeground()) return;
       polling = true;
+      const issued = dialogEpoch;
       try {
         // The transcript already has an authoritative answer; do not let a slower RPC's result
         // land afterwards and clobber it back to null.
         if (!transcriptDialog()) {
           const result = await daemonCall("agent.prompt", target);
-          if (!disposed && !transcriptDialog()) setDialog(validDialog(result.dialog) ? result.dialog : null);
+          if (!disposed && issued === dialogEpoch && !transcriptDialog()) setDialog(validDialog(result.dialog) ? result.dialog : null);
         }
       } catch { /* Keep the last known prompt until the next refresh. */ }
       polling = false;
       schedule();
     };
+    const onForeground = () => { if (isForeground()) void poll(); };
+    window.addEventListener("focus", onForeground);
+    document.addEventListener("visibilitychange", onForeground);
     refreshPrompt = poll;
     void poll();
-    onCleanup(() => { disposed = true; if (timer !== undefined) clearTimeout(timer); refreshPrompt = undefined; });
+    onCleanup(() => {
+      disposed = true;
+      if (timer !== undefined) clearTimeout(timer);
+      window.removeEventListener("focus", onForeground);
+      document.removeEventListener("visibilitychange", onForeground);
+      refreshPrompt = undefined;
+    });
   });
   const followLatest = () => {
     if (!displayed() || !following()) return;
@@ -533,8 +552,11 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     const current = dialog();
     if (!current || busy()) return;
     setBusy(true); setError(null);
+    // A poll already on its way describes the dialog being answered here.
+    dialogEpoch += 1;
     try {
       await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current) });
+      dialogEpoch += 1;
       setDialog(null);
     } catch (cause) { setError(String(cause)); await refreshPrompt?.(); }
     finally { setBusy(false); }
