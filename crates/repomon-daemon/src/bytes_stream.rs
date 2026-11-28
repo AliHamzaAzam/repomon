@@ -1,9 +1,17 @@
 //! Shares one backend byte stream per window across subscribers. Generation checks prevent a stale
 //! stream’s EOF from removing its replacement.
+//!
+//! A backend stream can end while its window is still alive: a tmux control client that fell
+//! too far behind, a host that dropped a slow subscriber, a pipe that broke. That is not the
+//! window dying, and reporting it as such is how a busy machine turned into "the session
+//! disconnected". The forwarder reopens the stream under a new generation instead and only
+//! reports `event.agent.stream_closed` once the window is known to be gone or reopening has
+//! failed for good.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine;
 use repomon_core::model::LaneId;
@@ -135,93 +143,286 @@ pub async fn watch(
         },
     );
 
-    // Sequence grid changes with bytes so clients resize before decoding new output; generation
-    // checks prevent stale EOF from removing a replacement stream.
-    {
-        let forward_window = window.clone();
-        let forward_watches = watches.clone();
-        let forward_events = events.clone();
-        let stream_sequence = sequence.clone();
-        tokio::spawn(async move {
-            let mut rx = stream.rx;
-            while let Some(event) = rx.recv().await {
-                let note = match event {
-                    ByteStreamEvent::Bytes(chunk) => {
-                        let sequence = stream_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-                        let data = base64::engine::general_purpose::STANDARD.encode(&chunk);
-                        Notification::new(
-                            pubsub::topic::AGENT_BYTES,
-                            serde_json::json!({
-                                "lane_id": lane,
-                                "window": forward_window,
-                                "generation": generation,
-                                "sequence": sequence,
-                                "data": data,
-                            }),
-                        )
-                    }
-                    ByteStreamEvent::Grid { cols, rows } => {
-                        if note_grid(
-                            &forward_watches,
-                            &forward_window,
-                            Some(generation),
-                            (cols, rows),
-                        )
-                        .await
-                            != Some(true)
-                        {
-                            continue;
-                        }
-                        let sequence = stream_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-                        Notification::new(
-                            pubsub::topic::AGENT_GRID,
-                            serde_json::json!({
-                                "lane_id": lane,
-                                "window": forward_window,
-                                "generation": generation,
-                                "sequence": sequence,
-                                "cols": cols,
-                                "rows": rows,
-                            }),
-                        )
-                    }
-                };
-                if let Ok(value) = serde_json::to_value(&note) {
-                    let _ = forward_events.send(value); // Err = no subscribers; fine
-                }
-            }
-            tracing::debug!(window = %forward_window, generation, "byte forwarder EOF");
-            let closed_current = {
-                let mut map = forward_watches.lock().await;
-                if eof_entry_is_current(&map, &forward_window, generation) {
-                    map.remove(&forward_window);
-                    true
-                } else {
-                    false
-                }
-            };
-            // Explicit unwatch removes the entry before closing the backend, so only an
-            // unexpected backend EOF (normally target-window death) reaches clients. The
-            // generation prevents a delayed close from stopping a replacement watch.
-            if closed_current {
-                let note = Notification::new(
-                    pubsub::topic::AGENT_STREAM_CLOSED,
-                    serde_json::json!({
-                        "lane_id": lane,
-                        "window": forward_window,
-                        "generation": generation,
-                    }),
-                );
-                if let Ok(value) = serde_json::to_value(&note) {
-                    let _ = forward_events.send(value);
-                }
-            }
-        });
-    }
+    forward(
+        backend,
+        events,
+        watches.clone(),
+        lane,
+        window,
+        Live {
+            generation,
+            sequence,
+            rx: stream.rx,
+        },
+    );
     Ok(StreamCursor {
         generation,
         sequence: 0,
     })
+}
+
+/// One backend stream instance as its forwarder holds it.
+struct Live {
+    generation: u64,
+    sequence: Arc<AtomicU64>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<ByteStreamEvent>,
+}
+
+/// Pauses before each attempt to reopen a stream that ended. The first attempt is immediate, so
+/// a window that really died is reported closed without delay; the rest ride out a backend that
+/// is slow to accept a new subscriber, for about ten seconds in all.
+#[cfg(not(test))]
+const REOPEN_DELAYS: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(300),
+    Duration::from_millis(700),
+    Duration::from_millis(1500),
+    Duration::from_secs(3),
+    Duration::from_millis(4500),
+];
+#[cfg(test)]
+const REOPEN_DELAYS: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(5),
+    Duration::from_millis(5),
+    Duration::from_millis(5),
+    Duration::from_millis(5),
+    Duration::from_millis(5),
+];
+
+fn notify(events: &EventTx, topic: &str, params: serde_json::Value) {
+    if let Ok(value) = serde_json::to_value(Notification::new(topic, params)) {
+        let _ = events.send(value); // Err = no subscribers; fine
+    }
+}
+
+/// Forwards one window's stream to its watchers for as long as the window lives, across any
+/// number of backend stream instances.
+fn forward(
+    backend: Arc<dyn SessionBackend>,
+    events: EventTx,
+    watches: Watches,
+    lane: LaneId,
+    window: String,
+    mut live: Live,
+) {
+    tokio::spawn(async move {
+        loop {
+            // Sequence grid changes with bytes so clients resize before decoding new output;
+            // generation checks prevent stale EOF from removing a replacement stream.
+            while let Some(event) = live.rx.recv().await {
+                match event {
+                    ByteStreamEvent::Bytes(chunk) => {
+                        let sequence = live.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+                        let data = base64::engine::general_purpose::STANDARD.encode(&chunk);
+                        notify(
+                            &events,
+                            pubsub::topic::AGENT_BYTES,
+                            serde_json::json!({
+                                "lane_id": lane,
+                                "window": window,
+                                "generation": live.generation,
+                                "sequence": sequence,
+                                "data": data,
+                            }),
+                        );
+                    }
+                    ByteStreamEvent::Grid { cols, rows } => {
+                        if note_grid(&watches, &window, Some(live.generation), (cols, rows)).await
+                            != Some(true)
+                        {
+                            continue;
+                        }
+                        let sequence = live.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+                        notify(
+                            &events,
+                            pubsub::topic::AGENT_GRID,
+                            serde_json::json!({
+                                "lane_id": lane,
+                                "window": window,
+                                "generation": live.generation,
+                                "sequence": sequence,
+                                "cols": cols,
+                                "rows": rows,
+                            }),
+                        );
+                    }
+                }
+            }
+            tracing::debug!(%window, generation = live.generation, "byte forwarder EOF");
+            match reopen(&backend, &events, &watches, lane, &window, live.generation).await {
+                Some(next) => live = next,
+                None => break,
+            }
+        }
+    });
+}
+
+/// What the backend says about a window whose stream just ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Liveness {
+    Alive,
+    /// Definitely gone: the only answer that closes a watch.
+    Gone,
+    /// The backend could not say (an error or a timeout). Not knowing is not the window dying.
+    Unknown,
+}
+
+/// Asks the backend whether `window` still exists. Blocking: call from `spawn_blocking`.
+///
+/// "Alive" is believed only when the window is also listed by name. tmux answers a query aimed
+/// at a window that no longer exists with a surviving sibling's pane instead of an error, so its
+/// liveness check alone says yes for a dead window, and reopening on that answer would feed the
+/// watchers of the dead window another pane's output.
+fn liveness(backend: &dyn SessionBackend, window: &str) -> Liveness {
+    match backend.window_is_alive(window) {
+        Ok(false) => return Liveness::Gone,
+        Err(_) => return Liveness::Unknown,
+        Ok(true) => {}
+    }
+    match backend.list_windows() {
+        Ok(names) if names.iter().any(|name| name == window) => Liveness::Alive,
+        Ok(_) => Liveness::Gone,
+        Err(_) => Liveness::Unknown,
+    }
+}
+
+/// Whether the forwarder that owns `generation` still has watchers to serve.
+async fn still_watched(watches: &Watches, window: &str, generation: u64) -> bool {
+    let map = watches.lock().await;
+    eof_entry_is_current(&map, window, generation)
+}
+
+/// A backend stream ended. Reopen it if its window is still there, otherwise close the watch.
+///
+/// Returns the replacement stream, or `None` when this forwarder is finished: the watch was
+/// released or replaced (nobody is told, exactly as before), or the window is gone or would not
+/// reopen (its watchers get `event.agent.stream_closed` for the generation they were following).
+async fn reopen(
+    backend: &Arc<dyn SessionBackend>,
+    events: &EventTx,
+    watches: &Watches,
+    lane: LaneId,
+    window: &str,
+    generation: u64,
+) -> Option<Live> {
+    for delay in REOPEN_DELAYS {
+        // Explicit unwatch removes the entry before closing the backend stream, and a
+        // replacement watch carries another generation. Either way this stream is simply over.
+        if !still_watched(watches, window, generation).await {
+            return None;
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let before = {
+            let backend = backend.clone();
+            let window = window.to_string();
+            tokio::task::spawn_blocking(move || liveness(backend.as_ref(), &window)).await
+        };
+        // Only a definite "no" ends the watch.
+        if matches!(before, Ok(Liveness::Gone)) {
+            break;
+        }
+
+        // Hold the registry lock across the reopen for the reason `watch` does: the backend
+        // allows one stream per window, so a concurrent watcher must either join this entry or
+        // wait for it, never open a second stream beside it.
+        let mut map = watches.lock().await;
+        if !eof_entry_is_current(&map, window, generation) {
+            return None;
+        }
+        let opened = {
+            let backend = backend.clone();
+            let window = window.to_string();
+            tokio::task::spawn_blocking(move || {
+                let grid = backend.size_named(&window);
+                let stream = backend.open_byte_stream(&window)?;
+                // The window can die between the check above and the open, and a backend may
+                // then hand back a stream for something else (see `liveness`). Keep the stream
+                // only if the window is confirmed to be there now.
+                let after = liveness(backend.as_ref(), &window);
+                if after != Liveness::Alive {
+                    let _ = backend.close_byte_stream(&window, stream.tag);
+                }
+                Ok::<_, repomon_core::Error>((stream, grid, after))
+            })
+            .await
+        };
+        let (stream, grid) = match opened {
+            Ok(Ok((stream, grid, Liveness::Alive))) => (stream, grid),
+            Ok(Ok((_, _, Liveness::Gone))) => break,
+            Ok(Ok((_, _, Liveness::Unknown))) => continue,
+            Ok(Err(error)) => {
+                tracing::debug!(%window, generation, %error, "byte stream reopen failed");
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let next = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let sequence = Arc::new(AtomicU64::new(0));
+        let entry = map
+            .get_mut(window)
+            .expect("entry checked under the same lock");
+        entry.generation = next;
+        entry.backend_tag = stream.tag;
+        entry.sequence = sequence.clone();
+        if grid.is_some() {
+            entry.grid = grid;
+        }
+        let announced = entry.grid;
+        drop(map);
+        tracing::info!(%window, old = generation, new = next, "byte stream reopened");
+        // Output produced while the stream was down is lost to it, so every watcher has to
+        // repaint. A client that tracks stream position does that as soon as it sees an event
+        // from a generation it was not following; announce the grid under the new generation
+        // so it sees one now, rather than whenever the pane next prints.
+        if let Some((cols, rows)) = announced {
+            let first = sequence.fetch_add(1, Ordering::AcqRel) + 1;
+            notify(
+                events,
+                pubsub::topic::AGENT_GRID,
+                serde_json::json!({
+                    "lane_id": lane,
+                    "window": window,
+                    "generation": next,
+                    "sequence": first,
+                    "cols": cols,
+                    "rows": rows,
+                }),
+            );
+        }
+        return Some(Live {
+            generation: next,
+            sequence,
+            rx: stream.rx,
+        });
+    }
+
+    let closed_current = {
+        let mut map = watches.lock().await;
+        if eof_entry_is_current(&map, window, generation) {
+            map.remove(window);
+            true
+        } else {
+            false
+        }
+    };
+    // Explicit unwatch removes the entry before closing the backend, so only an unexpected
+    // backend EOF reaches clients. The generation prevents a delayed close from stopping a
+    // replacement watch.
+    if closed_current {
+        notify(
+            events,
+            pubsub::topic::AGENT_STREAM_CLOSED,
+            serde_json::json!({
+                "lane_id": lane,
+                "window": window,
+                "generation": generation,
+            }),
+        );
+    }
+    None
 }
 
 /// The current stream position for `window`, if a byte watch is active.
@@ -297,6 +498,18 @@ mod tests {
 
     #[derive(Default)]
     struct ScriptedBackend {
+        /// Windows the backend reports as live. Empty by default: an ended stream then means
+        /// its window died.
+        alive: StdMutex<HashSet<String>>,
+        /// Answer `window_is_alive` with yes for any window, as tmux does for a window that is
+        /// gone while a sibling survives.
+        always_claims_alive: std::sync::atomic::AtomicBool,
+        /// Drop the window from `alive` while its stream is being opened.
+        dies_during_open: std::sync::atomic::AtomicBool,
+        /// How many upcoming `open_byte_stream` calls fail, as a busy backend would.
+        refuse_opens: AtomicU64,
+        /// Every `open_byte_stream` call, refused or not.
+        open_attempts: AtomicU64,
         opens: AtomicU64,
         senders:
             StdMutex<HashMap<String, (u64, tokio::sync::mpsc::UnboundedSender<ByteStreamEvent>)>>,
@@ -318,7 +531,13 @@ mod tests {
             OwnerState::Owned
         }
         fn list_windows(&self) -> repomon_core::Result<Vec<String>> {
-            Ok(vec![])
+            Ok(self.alive.lock().unwrap().iter().cloned().collect())
+        }
+        fn window_is_alive(&self, window: &str) -> repomon_core::Result<bool> {
+            if self.always_claims_alive.load(Ordering::SeqCst) {
+                return Ok(true);
+            }
+            Ok(self.alive.lock().unwrap().contains(window))
         }
         fn list_windows_with_activity(&self) -> repomon_core::Result<Vec<WindowActivity>> {
             Ok(vec![])
@@ -387,6 +606,21 @@ mod tests {
             }
         }
         fn open_byte_stream(&self, window: &str) -> repomon_core::Result<ByteStream> {
+            self.open_attempts.fetch_add(1, Ordering::SeqCst);
+            let refused = self
+                .refuse_opens
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if refused {
+                return Err(repomon_core::Error::Agent(format!(
+                    "host pipe for window {window} is busy"
+                )));
+            }
+            if self.dies_during_open.load(Ordering::SeqCst) {
+                self.alive.lock().unwrap().remove(window);
+            }
             let tag = self.opens.fetch_add(1, Ordering::SeqCst);
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             self.senders
@@ -447,6 +681,204 @@ mod tests {
         unwatch_all(&backend, &watches, 1).await;
         assert!(cursor(&watches, "A").await.is_some());
         unwatch_all(&backend, &watches, 2).await;
+        assert!(watches.lock().await.is_empty());
+    }
+
+    /// Ends window `window`'s current backend stream the way a backend does: its sender goes
+    /// away and the forwarder reads EOF.
+    fn end_stream(scripted: &ScriptedBackend, window: &str) {
+        scripted.senders.lock().unwrap().remove(window);
+    }
+
+    async fn next_event(rx: &mut tokio::sync::broadcast::Receiver<serde_json::Value>) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("an event within the deadline")
+            .expect("the event channel stays open")
+    }
+
+    type Value = serde_json::Value;
+
+    #[tokio::test]
+    async fn a_stream_that_ends_while_its_window_lives_is_reopened() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        scripted.alive.lock().unwrap().insert("A".into());
+        let backend: Arc<dyn SessionBackend> = scripted.clone();
+        let watches = Watches::default();
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        let first = watch(backend.clone(), events.clone(), &watches, 1, "A".into(), 1)
+            .await
+            .unwrap();
+
+        end_stream(&scripted, "A");
+
+        // The watchers are not told the stream closed. They are told, under a new generation,
+        // that there is something to repaint against.
+        let announced = next_event(&mut rx).await;
+        assert_eq!(announced["method"], pubsub::topic::AGENT_GRID);
+        let reopened = announced["params"]["generation"].as_u64().unwrap();
+        assert_ne!(reopened, first.generation);
+        assert_eq!(announced["params"]["sequence"], 1);
+        assert_eq!(announced["params"]["cols"], 80);
+        assert_eq!(announced["params"]["rows"], 24);
+        assert_eq!(scripted.opens.load(Ordering::SeqCst), 2);
+
+        // The same watch entry now follows the new stream, with its watcher intact.
+        assert_eq!(
+            cursor(&watches, "A").await,
+            Some(StreamCursor {
+                generation: reopened,
+                sequence: 1,
+            })
+        );
+        assert!(watches.lock().await["A"].refs.contains(&1));
+
+        // Bytes flow again, contiguous with the announcement.
+        scripted.senders.lock().unwrap()["A"]
+            .1
+            .send(ByteStreamEvent::Bytes(b"back".to_vec()))
+            .unwrap();
+        let bytes = next_event(&mut rx).await;
+        assert_eq!(bytes["method"], pubsub::topic::AGENT_BYTES);
+        assert_eq!(bytes["params"]["generation"], reopened);
+        assert_eq!(bytes["params"]["sequence"], 2);
+
+        // Releasing the watch closes the reopened stream, not a stale tag.
+        unwatch(&backend, &watches, "A", 1).await;
+        assert!(!scripted.senders.lock().unwrap().contains_key("A"));
+        assert!(watches.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_because_its_window_died_is_reported_closed() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        let backend: Arc<dyn SessionBackend> = scripted.clone();
+        let watches = Watches::default();
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        let first = watch(backend.clone(), events.clone(), &watches, 1, "A".into(), 1)
+            .await
+            .unwrap();
+
+        end_stream(&scripted, "A");
+
+        let closed = next_event(&mut rx).await;
+        assert_eq!(closed["method"], pubsub::topic::AGENT_STREAM_CLOSED);
+        assert_eq!(closed["params"]["generation"], first.generation);
+        assert!(watches.lock().await.is_empty());
+        // A dead window is not reopened.
+        assert_eq!(scripted.open_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_claims_a_missing_window_is_alive_is_not_believed() {
+        // tmux answers a liveness query about a window that is gone with a sibling's pane.
+        // Reopening on that answer would stream the sibling to this window's watchers.
+        let scripted = Arc::new(ScriptedBackend::default());
+        scripted.alive.lock().unwrap().insert("A".into());
+        let backend: Arc<dyn SessionBackend> = scripted.clone();
+        let watches = Watches::default();
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        let first = watch(backend.clone(), events.clone(), &watches, 1, "A".into(), 1)
+            .await
+            .unwrap();
+
+        scripted.always_claims_alive.store(true, Ordering::SeqCst);
+        scripted.alive.lock().unwrap().remove("A");
+        end_stream(&scripted, "A");
+
+        let closed = next_event(&mut rx).await;
+        assert_eq!(closed["method"], pubsub::topic::AGENT_STREAM_CLOSED);
+        assert_eq!(closed["params"]["generation"], first.generation);
+        assert_eq!(scripted.open_attempts.load(Ordering::SeqCst), 1);
+        assert!(watches.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_window_that_dies_while_its_stream_reopens_is_closed_not_followed() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        scripted.alive.lock().unwrap().insert("A".into());
+        let backend: Arc<dyn SessionBackend> = scripted.clone();
+        let watches = Watches::default();
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        let first = watch(backend.clone(), events.clone(), &watches, 1, "A".into(), 1)
+            .await
+            .unwrap();
+
+        scripted.dies_during_open.store(true, Ordering::SeqCst);
+        end_stream(&scripted, "A");
+
+        let closed = next_event(&mut rx).await;
+        assert_eq!(closed["method"], pubsub::topic::AGENT_STREAM_CLOSED);
+        assert_eq!(closed["params"]["generation"], first.generation);
+        // The stream that was opened for a window that turned out to be gone was closed again.
+        assert_eq!(scripted.open_attempts.load(Ordering::SeqCst), 2);
+        assert!(!scripted.senders.lock().unwrap().contains_key("A"));
+        assert!(watches.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reopening_rides_out_a_backend_that_is_busy_at_first() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        scripted.alive.lock().unwrap().insert("A".into());
+        let backend: Arc<dyn SessionBackend> = scripted.clone();
+        let watches = Watches::default();
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        let first = watch(backend.clone(), events.clone(), &watches, 1, "A".into(), 1)
+            .await
+            .unwrap();
+
+        scripted.refuse_opens.store(3, Ordering::SeqCst);
+        end_stream(&scripted, "A");
+
+        let announced = next_event(&mut rx).await;
+        assert_eq!(announced["method"], pubsub::topic::AGENT_GRID);
+        assert_ne!(announced["params"]["generation"], first.generation);
+        // One open for the watch, three refused, one that worked.
+        assert_eq!(scripted.open_attempts.load(Ordering::SeqCst), 5);
+        unwatch_all(&backend, &watches, 1).await;
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_will_not_reopen_is_reported_closed_in_the_end() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        scripted.alive.lock().unwrap().insert("A".into());
+        let backend: Arc<dyn SessionBackend> = scripted.clone();
+        let watches = Watches::default();
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        let first = watch(backend.clone(), events.clone(), &watches, 1, "A".into(), 1)
+            .await
+            .unwrap();
+
+        scripted.refuse_opens.store(u64::MAX, Ordering::SeqCst);
+        end_stream(&scripted, "A");
+
+        let closed = next_event(&mut rx).await;
+        assert_eq!(closed["method"], pubsub::topic::AGENT_STREAM_CLOSED);
+        assert_eq!(closed["params"]["generation"], first.generation);
+        assert!(watches.lock().await.is_empty());
+        assert_eq!(
+            scripted.open_attempts.load(Ordering::SeqCst),
+            1 + REOPEN_DELAYS.len() as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn a_released_watch_is_neither_reopened_nor_reported() {
+        let scripted = Arc::new(ScriptedBackend::default());
+        scripted.alive.lock().unwrap().insert("A".into());
+        let backend: Arc<dyn SessionBackend> = scripted.clone();
+        let watches = Watches::default();
+        let (events, mut rx) = tokio::sync::broadcast::channel(16);
+        watch(backend.clone(), events.clone(), &watches, 1, "A".into(), 1)
+            .await
+            .unwrap();
+
+        // The last watcher leaves: the backend stream is closed on purpose.
+        unwatch(&backend, &watches, "A", 1).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(rx.try_recv().is_err(), "no event for a deliberate close");
+        assert_eq!(scripted.open_attempts.load(Ordering::SeqCst), 1);
         assert!(watches.lock().await.is_empty());
     }
 
