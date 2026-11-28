@@ -612,6 +612,26 @@ describe("cached first paint and the skeleton loading state (round 6 item 2)", (
     expect(screen.getByRole("textbox", { name: "Reply to codex" })).toHaveValue("");
   });
 
+  it("keeps the conversation on screen and says it is reconnecting when the watch times out on a remount", async () => {
+    items = [row("a1", "First answer")];
+    const first = mount();
+    await screen.findByText("First answer");
+    first.unmount();
+    cleanup();
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.transcript_watch" && (args[0] as { on: boolean }).on) throw new Error("request 'agent.transcript_watch' timed out");
+      if (method === "agent.capture") return { content: "raw pane text" } as never;
+      return null;
+    });
+    mount();
+    expect(await screen.findByText(/Reconnecting to this conversation/)).toBeInTheDocument();
+    // The loaded rows stay; no pane excerpt and no error banner take their place.
+    expect(screen.getByText("First answer")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Terminal excerpt/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/timed out/)).not.toBeInTheDocument();
+    expect(daemonCall).not.toHaveBeenCalledWith("agent.capture", expect.anything());
+  });
+
   it("paints the previously loaded page instantly on a fresh mount of the exact same window, with no skeleton", async () => {
     items = [row("a1", "First answer")];
     const first = mount();

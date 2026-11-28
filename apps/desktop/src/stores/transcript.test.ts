@@ -4,12 +4,13 @@ import type { DaemonEvent } from "../ipc/rpc";
 import { daemonCall, subscribeDaemon } from "../ipc/rpc";
 import { markChatLatency } from "../ipc/chatLatency";
 import { getCachedTranscriptPage, resetTranscriptCacheForTests } from "./transcriptCache";
-import { createTranscript, orderRows, transcriptRow, type ConversationRow } from "./transcript";
+import { WATCH_RETRY_DELAYS_MS, createTranscript, isUnresolvedIdentity, orderRows, transcriptRow, type ConversationRow } from "./transcript";
+import { noteConnectionEpoch, resetConnectionEpochForTests } from "./connectionEpoch";
 
 vi.mock("../ipc/rpc", () => ({ daemonCall: vi.fn(), subscribeDaemon: vi.fn() }));
 vi.mock("../ipc/chatLatency", () => ({ markChatLatency: vi.fn() }));
 
-beforeEach(() => { resetTranscriptCacheForTests(); vi.mocked(markChatLatency).mockClear(); });
+beforeEach(() => { resetTranscriptCacheForTests(); resetConnectionEpochForTests(); vi.mocked(markChatLatency).mockClear(); });
 
 const row = (id: string): ConversationRow => transcriptRow({ id, kind: "assistant", role: "assistant", text: id, at: null }, id);
 
@@ -213,7 +214,9 @@ describe("createTranscript, end to end", () => {
         const params = args[0] as { on: boolean; window: string };
         if (!params.on) return null;
         if (params.window === "lane-2/1") return { items: [{ id: "other", kind: "assistant", role: "assistant", text: "Other agent's reply", at: null }], next_before: null };
-        throw new Error("session_id does not belong to window lane-2/2; omit session_id to address this window");
+        // The daemon rejects an unresolvable identity as JSON-RPC invalid params, and that code
+        // is what tells this failure apart from a timeout.
+        throw Object.assign(new Error("session_id does not belong to window lane-2/2; omit session_id to address this window"), { code: -32602 });
       }
       if (method === "agent.capture") return { content: "$ codex\nWaiting for input.\n› " };
       return null;
@@ -274,5 +277,172 @@ describe("chat-mode first-open latency breakdown (round 9)", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(vi.mocked(markChatLatency).mock.calls.map(([label]) => label)).not.toContain("pane_mount");
     dispose();
+  });
+});
+
+describe("a watch that fails without saying anything about the conversation", () => {
+  const identity = JSON.stringify({ lane_id: 1, window: "lane-1" });
+  const answer = (id: string, text = id) => ({ id, kind: "assistant", role: "assistant", text, at: null });
+  const timeout = () => new Error("request 'agent.transcript_watch' timed out");
+  const settle = async () => { await vi.advanceTimersByTimeAsync(0); await vi.advanceTimersByTimeAsync(0); };
+
+  /// A pane whose watch the test scripts call by call, and that can be hidden and shown again
+  /// the way a warm pane is.
+  function pane(watch: () => Promise<unknown>) {
+    const watchCalls = { on: 0 };
+    vi.mocked(daemonCall).mockClear();
+    vi.mocked(subscribeDaemon).mockImplementation(async () => vi.fn());
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.transcript_watch") {
+        if (!(args[0] as { on: boolean }).on) return null;
+        watchCalls.on += 1;
+        return watch() as never;
+      }
+      if (method === "agent.capture") return { content: "$ pane excerpt" } as never;
+      return null;
+    });
+    return createRoot((dispose) => {
+      const [shown, setShown] = createSignal(true);
+      const transcript = createTranscript(() => (shown() ? { lane_id: 1, window: "lane-1" } : null));
+      return { transcript, setShown, dispose, watchCalls };
+    });
+  }
+
+  it("tells an unresolvable identity apart from every other failure by the daemon's code", () => {
+    expect(isUnresolvedIdentity(Object.assign(new Error("session_id does not belong to window"), { code: -32602 }))).toBe(true);
+    expect(isUnresolvedIdentity({ code: -32602, message: "lane not found", data: null })).toBe(true);
+    expect(isUnresolvedIdentity(timeout())).toBe(false);
+    expect(isUnresolvedIdentity(Object.assign(new Error("daemon connection is still starting"), { code: -32098 }))).toBe(false);
+    expect(isUnresolvedIdentity(Object.assign(new Error("request timed out"), { code: -32000 }))).toBe(false);
+    expect(isUnresolvedIdentity("timed out")).toBe(false);
+  });
+
+  it("keeps the loaded rows and the cached page through a timeout, then retries until the watch answers", async () => {
+    vi.useFakeTimers();
+    const script: Array<() => Promise<unknown>> = [async () => ({ items: [answer("a1"), answer("a2")], next_before: 40 })];
+    const view = pane(() => (script.shift() ?? (async () => { throw timeout(); }))());
+    try {
+      await settle();
+      expect(view.transcript.rows().map((r) => r.key)).toEqual(["a1", "a2"]);
+
+      // The pane is hidden and shown again; the re-attach times out on a busy daemon.
+      view.setShown(false);
+      await settle();
+      view.setShown(true);
+      await settle();
+      expect(view.watchCalls.on).toBe(2);
+      // Nothing is taken off the screen, and no pane excerpt replaces the conversation.
+      expect(view.transcript.rows().map((r) => r.key)).toEqual(["a1", "a2"]);
+      expect(view.transcript.rows().some((r) => r.paneExcerpt)).toBe(false);
+      expect(view.transcript.error()).toBeNull();
+      expect(view.transcript.retrying()).toBe(true);
+      expect(view.transcript.loading()).toBe(false);
+      expect(vi.mocked(daemonCall).mock.calls.some(([method]) => method === "agent.capture")).toBe(false);
+      expect(getCachedTranscriptPage(identity)?.rows.map((r) => r.key)).toEqual(["a1", "a2"]);
+      expect(getCachedTranscriptPage(identity)?.nextBefore).toBe(40);
+
+      // Still failing: the wait grows instead of hammering the daemon.
+      await vi.advanceTimersByTimeAsync(WATCH_RETRY_DELAYS_MS[0]);
+      expect(view.watchCalls.on).toBe(3);
+      await vi.advanceTimersByTimeAsync(WATCH_RETRY_DELAYS_MS[0]);
+      expect(view.watchCalls.on).toBe(3);
+      await vi.advanceTimersByTimeAsync(WATCH_RETRY_DELAYS_MS[1] - WATCH_RETRY_DELAYS_MS[0]);
+      expect(view.watchCalls.on).toBe(4);
+      expect(view.transcript.rows().map((r) => r.key)).toEqual(["a1", "a2"]);
+
+      // The daemon answers: the fresh page is seated and the pane is live again.
+      script.push(async () => ({ items: [answer("a1"), answer("a2"), answer("a3")], next_before: 40 }));
+      await vi.advanceTimersByTimeAsync(WATCH_RETRY_DELAYS_MS[2]);
+      expect(view.transcript.rows().map((r) => r.key)).toEqual(["a1", "a2", "a3"]);
+      expect(view.transcript.retrying()).toBe(false);
+      expect(view.transcript.error()).toBeNull();
+      expect(getCachedTranscriptPage(identity)?.rows.map((r) => r.key)).toEqual(["a1", "a2", "a3"]);
+    } finally { view.dispose(); vi.useRealTimers(); }
+  });
+
+  it("says why an empty pane is empty while it keeps trying, and clears that once it has rows", async () => {
+    vi.useFakeTimers();
+    const script: Array<() => Promise<unknown>> = [async () => { throw timeout(); }];
+    const view = pane(() => (script.shift() ?? (async () => ({ items: [answer("a1")], next_before: null })))());
+    try {
+      await settle();
+      expect(view.transcript.rows()).toHaveLength(0);
+      expect(view.transcript.error()).toMatch(/timed out/);
+      expect(view.transcript.loading()).toBe(true);
+      expect(view.transcript.retrying()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(WATCH_RETRY_DELAYS_MS[0]);
+      expect(view.transcript.rows().map((r) => r.key)).toEqual(["a1"]);
+      expect(view.transcript.error()).toBeNull();
+      expect(view.transcript.loading()).toBe(false);
+      expect(view.transcript.retrying()).toBe(false);
+    } finally { view.dispose(); vi.useRealTimers(); }
+  });
+
+  it("stops retrying once the pane goes away", async () => {
+    vi.useFakeTimers();
+    const view = pane(async () => { throw timeout(); });
+    try {
+      await settle();
+      expect(view.watchCalls.on).toBe(1);
+      view.dispose();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(view.watchCalls.on).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("never lets the pane excerpt shown for an unresolvable identity replace the cached page", async () => {
+    vi.useFakeTimers();
+    const script: Array<() => Promise<unknown>> = [async () => ({ items: [answer("a1")], next_before: 40 })];
+    const view = pane(() => (script.shift() ?? (async () => { throw Object.assign(new Error("window does not belong to lane_id"), { code: -32602 }); }))());
+    try {
+      await settle();
+      expect(getCachedTranscriptPage(identity)?.rows.map((r) => r.key)).toEqual(["a1"]);
+
+      view.setShown(false);
+      await settle();
+      view.setShown(true);
+      await settle();
+      // The excerpt is what this window can honestly show now...
+      expect(view.transcript.rows().every((r) => r.paneExcerpt)).toBe(true);
+      expect(view.transcript.rows().map((r) => r.item.text)).toEqual(["$ pane excerpt"]);
+      expect(view.transcript.error()).toBeNull();
+      expect(view.transcript.retrying()).toBe(false);
+      // ...but the real page stays in the cache for the next time the identity resolves.
+      expect(getCachedTranscriptPage(identity)?.rows.map((r) => r.key)).toEqual(["a1"]);
+    } finally { view.dispose(); vi.useRealTimers(); }
+  });
+
+  it("takes a fresh page when the native forwarder reports dropped events, and when the connection was re-established", async () => {
+    vi.useFakeTimers();
+    let emit!: (event: DaemonEvent) => void;
+    let page = { items: [answer("a1")], next_before: null as number | null };
+    const view = pane(async () => page);
+    vi.mocked(subscribeDaemon).mockImplementation(async (callback) => { emit = callback; return vi.fn(); });
+    try {
+      // The pane above subscribed before the mock was replaced; remount so `emit` is captured.
+      view.setShown(false);
+      await settle();
+      view.setShown(true);
+      await settle();
+      const before = view.watchCalls.on;
+
+      page = { items: [answer("a1"), answer("a2", "written while events were dropped")], next_before: null };
+      emit({ jsonrpc: "2.0", method: "event.client.lagged", params: {} });
+      await settle();
+      expect(view.watchCalls.on).toBe(before + 1);
+      expect(view.transcript.rows().map((r) => r.key)).toEqual(["a1", "a2"]);
+
+      // The first epoch seen is a baseline, not a reconnect.
+      noteConnectionEpoch(4);
+      await settle();
+      expect(view.watchCalls.on).toBe(before + 1);
+
+      page = { items: [answer("a1"), answer("a2"), answer("a3", "written during the reconnect")], next_before: null };
+      noteConnectionEpoch(5);
+      await settle();
+      expect(view.watchCalls.on).toBe(before + 2);
+      expect(view.transcript.rows().map((r) => r.key)).toEqual(["a1", "a2", "a3"]);
+    } finally { view.dispose(); vi.useRealTimers(); }
   });
 });
