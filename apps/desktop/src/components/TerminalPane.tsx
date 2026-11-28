@@ -19,6 +19,7 @@ import {
   translateKeyboardKey,
   watchTerminal,
   wheelLines,
+  type InputDelivery,
   type TerminalRenderer,
   type TerminalStreamState,
   type TerminalTarget,
@@ -178,12 +179,16 @@ export default function TerminalPane(props: TerminalPaneProps) {
   let watchRun = 0;
   // Ends the wait before the next watch attempt early: "Retry now", and cleanup.
   let wakeWatchRetry: (() => void) | undefined;
+  // Mirrors the "unconfirmed" input state so the output path can clear it without reading a
+  // signal for every chunk.
+  let inputUnconfirmed = false;
   const [viewError, setViewError] = createSignal<string | null>(null);
   // The watch could not be opened. It is retried automatically for as long as the pane exists.
   const [watchError, setWatchError] = createSignal<string | null>(null);
   // Something the user asked for did not happen. Stays until dismissed.
   const [actionError, setActionError] = createSignal<string | null>(null);
   const [streamState, setStreamState] = createSignal<TerminalStreamState>("live");
+  const [inputState, setInputState] = createSignal<"ok" | "delayed" | "unconfirmed">("ok");
   const [retrying, setRetrying] = createSignal(false);
   const [ready, setReady] = createSignal(false);
   const [finding, setFinding] = createSignal(false);
@@ -262,6 +267,8 @@ export default function TerminalPane(props: TerminalPaneProps) {
     if (!terminalShown() || shownWatchError()) return null;
     if (streamState() === "closed") return "Terminal closed";
     if (streamState() === "stalled") return "Screen out of date, refreshing";
+    if (inputState() === "delayed") return "Input delayed";
+    if (inputState() === "unconfirmed") return "Input not confirmed";
     return null;
   };
 
@@ -445,12 +452,18 @@ export default function TerminalPane(props: TerminalPaneProps) {
       if ((props.renderer ?? "dom") !== "dom") await preloadTerminalFont();
       if (disposed) return;
 
-      // An input failure says nothing about the stream, so it is not the transport alert and its
-      // button must not reopen a healthy watch.
-      const inputFailed = (error: unknown) => {
-        if (!disposed) setActionError(`Input not delivered: ${errorMessage(error)}`);
-      };
-      input = createInputCoalescer(target, inputFailed);
+      input = createInputCoalescer(target, (delivery: InputDelivery) => {
+        if (disposed) return;
+        if (delivery.state === "failed") {
+          // Typed text was thrown away. That is worth an alert, unlike a delay.
+          inputUnconfirmed = false;
+          setInputState("ok");
+          setActionError(`Input not delivered: ${delivery.message}`);
+          return;
+        }
+        inputUnconfirmed = delivery.state === "unconfirmed";
+        setInputState(delivery.state);
+      });
       const initialApp = readTerminalAppearance();
       const initialTheme = terminalTheme(container, initialApp);
       setPaneBg(initialTheme.background);
@@ -577,7 +590,9 @@ export default function TerminalPane(props: TerminalPaneProps) {
         const translated = translateKeyboardKey(event);
         if (!translated) return true;
         event.preventDefault();
-        void input?.key(translated).catch(inputFailed);
+        // Queued behind whatever was typed before it. A key that cannot be delivered is reported
+        // through the input state above, with the rest of the queue it took down with it.
+        void input?.key(translated).catch(() => undefined);
         return false;
       });
       terminal.onData((data) => input?.push(data));
@@ -589,6 +604,12 @@ export default function TerminalPane(props: TerminalPaneProps) {
 
       function writeIncoming(bytes: string | Uint8Array) {
         if (disposed || !terminal) return;
+        if (inputUnconfirmed) {
+          // The pane is producing output again, so the input the daemon never confirmed is no
+          // longer the thing to report.
+          inputUnconfirmed = false;
+          setInputState("ok");
+        }
         if (syncInFlight) {
           recordTrace("BUFFERED_WRITE", props.window, bytes);
           bufferedWrites.push(bytes);

@@ -3,6 +3,7 @@ import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FleetStore } from "../stores/fleet";
+import { DaemonRpcError } from "../ipc/rpc";
 import type { TermWatchAck, TerminalGrid, TerminalStreamState } from "../ipc/term";
 import TerminalPane, { devicePixelAlignedInsets } from "./TerminalPane";
 
@@ -15,6 +16,8 @@ const terminalInstances = vi.hoisted(() => [] as Array<{
   scrollToBottom: ReturnType<typeof vi.fn>;
   write: (data: string | Uint8Array, callback?: () => void) => void;
   resize: (cols: number, rows: number) => void;
+  dataHandler?: (data: string) => void;
+  keyHandler?: (event: KeyboardEvent) => boolean;
 }>);
 
 vi.mock("../ipc/term", async () => {
@@ -64,8 +67,10 @@ vi.mock("@xterm/xterm", () => ({
       });
       element.appendChild(screen);
     }
-    attachCustomKeyEventHandler() {}
-    onData() { return { dispose() {} }; }
+    keyHandler?: (event: KeyboardEvent) => boolean;
+    dataHandler?: (data: string) => void;
+    attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean) { this.keyHandler = handler; }
+    onData(handler: (data: string) => void) { this.dataHandler = handler; return { dispose() {} }; }
     write(_data: string | Uint8Array, callback?: () => void) { callback?.(); }
     resize(cols: number, rows: number) { this.cols = cols; this.rows = rows; }
     refresh = vi.fn();
@@ -535,6 +540,102 @@ describe("TerminalPane stream state", () => {
     expect(watch.opened).toHaveLength(2);
 
     watch.opened[0].state("stalled");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+});
+
+describe("TerminalPane input delivery", () => {
+  function slowInput() {
+    const answers: Array<{ resolve: () => void; reject: (error: unknown) => void }> = [];
+    const sent: string[] = [];
+    daemonCallMock.mockImplementation((method: string, params: { text?: string; key?: string }) => {
+      if (method !== "agent.send_input" && method !== "agent.key") return Promise.resolve(null);
+      sent.push(method === "agent.key" ? `key:${params.key}` : `text:${params.text}`);
+      return new Promise((resolve, reject) => answers.push({ resolve: () => resolve(null), reject }));
+    });
+    return { answers, sent };
+  }
+
+  it("shows a slow send as a quiet input state instead of the transport alert", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    const { answers, sent } = slowInput();
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+
+    terminalInstances[0].dataHandler?.("l");
+    terminalInstances[0].dataHandler?.("s");
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(screen.getByRole("status")).toHaveTextContent("Input delayed");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    answers.shift()?.resolve();
+    await flushMicrotasks();
+    answers.shift()?.resolve();
+    await flushMicrotasks();
+    expect(sent).toEqual(["text:l", "text:s"]);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    // The healthy stream was never touched.
+    expect(watchTerminalMock).toHaveBeenCalledTimes(1);
+    expect(watch.stop).not.toHaveBeenCalled();
+  });
+
+  it("delivers a named key after the text typed before it", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    const { answers, sent } = slowInput();
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+
+    terminalInstances[0].dataHandler?.("ls");
+    const enter = new KeyboardEvent("keydown", { key: "Enter", cancelable: true });
+    expect(terminalInstances[0].keyHandler?.(enter)).toBe(false);
+    terminalInstances[0].dataHandler?.("pwd");
+    for (let i = 0; i < 3; i += 1) {
+      answers.shift()?.resolve();
+      await flushMicrotasks();
+    }
+    expect(sent).toEqual(["text:ls", "key:Enter", "text:pwd"]);
+  });
+
+  it("says so when input had to be given up, without offering to reopen the terminal", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    daemonCallMock.mockImplementation((method: string) => (
+      method === "agent.send_input" || method === "agent.key"
+        ? Promise.reject(new DaemonRpcError({ code: -32602, message: "window does not belong to lane", data: null }))
+        : Promise.resolve(null)
+    ));
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+
+    const escape = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    terminalInstances[0].keyHandler?.(escape);
+    await flushMicrotasks();
+    expect(screen.getByRole("alert")).toHaveTextContent("Input not delivered: window does not belong to lane");
+    expect(screen.queryByRole("button", { name: "Retry now" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(1);
+    expect(watch.stop).not.toHaveBeenCalled();
+  });
+
+  it("stops reporting unconfirmed input once the pane produces output again", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    const { answers } = slowInput();
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+
+    terminalInstances[0].dataHandler?.("y");
+    await flushMicrotasks();
+    answers.shift()?.reject(new DaemonRpcError({ code: -32097, message: "request 'agent.send_input' timed out", data: null }));
+    await flushMicrotasks();
+    expect(screen.getByRole("status")).toHaveTextContent("Input not confirmed");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    watch.opened[0].bytes(Uint8Array.of(121));
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 });

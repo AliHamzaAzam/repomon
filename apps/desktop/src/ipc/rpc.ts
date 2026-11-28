@@ -59,6 +59,11 @@ export interface RpcFailure {
   data: unknown | null;
 }
 
+/** The host has no daemon connection yet. The request was never sent. */
+export const RPC_NOT_CONNECTED = -32098;
+/** The daemon took the request and did not answer in time. It still holds the request and runs
+ *  it when it gets there, so sending it again would run it twice. */
+export const RPC_TIMED_OUT = -32097;
 /** Delivered in place of daemon events this webview was too slow to receive. Anything may have
  *  changed in the gap: stores refetch. */
 export const CLIENT_LAGGED_EVENT = "event.client.lagged";

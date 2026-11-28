@@ -1,9 +1,10 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { DaemonRpcError } from "./rpc";
+import { DaemonRpcError, RPC_NOT_CONNECTED, RPC_TIMED_OUT } from "./rpc";
 import {
   asTransportError,
+  classifyInputFailure,
   createInputCoalescer,
   createTerminalFrameGate,
   decodeTerminalChannelFrame,
@@ -15,6 +16,7 @@ import {
   translateKeyboardKey,
   watchTerminal,
   wheelLines,
+  type InputDelivery,
   type TerminalStreamState,
 } from "./term";
 
@@ -29,7 +31,9 @@ vi.mock("./rpc", async () => {
 
 afterEach(() => {
   clearMocks();
-  daemonCallMock.mockClear();
+  daemonCallMock.mockReset();
+  daemonCallMock.mockResolvedValue(null);
+  vi.useRealTimers();
 });
 
 function key(value: string, modifiers: Partial<KeyboardEvent> = {}): KeyboardEvent {
@@ -200,6 +204,29 @@ describe("terminalWatchRetryDelay", () => {
   });
 });
 
+describe("classifyInputFailure", () => {
+  const failure = (code: number, message: string) => new DaemonRpcError({ code, message, data: null });
+
+  it("retries input that never reached the daemon or that the daemon could not deliver", () => {
+    expect(classifyInputFailure(failure(RPC_NOT_CONNECTED, "daemon connection is still starting"))).toBe("retry");
+    expect(classifyInputFailure(failure(-32000, "daemon connection closed"))).toBe("retry");
+    expect(classifyInputFailure(failure(-32000, "can't find window: lane-1"))).toBe("retry");
+    expect(classifyInputFailure(new Error("ipc unavailable"))).toBe("retry");
+    expect(classifyInputFailure("boom")).toBe("retry");
+  });
+
+  it("never resends input the daemon may still deliver", () => {
+    expect(classifyInputFailure(failure(RPC_TIMED_OUT, "request 'agent.send_input' timed out"))).toBe("unconfirmed");
+    // The same failure without the host's code (an older host, say) is recognized by its text.
+    expect(classifyInputFailure({ code: -32000, message: "request 'agent.key' timed out", data: null })).toBe("unconfirmed");
+  });
+
+  it("gives up at once on input the daemon will never accept", () => {
+    expect(classifyInputFailure(failure(-32602, "window does not belong to lane"))).toBe("permanent");
+    expect(classifyInputFailure(failure(-32601, "method not found: agent.send_input"))).toBe("permanent");
+  });
+});
+
 describe("terminal key translation", () => {
   it("lets xterm collect printable runs", () => {
     expect(translateKeyboardKey(key("a"))).toBeNull();
@@ -347,4 +374,163 @@ describe("createInputCoalescer", () => {
     }
   });
 
+  it("sends text and named keys in the order they were typed", async () => {
+    // "ls", Enter, "pwd", Enter typed faster than the daemon answers. Keys used to wait only
+    // for the text queued before them, so text typed after a key could overtake it.
+    const order: string[] = [];
+    const answers: Array<() => void> = [];
+    daemonCallMock.mockImplementation((method: string, params: { text?: string; key?: string }) => {
+      order.push(method === "agent.key" ? `key:${params.key}` : `text:${params.text}`);
+      return new Promise<null>((resolve) => answers.push(() => resolve(null)));
+    });
+    const coalescer = createInputCoalescer(target);
+    coalescer.push("l");
+    coalescer.push("s");
+    const enter = coalescer.key({ key: "Enter", literal: false });
+    coalescer.push("pwd");
+    const secondEnter = coalescer.key({ key: "Enter", literal: false });
+
+    while (answers.length > 0 || order.length < 5) {
+      answers.shift()?.();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.all([enter, secondEnter, coalescer.flush()]);
+    expect(order).toEqual(["text:l", "text:s", "key:Enter", "text:pwd", "key:Enter"]);
+  });
+
+  it("keeps input that was not delivered at the front of the queue and retries it", async () => {
+    vi.useFakeTimers();
+    const deliveries: InputDelivery[] = [];
+    const sent: string[] = [];
+    let reachable = false;
+    daemonCallMock.mockImplementation(async (_method: string, params: { text: string }) => {
+      if (!reachable) throw new DaemonRpcError({ code: RPC_NOT_CONNECTED, message: "daemon connection is still starting", data: null });
+      sent.push(params.text);
+      return null;
+    });
+    const coalescer = createInputCoalescer(target, (delivery) => deliveries.push(delivery), { retryDelayMs: () => 100 });
+
+    coalescer.push("git status");
+    await vi.advanceTimersByTimeAsync(0);
+    // Typed while the first send is failing: it must come out after it, exactly once.
+    coalescer.push(" --short");
+    await vi.advanceTimersByTimeAsync(250);
+    expect(sent).toEqual([]);
+    expect(deliveries).toEqual([{ state: "delayed" }]);
+
+    reachable = true;
+    await vi.advanceTimersByTimeAsync(100);
+    await coalescer.flush();
+    expect(sent.join("")).toBe("git status --short");
+    expect(deliveries).toEqual([{ state: "delayed" }, { state: "ok" }]);
+  });
+
+  it("does not resend input the daemon may still deliver, and keeps sending what follows", async () => {
+    vi.useFakeTimers();
+    const deliveries: InputDelivery[] = [];
+    const sent: string[] = [];
+    daemonCallMock.mockImplementation(async (_method: string, params: { text: string }) => {
+      sent.push(params.text);
+      // The first call outlives the client's ceiling. The daemon still holds it.
+      if (sent.length === 1) throw new DaemonRpcError({ code: RPC_TIMED_OUT, message: "request 'agent.send_input' timed out", data: null });
+      return null;
+    });
+    const coalescer = createInputCoalescer(target, (delivery) => deliveries.push(delivery));
+
+    coalescer.push("rm -rf build");
+    await vi.advanceTimersByTimeAsync(0);
+    await coalescer.flush();
+    // Sent once. Typing it again for the user could run the command twice.
+    expect(sent).toEqual(["rm -rf build"]);
+    expect(deliveries).toEqual([{ state: "unconfirmed" }]);
+
+    coalescer.push("\r");
+    await coalescer.flush();
+    expect(sent).toEqual(["rm -rf build", "\r"]);
+    // The daemon runs one pane's input in order, so this answer confirms the earlier send too.
+    expect(deliveries).toEqual([{ state: "unconfirmed" }, { state: "ok" }]);
+  });
+
+  it("says input is delayed while a send is slow, without failing it", async () => {
+    vi.useFakeTimers();
+    const deliveries: InputDelivery[] = [];
+    let answer: (() => void) | undefined;
+    daemonCallMock.mockImplementation(() => new Promise<null>((resolve) => { answer = () => resolve(null); }));
+    const coalescer = createInputCoalescer(target, (delivery) => deliveries.push(delivery), { slowAfterMs: 1_000 });
+
+    coalescer.push("a");
+    await vi.advanceTimersByTimeAsync(999);
+    expect(deliveries).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(deliveries).toEqual([{ state: "delayed" }]);
+
+    answer?.();
+    await coalescer.flush();
+    expect(deliveries).toEqual([{ state: "delayed" }, { state: "ok" }]);
+    expect(daemonCallMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up after its ceiling, drops everything queued and says so", async () => {
+    vi.useFakeTimers();
+    const deliveries: InputDelivery[] = [];
+    daemonCallMock.mockRejectedValue(new DaemonRpcError({ code: -32000, message: "daemon connection closed", data: null }));
+    const coalescer = createInputCoalescer(target, (delivery) => deliveries.push(delivery), {
+      retryDelayMs: () => 1_000,
+      giveUpAfterMs: 5_000,
+    });
+
+    coalescer.push("echo one");
+    const enter = coalescer.key({ key: "Enter", literal: false });
+    const enterResult = enter.then(() => "sent", () => "dropped");
+    coalescer.push("echo two");
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(deliveries).toEqual([{ state: "delayed" }]);
+    await vi.advanceTimersByTimeAsync(1);
+    await coalescer.flush();
+
+    expect(deliveries).toEqual([
+      { state: "delayed" },
+      { state: "failed", message: "daemon connection closed", dropped: "echo one".length + 1 + "echo two".length },
+    ]);
+    await expect(enterResult).resolves.toBe("dropped");
+    // Only the head of the queue was ever tried: nothing behind it went out of order.
+    expect(daemonCallMock.mock.calls.every((call) => (call[1] as { text?: string }).text === "echo one")).toBe(true);
+    const attempts = daemonCallMock.mock.calls.length;
+
+    // The queue is usable again afterwards.
+    daemonCallMock.mockResolvedValue(null);
+    coalescer.push("x");
+    await coalescer.flush();
+    expect(daemonCallMock).toHaveBeenCalledTimes(attempts + 1);
+    expect(deliveries[deliveries.length - 1]).toEqual({ state: "ok" });
+  });
+
+  it("stops at once on input the daemon will never accept", async () => {
+    const deliveries: InputDelivery[] = [];
+    daemonCallMock.mockRejectedValue(new DaemonRpcError({ code: -32602, message: "window does not belong to lane", data: null }));
+    const coalescer = createInputCoalescer(target, (delivery) => deliveries.push(delivery));
+    coalescer.push("a");
+    await coalescer.flush();
+    expect(daemonCallMock).toHaveBeenCalledTimes(1);
+    expect(deliveries).toEqual([{ state: "failed", message: "window does not belong to lane", dropped: 1 }]);
+  });
+
+  it("makes one last attempt when the pane goes away, and reports to nobody", async () => {
+    vi.useFakeTimers();
+    const deliveries: InputDelivery[] = [];
+    daemonCallMock.mockRejectedValue(new DaemonRpcError({ code: -32000, message: "daemon connection closed", data: null }));
+    const coalescer = createInputCoalescer(target, (delivery) => deliveries.push(delivery), { retryDelayMs: () => 60_000 });
+    coalescer.push("a");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(daemonCallMock).toHaveBeenCalledTimes(1);
+
+    coalescer.dispose();
+    await coalescer.flush();
+    // The backoff was cut short for one more try, and nothing keeps retrying after it.
+    expect(daemonCallMock).toHaveBeenCalledTimes(2);
+    expect(deliveries).toEqual([{ state: "delayed" }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

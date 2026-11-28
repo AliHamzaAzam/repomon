@@ -1,6 +1,6 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-import { DaemonRpcError, daemonCall, isRpcFailure } from "./rpc";
+import { DaemonRpcError, RPC_TIMED_OUT, daemonCall, isRpcFailure } from "./rpc";
 
 export type TerminalRenderer = "auto" | "webgl" | "dom";
 
@@ -282,63 +282,223 @@ export function terminalWatchRetryDelay(attempt: number): number {
   return Math.min(30_000, 2_000 * 2 ** Math.min(attempt - quick.length, 10));
 }
 
-export function createInputCoalescer(target: TerminalTarget, onError?: (error: unknown) => void) {
+/** What a failed input call means for the text it carried. */
+export type InputFailureKind =
+  /** Not delivered. Sending it again is safe. */
+  | "retry"
+  /** The daemon holds the request and has not answered. Sending it again could type it twice. */
+  | "unconfirmed"
+  /** The daemon will never accept it as sent. */
+  | "permanent";
+
+export function classifyInputFailure(error: unknown): InputFailureKind {
+  const failure = isRpcFailure(error) ? error : null;
+  if (failure) {
+    // Matching the message too covers a timeout reported by anything but this app's own host.
+    if (failure.code === RPC_TIMED_OUT || /timed out/i.test(String(failure.message))) return "unconfirmed";
+    if (failure.code === -32601 || failure.code === -32602) return "permanent";
+  }
+  return "retry";
+}
+
+/** How input to a pane is doing, for the pane to show. */
+export type InputDelivery =
+  | { state: "ok" }
+  /** A send is slow or is being retried. Nothing is lost. */
+  | { state: "delayed" }
+  /** The daemon did not confirm the last input. It may still arrive. */
+  | { state: "unconfirmed" }
+  /** Retrying was given up. Everything queued was discarded and is named in the count. */
+  | { state: "failed"; message: string; dropped: number };
+
+export interface InputCoalescerOptions {
+  /** A send in flight this long is reported as delayed. */
+  slowAfterMs?: number;
+  /** Delay before retry `attempt` (0-based) of input that was not delivered. */
+  retryDelayMs?: (attempt: number) => number;
+  /** Stop retrying once input has been failing for this long. */
+  giveUpAfterMs?: number;
+}
+
+const INPUT_SLOW_AFTER_MS = 1_500;
+const INPUT_GIVE_UP_AFTER_MS = 30_000;
+const inputRetryDelay = (attempt: number) => Math.min(4_000, 250 * 2 ** Math.min(attempt, 10));
+
+type QueuedInput =
+  | { kind: "text"; text: string }
+  | { kind: "key"; key: TranslatedKey; resolve: () => void; reject: (error: unknown) => void };
+
+/// One ordered queue of everything typed into a pane. Text and named keys go to the daemon in
+/// the order they were typed, one call at a time. Input that could not be delivered stays at the
+/// front of the queue and is retried, so a slow or briefly unreachable daemon delays typing
+/// instead of losing it.
+export function createInputCoalescer(
+  target: TerminalTarget,
+  onDelivery: (delivery: InputDelivery) => void = () => undefined,
+  options: InputCoalescerOptions = {},
+) {
   // Empirically, a real tmux `send-keys` call on this machine accepts at most 16,331 bytes;
   // the target/window string consumes part of that same argv budget, so keep a wide margin
   // across varying lane/window names and prevent large pastes from stalling the daemon.
   const MAX_INPUT_CHUNK = 8 * 1024;
-  let pending = "";
+  const slowAfterMs = options.slowAfterMs ?? INPUT_SLOW_AFTER_MS;
+  const giveUpAfterMs = options.giveUpAfterMs ?? INPUT_GIVE_UP_AFTER_MS;
+  const retryDelayMs = options.retryDelayMs ?? inputRetryDelay;
+  const queue: QueuedInput[] = [];
   let running: Promise<void> | null = null;
-  const reportError = onError ?? (() => undefined);
+  let disposed = false;
+  let reported: InputDelivery["state"] = "ok";
+  let wakeRetry: (() => void) | undefined;
+
+  function report(delivery: InputDelivery) {
+    // A failure is always news. The other states are reported when they change.
+    if (delivery.state !== "failed" && delivery.state === reported) return;
+    reported = delivery.state;
+    if (!disposed) onDelivery(delivery);
+  }
+
+  function nextChunk(text: string): string {
+    const size = Math.min(MAX_INPUT_CHUNK, text.length);
+    // Avoid splitting a UTF-16 surrogate pair at a chunk boundary.
+    const end = size > 0 && size < text.length && text.charCodeAt(size - 1) >= 0xd800 && text.charCodeAt(size - 1) <= 0xdbff ? size - 1 : size;
+    return text.slice(0, end || size);
+  }
+
+  /// Send the head of the queue without removing it. Returns how to remove it once delivered.
+  function sendHead(head: QueuedInput): { call: Promise<unknown>; commit: () => void } {
+    if (head.kind === "key") {
+      return {
+        call: daemonCall("agent.key", {
+          lane_id: target.laneId,
+          window: target.window,
+          key: head.key.key,
+          literal: head.key.literal,
+        }),
+        commit: () => {
+          queue.shift();
+          head.resolve();
+        },
+      };
+    }
+    const text = nextChunk(head.text);
+    return {
+      call: daemonCall("agent.send_input", {
+        lane_id: target.laneId,
+        window: target.window,
+        text,
+        enter: false,
+      }),
+      // Typing during the call lands behind `text` in the same entry, so only the sent prefix
+      // goes.
+      commit: () => {
+        head.text = head.text.slice(text.length);
+        if (!head.text) queue.shift();
+      },
+    };
+  }
+
+  function discardQueue(error: unknown): number {
+    let dropped = 0;
+    for (const item of queue.splice(0)) {
+      dropped += item.kind === "text" ? item.text.length : 1;
+      if (item.kind === "key") item.reject(error);
+    }
+    return dropped;
+  }
+
+  function pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(done, ms);
+      function done() {
+        clearTimeout(timer);
+        wakeRetry = undefined;
+        resolve();
+      }
+      wakeRetry = done;
+    });
+  }
 
   // Send the leading keystroke immediately and batch subsequent input during the request round
   // trip.
+  async function run() {
+    let failingSince: number | null = null;
+    let attempt = 0;
+    while (queue.length > 0) {
+      const { call, commit } = sendHead(queue[0]);
+      const slow = setTimeout(() => report({ state: "delayed" }), slowAfterMs);
+      try {
+        await call;
+        clearTimeout(slow);
+        commit();
+        failingSince = null;
+        attempt = 0;
+        // The daemon runs one pane's input in order, so this answer also confirms whatever was
+        // sent before it.
+        if (queue.length === 0) report({ state: "ok" });
+      } catch (error) {
+        clearTimeout(slow);
+        const kind = classifyInputFailure(error);
+        if (kind === "unconfirmed") {
+          // The daemon has the request and will run it when it gets there. It is not sent again,
+          // and what was typed after it follows in order.
+          commit();
+          report({ state: queue.length > 0 ? "delayed" : "unconfirmed" });
+          continue;
+        }
+        const now = Date.now();
+        failingSince ??= now;
+        if (disposed || kind === "permanent" || now - failingSince >= giveUpAfterMs) {
+          // Give up on everything queued, not only on the input that failed: what was typed
+          // after it was typed on the assumption that it went through.
+          const dropped = discardQueue(error);
+          report({ state: "failed", message: asTransportError(error).message, dropped });
+          return;
+        }
+        report({ state: "delayed" });
+        await pause(retryDelayMs(attempt));
+        attempt += 1;
+      }
+    }
+  }
+
   function drain(): Promise<void> {
     if (!running) {
-      running = (async () => {
-        try {
-          while (pending) {
-            const size = Math.min(MAX_INPUT_CHUNK, pending.length);
-            // Avoid splitting a UTF-16 surrogate pair at a chunk boundary.
-            const end = size > 0 && size < pending.length && pending.charCodeAt(size - 1) >= 0xd800 && pending.charCodeAt(size - 1) <= 0xdbff ? size - 1 : size;
-            const text = pending.slice(0, end || size);
-            pending = pending.slice(text.length);
-            await daemonCall("agent.send_input", {
-              lane_id: target.laneId,
-              window: target.window,
-              text,
-              enter: false,
-            });
-          }
-        } finally {
-          running = null;
-        }
-      })();
+      running = run().finally(() => {
+        running = null;
+      });
     }
     return running;
   }
 
+  /// Resolves once nothing is queued or in flight: everything was delivered, handed to the
+  /// daemon, or given up on.
   async function flush() {
-    while (pending || running) await drain();
+    while (queue.length > 0 || running) await drain();
   }
 
   function push(text: string) {
-    pending += text;
-    void drain().catch(reportError);
+    if (!text) return;
+    const tail = queue[queue.length - 1];
+    if (tail?.kind === "text") tail.text += text;
+    else queue.push({ kind: "text", text });
+    void drain();
   }
 
-  async function key(translated: TranslatedKey) {
-    await flush();
-    await daemonCall("agent.key", {
-      lane_id: target.laneId,
-      window: target.window,
-      key: translated.key,
-      literal: translated.literal,
+  /// Queue a named key behind everything typed before it. Resolves when the daemon has it,
+  /// rejects if it had to be given up.
+  function key(translated: TranslatedKey): Promise<void> {
+    const sent = new Promise<void>((resolve, reject) => {
+      queue.push({ kind: "key", key: translated, resolve, reject });
     });
+    void drain();
+    return sent;
   }
 
+  /// The pane is going away: what is queued gets one more try, without waiting out a backoff
+  /// and without reporting to a pane that is no longer there.
   function dispose() {
-    void flush().catch(reportError);
+    disposed = true;
+    wakeRetry?.();
   }
 
   return { push, flush, key, dispose };
