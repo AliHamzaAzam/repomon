@@ -424,11 +424,19 @@ export function withSessionKeys(lanes: Lane[]): Lane[] {
   }));
 }
 
-function byPriority(a: Lane, b: Lane): number {
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-  const urgent = Number(laneIndicator(b).urgent) - Number(laneIndicator(a).urgent);
-  if (urgent) return urgent;
-  return Date.parse(b.last_activity_at) - Date.parse(a.last_activity_at);
+/// Pinned lanes first, then lanes that need the operator, then most recent activity. Each lane's
+/// sort key is worked out once: comparing through `laneIndicator` rebuilt every lane's agent
+/// states and re-parsed its timestamp on every comparison, on every fleet update.
+export function sortByPriority(lanes: readonly Lane[]): Lane[] {
+  return lanes
+    .map((lane) => ({ lane, pinned: lane.pinned, urgent: laneIndicator(lane).urgent, at: Date.parse(lane.last_activity_at) }))
+    .sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const urgent = Number(b.urgent) - Number(a.urgent);
+      if (urgent) return urgent;
+      return b.at - a.at;
+    })
+    .map((entry) => entry.lane);
 }
 
 /// How soon an event that changes fleet data is reflected.
@@ -560,14 +568,15 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   // Every filter reads the same `agentState` the rows and chips do, so a chip can never select a
   // set the rows disagree with.
   const visibleLanes = createMemo(() =>
-    fleetLanes()
-      .filter((lane) => matchesLane(lane, query()))
-      .filter((lane) => !urgentOnly() || laneIndicator(lane).urgent)
-      .filter(
-        (lane) =>
-          !runningOnly() || lane.agent_sessions.some((agent) => agentState(agent) === "running"),
-      )
-      .sort(byPriority),
+    sortByPriority(
+      fleetLanes()
+        .filter((lane) => matchesLane(lane, query()))
+        .filter((lane) => !urgentOnly() || laneIndicator(lane).urgent)
+        .filter(
+          (lane) =>
+            !runningOnly() || lane.agent_sessions.some((agent) => agentState(agent) === "running"),
+        ),
+    ),
   );
 
   const selectedLane = createMemo(() =>
@@ -669,7 +678,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
         // The repomind home is selectable (the pinned row selects it) but never the default:
         // landing there on first sync would leave every repo group unhighlighted.
         const ordinary = selectable.filter((lane) => !isControllerLane(lane));
-        setSelectedLaneIdRaw([...ordinary].sort(byPriority)[0]?.id ?? null);
+        setSelectedLaneIdRaw(sortByPriority(ordinary)[0]?.id ?? null);
       }
     } catch (cause) {
       if (active && token === loadToken) {

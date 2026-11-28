@@ -20,6 +20,7 @@ import {
   matchesLane,
   orderRepos,
   pickFocusedUsage,
+  sortByPriority,
   sortReposByActivity,
   withSessionKeys,
   type FleetSource,
@@ -1070,5 +1071,18 @@ describe("which daemon events reload the fleet, and how soon", () => {
       expect(h.load.mock.calls.length).toBe(before + 1);
       expect(h.fleet.error()).toBeNull();
     } finally { h.end(); }
+  });
+});
+
+describe("sortByPriority", () => {
+  it("puts pinned lanes first, then lanes that need the operator, then the most recently active", () => {
+    const quietOld = lane({ id: 1, last_activity_at: "2026-07-20T00:00:00Z" });
+    const quietNew = lane({ id: 2, last_activity_at: "2026-07-22T00:00:00Z" });
+    const waiting = lane({ id: 3, last_activity_at: "2026-07-19T00:00:00Z", agent_sessions: [agent({ status: "waiting" })] });
+    const pinned = lane({ id: 4, pinned: true, last_activity_at: "2026-07-01T00:00:00Z" });
+    const input = [quietOld, quietNew, waiting, pinned];
+    expect(sortByPriority(input).map((item) => item.id)).toEqual([4, 3, 2, 1]);
+    // The caller's array is left as it was.
+    expect(input.map((item) => item.id)).toEqual([1, 2, 3, 4]);
   });
 });

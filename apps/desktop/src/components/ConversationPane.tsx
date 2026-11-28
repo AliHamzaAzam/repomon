@@ -340,7 +340,16 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     markedFirstContent = true;
     markChatLatency("first_content_visible", props.target);
   });
-  const model = () => [...transcript.rows()].reverse().find((row) => row.item.model)?.item.model;
+  // The newest row that names a model. Scanned from the end and memoised: this used to copy and
+  // reverse every loaded row each time the composer read it.
+  const model = createMemo(() => {
+    const rows = transcript.rows();
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const named = rows[i].item.model;
+      if (named) return named;
+    }
+    return undefined;
+  });
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [following, setFollowing] = createSignal(true);
