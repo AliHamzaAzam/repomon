@@ -75,6 +75,10 @@ async fn run() {
         )
         .init();
 
+    // Windows only, and a no-op elsewhere: one priority class above the agents, so a machine
+    // saturated by their builds still schedules the daemon. Children start at normal priority.
+    repomon_core::agent::windows::raise_supervisor_priority();
+
     if let Some((before, after)) = repomon_core::process::open_file_limit_change() {
         tracing::debug!(before, after, "open-file soft limit");
     }

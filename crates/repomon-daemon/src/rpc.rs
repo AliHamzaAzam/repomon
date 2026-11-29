@@ -3845,6 +3845,9 @@ pub async fn dispatch(
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
                         .await;
+                    // The agent came up under a name its identity and bridge config were not
+                    // written for. Left running it would be live but untracked.
+                    crate::reap::kill_and_forget(ctx, &window).await;
                     return Err(internal(format!(
                         "spawn allocated {window}, expected {expected_window}"
                     )));
@@ -4108,6 +4111,7 @@ pub async fn dispatch(
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
                         .await;
+                    crate::reap::kill_and_forget(ctx, &window).await;
                     return Err(internal(format!(
                         "adopt allocated {window}, expected {expected_window}"
                     )));
@@ -8723,7 +8727,7 @@ fn next_agent_window(
     backend: &dyn repomon_core::agent::backend::SessionBackend,
     lane: i64,
 ) -> Result<(String, u32), RpcError> {
-    let windows = backend.list_windows().map_err(internal)?;
+    let windows = backend.occupied_windows().map_err(internal)?;
     let next = repomon_core::TmuxRuntime::lane_windows_in(&windows, lane)
         .last()
         .and_then(|window| repomon_core::TmuxRuntime::slot_of_window(window))

@@ -168,6 +168,22 @@ pub fn schtasks_create_args(task_run: &str) -> Vec<String> {
     .collect()
 }
 
+/// The PowerShell that lifts three Task Scheduler defaults from the logon task once it is
+/// registered. `schtasks /Create` gives every task priority 7 (below-normal CPU, low I/O and
+/// memory priority, inherited by everything the daemon starts), refuses to start it on battery
+/// and stops it when the machine unplugs, and ends it after 72 hours. A daemon that supervises
+/// agents needs none of those. Run best effort: the task works without it, only worse.
+pub fn task_tuning_script() -> String {
+    format!(
+        "$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop; \
+         $t.Settings.Priority = 4; \
+         $t.Settings.DisallowStartIfOnBatteries = $false; \
+         $t.Settings.StopIfGoingOnBatteries = $false; \
+         $t.Settings.ExecutionTimeLimit = 'PT0S'; \
+         Set-ScheduledTask -InputObject $t | Out-Null"
+    )
+}
+
 /// Extract the status field ("Ready", "Running", …) from `schtasks /Query /FO CSV /NH` output:
 /// the last field of the first row (`"TaskName","Next Run Time","Status"`).
 pub fn parse_query_status(csv: &str) -> Option<String> {
@@ -420,9 +436,29 @@ mod platform {
         let args = schtasks_create_args(&run);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         schtasks(&argv)?;
+        tune_task();
         // Start it now too - parity with launchd bootstrap and `systemctl enable --now`.
         schtasks_op(TaskOp::Run)?;
         Ok(())
+    }
+
+    /// Applies [`task_tuning_script`]. A failure is logged and otherwise ignored: the task is
+    /// registered either way, and an install must not fail over a setting.
+    fn tune_task() {
+        let script = task_tuning_script();
+        match background_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => tracing::warn!(
+                "could not lift the scheduled task's default limits: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Err(error) => {
+                tracing::warn!("could not lift the scheduled task's default limits: {error}")
+            }
+        }
     }
 
     pub fn uninstall() -> Result<()> {
@@ -667,6 +703,19 @@ mod tests {
                 "/F"
             ]
         );
+    }
+
+    #[test]
+    fn task_tuning_lifts_priority_battery_and_time_limits() {
+        let script = task_tuning_script();
+        assert!(script.contains("Get-ScheduledTask -TaskName 'RepomonDaemon'"));
+        assert!(script.contains("$t.Settings.Priority = 4"));
+        assert!(script.contains("$t.Settings.DisallowStartIfOnBatteries = $false"));
+        assert!(script.contains("$t.Settings.StopIfGoingOnBatteries = $false"));
+        assert!(script.contains("$t.Settings.ExecutionTimeLimit = 'PT0S'"));
+        assert!(script.contains("Set-ScheduledTask -InputObject $t"));
+        // One line: it is passed as a single -Command argument.
+        assert!(!script.contains('\n'));
     }
 
     #[test]

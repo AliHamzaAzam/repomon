@@ -149,6 +149,14 @@ pub trait SessionBackend: Send + Sync {
     /// Window names currently live in the session. A vanished server reads as empty.
     fn list_windows(&self) -> Result<Vec<String>>;
 
+    /// Window names a new agent must not be given: the live windows, plus any the backend
+    /// knows to exist but could not confirm on this pass (a host whose pipe was busy). Slot
+    /// allocation reads this rather than the live list, so a slow agent's name is never
+    /// handed to a second one. Backends whose listing is authoritative use the default.
+    fn occupied_windows(&self) -> Result<Vec<String>> {
+        self.list_windows()
+    }
+
     /// Return a stable-enough identity for the live process in `window`, when the backend can
     /// observe one. It must change when the process is replaced, but remain stable across daemon
     /// restarts while that process survives.
