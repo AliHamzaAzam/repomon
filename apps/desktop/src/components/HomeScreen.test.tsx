@@ -1,9 +1,10 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { createRoot } from "solid-js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { AgentChoice, AgentSession, Lane, Repo } from "../bindings";
+import type { AgentChoice, AgentSession, Lane, PendingDialog, Repo } from "../bindings";
 import { createFleetStore, type FleetSource } from "../stores/fleet";
+import { resetAttentionQueueForTests } from "../stores/home";
 import HomeScreen from "./HomeScreen";
 
 const state = vi.hoisted(() => ({
@@ -13,10 +14,17 @@ const state = vi.hoisted(() => ({
   createCalls: [] as Array<{ repo_id: number; branch: string }>,
   spawnCalls: [] as Array<{ lane_id: number; agent: string; task?: string; model?: string }>,
   nextLaneId: 42,
+  // Called for every daemon method before the defaults below; returning anything but
+  // `undefined` answers the call.
+  intercept: undefined as undefined | ((method: string, params: unknown) => unknown),
+  calls: [] as Array<{ method: string; params: unknown }>,
 }));
 
 vi.mock("../ipc/rpc", () => ({
   daemonCall: (method: string, params: unknown) => {
+    state.calls.push({ method, params });
+    const intercepted = state.intercept?.(method, params);
+    if (intercepted !== undefined) return intercepted;
     if (method === "agent.detect") return Promise.resolve(state.agents);
     if (method === "lane.headline") return Promise.resolve(null);
     if (method === "repo.pull_requests") return Promise.resolve([]);
@@ -43,15 +51,31 @@ vi.mock("../ipc/rpc", () => ({
   subscribeDaemon: () => Promise.resolve(() => undefined),
 }));
 
+const boot = vi.hoisted(() => ({ openDaemonLog: vi.fn(() => Promise.resolve()) }));
+vi.mock("../ipc/boot", () => boot);
+
+beforeEach(() => {
+  // Home reads a row's dialog only from a window that is in the foreground.
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+});
+
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  resetAttentionQueueForTests();
+  boot.openDaemonLog.mockClear();
   state.agents = [
     { name: "claude-code", command: "claude", detected: true, default: true, custom: false },
   ];
   state.createCalls = [];
   state.spawnCalls = [];
   state.nextLaneId = 42;
+  state.intercept = undefined;
+  state.calls = [];
 });
+
+const calls = (method: string) => state.calls.filter((call) => call.method === method);
 
 function repo(id: number, name: string): Repo {
   return { id, path: `/code/${name}`, name, added_at: "2026-07-20T00:00:00Z", worktree_root_template: null, hidden: false, position: null, label: null, accent: null, description: null };
@@ -86,10 +110,11 @@ describe("HomeScreen compose", () => {
   it("creates a lane, spawns the chosen agent with the task, and focuses the new lane", async () => {
     const { fleet, dispose } = await mountedHomeScreen();
 
-    await screen.findByText("Start with a task. Repomon makes a lane in the repo you pick and hands it to the agent.");
+    await screen.findByText("Start with a task");
     const input = screen.getByPlaceholderText("Describe a task") as HTMLInputElement;
     fireEvent.input(input, { target: { value: "Fix flaky login test" } });
-    fireEvent.click(screen.getByRole("button", { name: "enter" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start task" })).not.toBeDisabled());
+    fireEvent.click(screen.getByRole("button", { name: "Start task" }));
 
     await waitFor(() => expect(state.spawnCalls).toHaveLength(1));
     expect(state.createCalls).toEqual([{ repo_id: 1, branch: "fix-flaky-login-test" }]);
@@ -179,4 +204,214 @@ it("moves spatially through the wide board's two columns", async () => {
   fireEvent.keyDown(rows[3],{key:"ArrowUp"}); expect(document.activeElement).toBe(rows[1]);
   fireEvent.keyDown(rows[1],{key:"ArrowLeft"}); expect(document.activeElement).toBe(rows[0]);
   fleet.stop(); dispose();
+});
+
+// --- Home states, the composer as a field, and answering from Home -----------------------------
+
+const yesNo: PendingDialog = { title: "Bash command", question: "Do you want to proceed?", body: ["bun run build"], options: [{ number: 1, text: "Yes" }, { number: 2, text: "No" }], selected: 0 };
+
+/// A lane whose agent is waiting on `dialog`. Lower ids are more recent, so they list first.
+function asking(id: number, name: string, dialog: PendingDialog): Lane {
+  const lane = ordinaryLane(id, name, "waiting");
+  lane.last_activity_at = `2026-09-10T10:${String(59 - id).padStart(2, "0")}:00Z`;
+  lane.agent_sessions[0].pending_dialog = dialog;
+  lane.agent_sessions[0].pending_prompt = dialog.question;
+  return lane;
+}
+
+type HomeProps = Omit<Parameters<typeof HomeScreen>[0], "fleet">;
+
+/// Mounts Home over a fleet that reads `lanes()` on every load, so a test can change what the
+/// daemon reports. `repos` defaults to the lanes' own repositories.
+function mountHome(lanes: () => Lane[], options: { repos?: () => Repo[]; props?: HomeProps; load?: FleetSource["load"]; waitForSync?: boolean } = {}) {
+  const source: FleetSource = {
+    load: options.load ?? (() => Promise.resolve({
+      repos: options.repos ? options.repos() : lanes().map((lane) => lane.repo),
+      lanes: lanes().map((lane) => structuredClone(lane)),
+      usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: "manual",
+    })),
+    refreshUsage: () => Promise.resolve(),
+    subscribe: () => Promise.resolve(() => undefined),
+  };
+  return createRoot(async (dispose) => {
+    const fleet = createFleetStore(source);
+    fleet.start();
+    if (options.waitForSync !== false) await waitFor(() => expect(fleet.synced()).toBe(true));
+    const view = render(() => <HomeScreen fleet={fleet} {...options.props} />);
+    return { fleet, view, end: () => { fleet.stop(); dispose(); } };
+  });
+}
+
+describe("HomeScreen before the first sync", () => {
+  it("shows placeholder strips and a disabled composer, then a calm block, and never first-run copy or an agent error", async () => {
+    vi.useFakeTimers();
+    state.intercept = (method) => (method === "agent.detect" ? Promise.reject(new Error("connect ECONNREFUSED daemon.sock")) : undefined);
+    let release!: () => void;
+    const openSettingsTab = vi.fn();
+    const { end } = await mountHome(() => [ordinaryLane(1, "repomon", "running")], {
+      waitForSync: false,
+      props: { actions: { addRepo: vi.fn(), openSettingsTab } },
+      load: () => new Promise((resolve) => {
+        release = () => resolve({ repos: [repo(1, "repomon")], lanes: [ordinaryLane(1, "repomon", "running")], usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: "manual" });
+      }),
+    });
+    try {
+      expect(screen.getByRole("status", { name: "Connecting to the daemon" })).toBeInTheDocument();
+      const input = screen.getByRole("textbox", { name: "Describe a task" });
+      expect(input).toBeDisabled();
+      expect(input).toHaveAttribute("placeholder", "Waiting for the daemon");
+      expect(screen.getByRole("button", { name: "Start task" })).toBeDisabled();
+      expect(screen.queryByText("Start with a task")).not.toBeInTheDocument();
+      expect(screen.queryByText("Add a repository to begin")).not.toBeInTheDocument();
+      expect(screen.queryByText("Can't reach the daemon yet")).not.toBeInTheDocument();
+      // Nothing is asked of a daemon that has not answered once, so nothing can fail.
+      expect(calls("agent.detect")).toHaveLength(0);
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(screen.queryByRole("status", { name: "Connecting to the daemon" })).not.toBeInTheDocument();
+      expect(screen.getByText("Can't reach the daemon yet")).toBeInTheDocument();
+      expect(screen.getByText("Your repositories and agents are untouched. Repomon keeps trying.")).toBeInTheDocument();
+      expect(screen.queryByText(/ECONNREFUSED/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Show log" }));
+      expect(boot.openDaemonLog).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "Open System settings" }));
+      expect(openSettingsTab).toHaveBeenCalledWith("system");
+
+      // The daemon answers: the board replaces the block and the agent list is asked for now.
+      state.intercept = undefined;
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.queryByText("Can't reach the daemon yet")).not.toBeInTheDocument();
+      expect(screen.getByText("Nothing needs you")).toBeInTheDocument();
+      expect(calls("agent.detect")).toHaveLength(1);
+      expect(screen.getByRole("textbox", { name: "Describe a task" })).not.toBeDisabled();
+      expect(screen.getByRole("textbox", { name: "Describe a task" })).toHaveAttribute("placeholder", "Describe a task");
+    } finally { end(); }
+  });
+
+  it("offers only the log when the shell has not handed it the settings action", async () => {
+    vi.useFakeTimers();
+    const { end } = await mountHome(() => [], { waitForSync: false, load: () => new Promise(() => {}) });
+    try {
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(screen.getByRole("button", { name: "Show log" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Open System settings" })).not.toBeInTheDocument();
+    } finally { end(); }
+  });
+});
+
+describe("HomeScreen empty fleet", () => {
+  it("says to add a repository, with the action, and explains why the composer is off", async () => {
+    const addRepo = vi.fn(() => Promise.resolve());
+    const onReplayOnboarding = vi.fn();
+    const { end } = await mountHome(() => [], { repos: () => [], props: { actions: { addRepo, openSettingsTab: vi.fn() }, onReplayOnboarding } });
+    try {
+      expect(screen.getByText("Add a repository to begin")).toBeInTheDocument();
+      expect(screen.queryByText("Start with a task")).not.toBeInTheDocument();
+      expect(screen.getByRole("textbox", { name: "Describe a task" })).toBeDisabled();
+      expect(screen.getByText("Add a repository to start a task.")).toBeInTheDocument();
+      expect(screen.getByRole("combobox", { name: "Repository" })).toBeDisabled();
+      // No rail of zeros beside the block.
+      expect(screen.queryByRole("complementary", { name: "Fleet context" })).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Add repository" }));
+      expect(addRepo).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "Replay setup" }));
+      expect(onReplayOnboarding).toHaveBeenCalledTimes(1);
+    } finally { end(); }
+  });
+});
+
+describe("HomeScreen composer", () => {
+  it("says what is being created while a task starts, and locks the field", async () => {
+    state.agents = [{ name: "pilot", command: "pilot", detected: true, default: true, custom: true }];
+    let finishCreate!: (lane: Lane) => void;
+    let finishSpawn!: (result: unknown) => void;
+    state.intercept = (method) => {
+      if (method === "lane.create") return new Promise((resolve) => { finishCreate = resolve as (lane: Lane) => void; });
+      if (method === "agent.spawn") return new Promise((resolve) => { finishSpawn = resolve; });
+      return undefined;
+    };
+    const { fleet, end } = await mountHome(() => [], { repos: () => [repo(1, "repomon")] });
+    try {
+      const input = screen.getByRole("textbox", { name: "Describe a task" }) as HTMLInputElement;
+      fireEvent.input(input, { target: { value: "Fix flaky login test" } });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Start task" })).not.toBeDisabled());
+      fireEvent.click(screen.getByRole("button", { name: "Start task" }));
+      expect(await screen.findByText("Creating lane fix-flaky-login-test in repomon, then starting pilot.")).toBeInTheDocument();
+      expect(input).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Starting task" })).toBeDisabled();
+      expect(screen.getByRole("combobox", { name: "Repository" })).toBeDisabled();
+
+      const made = ordinaryLane(42, "repomon");
+      made.repo = repo(1, "repomon");
+      finishCreate(made);
+      expect(await screen.findByText("Lane fix-flaky-login-test is ready. Starting pilot.")).toBeInTheDocument();
+      expect(input).toBeDisabled();
+      finishSpawn({ lane_id: 42, window: "w", spawn_warnings: [] });
+      await waitFor(() => expect(fleet.selectedLaneId()).toBe(42));
+      expect(screen.queryByText(/Starting pilot/)).not.toBeInTheDocument();
+    } finally { end(); }
+  });
+
+  it("reports a failed start in plain words with the raw text beneath, and keeps the task", async () => {
+    state.intercept = (method) => (method === "lane.create" ? Promise.reject(new Error("fatal: 'fix-flaky-login-test' is already checked out")) : undefined);
+    const { view, end } = await mountHome(() => [], { repos: () => [repo(1, "repomon")] });
+    try {
+      const input = screen.getByRole("textbox", { name: "Describe a task" }) as HTMLInputElement;
+      fireEvent.input(input, { target: { value: "Fix flaky login test" } });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Start task" })).not.toBeDisabled());
+      fireEvent.click(screen.getByRole("button", { name: "Start task" }));
+      const alert = await screen.findByRole("alert");
+      expect(within(alert).getByText("Couldn't create the lane")).toHaveClass("home-problem-title");
+      expect(view.container.querySelector(".home-problem-detail")).toHaveTextContent("fatal: 'fix-flaky-login-test' is already checked out");
+      expect(input.value).toBe("Fix flaky login test");
+      expect(input).not.toBeDisabled();
+    } finally { end(); }
+  });
+
+  it("asks for the agent list again on request when it could not be loaded", async () => {
+    let fail = true;
+    state.intercept = (method) => (method === "agent.detect" && fail ? Promise.reject(new Error("request 'agent.detect' timed out")) : undefined);
+    const { end } = await mountHome(() => [], { repos: () => [repo(1, "repomon")] });
+    try {
+      const alert = await screen.findByRole("alert");
+      expect(within(alert).getByText("Couldn't load the agent list")).toBeInTheDocument();
+      expect(within(alert).getByText("request 'agent.detect' timed out")).toHaveClass("home-problem-detail");
+      fail = false;
+      fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+      await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+      expect(calls("agent.detect")).toHaveLength(2);
+    } finally { end(); }
+  });
+});
+
+describe("HomeScreen sections and counts", () => {
+  it("heads each section with its count and words a single lane in the singular", async () => {
+    const { end } = await mountHome(() => [ordinaryLane(1, "repomon", "idle")]);
+    try {
+      expect(screen.getByRole("heading", { name: "Nothing needs you" })).toBeInTheDocument();
+      expect(screen.getByText("1 lane")).toBeInTheDocument();
+      expect(screen.queryByText("1 lanes")).not.toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "Recent lanes 1" })).toBeInTheDocument();
+      expect(screen.getByRole("complementary", { name: "Fleet context" })).toHaveTextContent("1 lane · 0 with changes");
+    } finally { end(); }
+  });
+
+  it("puts state and age on an attention row's first line and the question on its second", async () => {
+    const lanes = { current: [asking(1, "repomon", { ...yesNo, options: [] })] };
+    const { view, end } = await mountHome(() => lanes.current);
+    try {
+      expect(screen.getByRole("heading", { name: "Needs you 1" })).toBeInTheDocument();
+      const row = screen.getByRole("button", { name: "repomon: main, Decision" });
+      const strip = row.closest(".home-attention") as HTMLElement;
+      expect(strip.querySelector(".home-meta")).toHaveTextContent("Decision");
+      expect(strip.querySelector(".home-meta .home-age")).toBeInTheDocument();
+      expect(strip.querySelector(".home-question")).toHaveTextContent('"Do you want to proceed?"');
+      // The old lower-case marker is gone; the state word is sentence case.
+      expect(view.container.textContent).not.toContain("needs you");
+      expect(row).toHaveAccessibleDescription(/Do you want to proceed/);
+    } finally { end(); }
+  });
 });

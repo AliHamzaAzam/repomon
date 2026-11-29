@@ -712,9 +712,100 @@ summary:focus-visible,
    dragged to. */
 /* Home strip board: repo and branch stay together when headlines are absent. */
 .home-board {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   min-width: 0;
 }
+
+/* The task field. The container carries the border and the focus state, as the Chat composer's
+   does, and the input inside it draws no ring of its own. Its controls wrap under the input
+   when the pane is too narrow to hold them beside it. */
+.home-compose { flex: none; padding: 16px 24px 0; }
+.home-compose-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 6px 6px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  transition: border-color var(--motion-tap) var(--ease-tap);
+}
+.home-compose-field:focus-within { border-color: var(--signal); }
+.home-compose-field.is-disabled { background: transparent; }
+.home-compose-mark { display: flex; flex: none; color: var(--signal); }
+.home-compose-field.is-disabled .home-compose-mark { color: var(--muted); }
+.home-compose-input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 14px;
+  caret-color: var(--signal);
+}
+.home-compose-input::placeholder { color: var(--muted); }
+.home-compose-input:disabled { cursor: not-allowed; }
+.home-compose .home-compose-field .home-compose-input:focus-visible { outline: none; }
+.home-compose-controls { display: flex; flex: none; align-items: center; gap: 2px; min-width: 0; margin-left: auto; }
+.home-compose-kbd {
+  margin: 0 6px 0 8px;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  background: var(--raised);
+  color: var(--muted);
+  font: 10px var(--font-mono);
+}
+.home-compose-send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  background: var(--signal);
+  color: var(--background);
+}
+.home-compose-send:hover:not(:disabled) { opacity: 0.85; }
+.home-compose-send:disabled { opacity: 0.45; cursor: not-allowed; }
+/* Always in the layout, so the line that says what is being created does not move the board. */
+.home-compose-note { min-height: 18px; margin: 4px 2px 0; color: var(--muted); font-size: 11px; line-height: 18px; }
+
+/* A failure in Home's own words, then the exact text it failed with in the metadata face. */
+.home-problem { padding: 8px 24px 10px; border-bottom: 1px solid var(--line); }
+.home-compose .home-problem { padding: 2px 2px 8px; border-bottom: 0; }
+/* A problem takes the note's reserved line instead of sitting under an empty one. */
+.home-compose.has-problem .home-compose-note { min-height: 0; }
+.home-problem-title { margin: 0; color: var(--fault); font-size: 12px; font-weight: 500; }
+.home-problem-hint { margin: 2px 0 0; font-size: 12px; }
+.home-problem-detail { margin: 2px 0 0; color: var(--muted); font: 10px/1.5 var(--font-mono); overflow-wrap: anywhere; user-select: text; }
+.home-problem-action {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  margin-top: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  font-size: 11px;
+  font-weight: 500;
+}
+.home-problem-action:hover { background: var(--raised); }
+
+/* Section headers share the context rail's heading voice: a sentence-case title and a count. */
+.home-section-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 24px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.home-section-head h2 { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.home-section-head h2 > span { color: var(--muted); font: 400 11px var(--font-mono); }
+
 .home-strip {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr) 96px 40px;
@@ -727,7 +818,8 @@ summary:focus-visible,
 }
 .home-strip:hover, .home-strip:focus-visible { background: var(--raised); }
 .home-strip:active { background: var(--surface); }
-.home-strip.is-urgent { padding-block: 14px; row-gap: 6px; }
+/* Rows run edge to edge, so the ring sits inside them where the pane cannot clip it. */
+.home-strips .home-strip:focus-visible { outline-offset: -2px; }
 .home-state-mark { display: flex; align-items: center; justify-content: center; }
 .home-identity { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
 .home-repo {
@@ -743,21 +835,72 @@ summary:focus-visible,
 .home-title svg { flex-shrink: 0; }
 .home-state { font-size: 11px; text-align: right; white-space: nowrap; }
 .home-age { display: flex; justify-content: flex-end; font: 11px var(--font-mono); color: var(--muted); }
+
+/* An attention row. State and age close the first line, as they do on every row; the second
+   line holds what the agent asked. The row is still one control: its button stretches over the
+   whole strip. */
+.home-attention {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  gap: 6px 12px;
+  min-height: 0;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--line);
+}
+.home-attention:hover { background: var(--raised); }
+.home-attention-open { min-width: 0; text-align: left; }
+.home-attention-open::after { content: ""; position: absolute; inset: 0; }
+.home-attention .home-attention-open:focus-visible { outline: none; }
+.home-attention .home-attention-open:focus-visible::after { outline: 2px solid var(--signal); outline-offset: -2px; }
+.home-meta { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.home-meta .home-age { min-width: 40px; }
 .home-question {
-  grid-column: 2 / -1;
+  grid-column: 2;
   display: flex;
-  gap: 12px;
+  align-items: baseline;
+  gap: 10px;
   min-width: 0;
   color: var(--muted);
   font: 12px var(--font-mono);
 }
-.home-needs-you { margin-left: auto; flex-shrink: 0; color: var(--attention); font: 11px var(--font-sans); }
-.home-quiet { display: flex; align-items: center; gap: 12px; padding: 18px 24px; font-size: 13px; }
-.home-quiet svg { color: var(--muted); }
+.home-answer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: 500 11px var(--font-sans);
+  white-space: nowrap;
+}
+/* The row itself opens the lane. This is that action made visible, not a second control. */
+.home-answer-open { grid-column: 3; justify-self: end; }
+
+/* Zero urgency: the quiet summary takes the attention header's place. */
+.home-quiet { padding: 18px 24px; font-size: 13px; }
+.home-quiet > svg { flex: none; color: var(--muted); }
+.home-section-head.home-quiet h2 { font-size: 13px; font-weight: 400; }
 .home-quiet-detail { color: var(--muted); font-size: 12px; }
-.home-attention-rule { height: 8px; border-top: 1px solid var(--muted); border-bottom: 1px solid var(--line); background: var(--raised); }
+.home-attention-rule { height: 6px; border-bottom: 1px solid var(--line); background: var(--raised); }
+
+/* Before the first sync: placeholder strips with the geometry of the real ones. */
+.home-skeleton-strip { display: flex; align-items: center; gap: 24px; height: 41px; padding: 0 24px 0 54px; border-bottom: 1px solid var(--line); }
+.home-skeleton-bar { height: 10px; border-radius: 0.25rem; background: var(--raised); animation: home-skeleton-pulse 1.4s ease-in-out infinite; }
+@keyframes home-skeleton-pulse { 50% { opacity: 0.5; } }
+/* A state with nothing to list fills the board and centres its one block. */
+.home-blank { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px 24px 12vh; }
 @media (max-width: 1100px) {
   .home-strip { grid-template-columns: 18px minmax(0, 1fr) 80px 32px; column-gap: 10px; padding-inline: 20px; }
+  .home-compose, .home-section-head, .home-attention, .home-problem { padding-inline: 20px; }
+  .home-attention { column-gap: 10px; }
+  .home-meta { gap: 10px; }
+  .home-meta .home-age { min-width: 32px; }
+  .home-skeleton-strip { padding-inline: 48px 20px; }
   .home-repo { flex-basis: 112px; }
   .home-title { font-size: 13px; }
   .home-identity { gap: 10px; }
@@ -1136,7 +1279,7 @@ summary:focus-visible,
 /* A wide workspace earns a second lane column and real repository context. Pane-based
    queries preserve the compact layout when an editor or another terminal is beside it. */
 .home-screen { container-type: inline-size; }
-.home-layout { min-height: 100%; }
+.home-layout { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 100%; }
 .context-rail { padding: 28px 24px; background: var(--surface); border-left: 1px solid var(--line); min-width: 0; font-size: 13px; }
 .context-rail section + section { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
 .context-rail h2 { display: flex; align-items: baseline; gap: 8px; font-size: 12px; font-weight: 600; margin: 0 0 16px; }
@@ -1164,16 +1307,21 @@ summary:focus-visible,
 .context-pr { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 10px 0; text-align: left; line-height: 1.6; font-size: 12px; border-bottom: 1px solid var(--line); }
 .context-pr svg { flex-shrink: 0; }
 .home-context { display: none; }
-@container (min-width: 1200px) {
-  .home-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; }
-  .home-context { display: block; }
-  .home-inline-prs { display: none; }
+/* Two lane columns arrive before the rail does: a pane this wide has room for them, and one
+   column would leave most of each row empty. */
+@container (min-width: 960px) {
   .home-lane-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .home-lane-grid .home-strip { grid-template-columns: 16px minmax(0, 1fr) 80px 28px; padding: 12px 20px; gap: 10px; }
+  .home-lane-grid .home-strip { grid-template-columns: 18px minmax(0, 1fr) 80px 28px; padding: 12px 24px; gap: 12px; }
   .home-lane-grid .home-strip:nth-child(odd) { border-right: 1px solid var(--line); }
   .home-lane-grid .home-identity { display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
   .home-lane-grid .home-repo { flex: auto; font-size: 13px; }
   .home-lane-grid .home-title { font-size: 12px; }
+}
+@container (min-width: 1200px) {
+  .home-layout { grid-template-columns: minmax(0, 1fr) 320px; }
+  .home-layout.is-bare { grid-template-columns: minmax(0, 1fr); }
+  .home-context { display: block; }
+  .home-inline-prs { display: none; }
 }
 
 /* ---------------------------------------------------------------------------------------------
