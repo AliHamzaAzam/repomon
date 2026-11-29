@@ -1306,14 +1306,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_stall_nudge_is_journaled_and_consumes_one_watchdog_attempt() {
-        let backend = Arc::new(ScriptedBackend::new(vec![
-            String::new(),
-            "› Ask Codex to do anything".to_string(),
-            "› please continue".to_string(),
-            "› please continue".to_string(),
-            "› please continue".to_string(),
-        ]));
+    async fn unverified_stall_nudge_is_journaled_and_consumes_one_watchdog_attempt() {
+        // The composer keeps showing the nudge for every look the injector takes.
+        let mut panes = vec![String::new(), "› Ask Codex to do anything".to_string()];
+        panes.extend(std::iter::repeat_n("› please continue".to_string(), 12));
+        let backend = Arc::new(ScriptedBackend::new(panes));
         let ctx = make_ctx(backend.clone());
 
         ctx.store
@@ -1345,12 +1342,14 @@ mod tests {
         let sched = scheds.get("win-lane-1").expect("attempt recorded");
         assert_eq!(sched.nudges_sent, 1);
         assert!(!sched.escalated);
-        assert_eq!(backend.sent_keys.lock().unwrap().len(), 2);
+        // The nudge was typed and entered; the composer never showed it leaving. One extra
+        // Enter, not one per look, and the row says what happened rather than "failed".
+        assert_eq!(backend.sent_keys.lock().unwrap().len(), 1);
 
         let log = ctx.store.supervision_log(Some(1), 10, None).await.unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].trigger, "stall");
-        assert_eq!(log[0].outcome, "failed");
+        assert_eq!(log[0].outcome, "unverified");
         assert!(
             log[0]
                 .reason
