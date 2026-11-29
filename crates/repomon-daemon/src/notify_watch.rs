@@ -437,9 +437,13 @@ async fn check_orchestrator_attention(
         .await
         .ok()
         .and_then(|r| r.ok());
-        let dialog = pane
-            .as_deref()
-            .and_then(agent::prompt::detect_pending_prompt);
+        // A capture that failed is not a pane without a dialog. Reading it as one would drop a
+        // pending question for this tick and announce it again, popup and push included, when
+        // the next capture succeeds. Leave the attention as it stands and look again next tick.
+        let Some(pane) = pane else {
+            return;
+        };
+        let dialog = agent::prompt::detect_pending_prompt(&pane);
 
         *scan_transcript = !*scan_transcript;
         if has_transcript && dialog.is_none() && *scan_transcript {

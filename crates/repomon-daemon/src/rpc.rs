@@ -3651,16 +3651,20 @@ pub async fn dispatch(
                 let max = ctx.config.read().await.repomind.max_controllers;
                 let backend = ctx.backend.clone();
                 let lane = p.lane_id;
+                // A listing that failed is not zero controllers. Counting it as zero would wave
+                // a spawn past the cap exactly when the machine is too busy to answer.
                 let running = tokio::task::spawn_blocking(move || {
-                    backend
-                        .list_windows()
-                        .map(|windows| {
-                            repomon_core::TmuxRuntime::lane_windows_in(&windows, lane).len()
-                        })
-                        .unwrap_or(0)
+                    backend.list_windows().map(|windows| {
+                        repomon_core::TmuxRuntime::lane_windows_in(&windows, lane).len()
+                    })
                 })
                 .await
-                .map_err(internal)?;
+                .map_err(internal)?
+                .map_err(|error| {
+                    internal(format!(
+                        "cannot count running controllers, so the cap cannot be checked: {error}"
+                    ))
+                })?;
                 if let Some(refusal) = controller_cap_refusal(running, max) {
                     return Err(RpcError::invalid_params(refusal));
                 }
@@ -3798,10 +3802,35 @@ pub async fn dispatch(
                     let warnings = match result {
                         Ok(warnings) => warnings,
                         Err(error) => {
-                            if let Err(cleanup) = tmux.kill_named(&window) {
-                                tracing::warn!(%window, %cleanup, "failed launch cleanup failed");
+                            // The launch check failed, which on a starved machine may only mean
+                            // a probe timed out. Ask once more, and tear the window down (and,
+                            // below, revoke its identity) only when it is confirmed dead.
+                            let recheck = tmux.window_is_alive(&window);
+                            match after_failed_launch_check(&recheck) {
+                                FailedLaunch::TearDown => {
+                                    if let Err(cleanup) = tmux.kill_named(&window) {
+                                        tracing::warn!(%window, %cleanup, "failed launch cleanup failed");
+                                    }
+                                    return Err(error);
+                                }
+                                FailedLaunch::Keep => {
+                                    // The check may have stopped before releasing the
+                                    // startup-only output retention. Left on, the window would
+                                    // outlive its agent and keep reading as a live one.
+                                    if let Err(release) = tmux.finish_launch(&window) {
+                                        tracing::warn!(%window, %release, "could not release launch retention");
+                                    }
+                                    tracing::warn!(
+                                        %window,
+                                        %error,
+                                        recheck = ?recheck.as_ref().map_err(ToString::to_string),
+                                        "launch check failed but the window is not confirmed dead; keeping it"
+                                    );
+                                    vec![format!(
+                                        "Agent started, but its launch could not be verified: {error} Inspect the agent before relying on it."
+                                    )]
+                                }
                             }
-                            return Err(error);
                         }
                     };
                     Ok((window, warnings))
@@ -4483,12 +4512,13 @@ pub async fn dispatch(
                 .revoke_mcp_identity_for_window(window.clone())
                 .await;
             let tmux = ctx.backend.clone();
-            let remaining = tokio::task::spawn_blocking(move || {
-                tmux.windows_for(lane).unwrap_or_default().len()
-            })
-            .await
-            .unwrap_or(0);
-            if remaining == 0 {
+            // Only a listing that succeeded and shows no window left clears the lane's recorded
+            // window. A failed listing says nothing, and the record is durable.
+            let remaining = tokio::task::spawn_blocking(move || tmux.windows_for(lane))
+                .await
+                .ok()
+                .and_then(|listed| listed.ok());
+            if remaining.is_some_and(|windows| windows.is_empty()) {
                 let _ = ctx.store.set_lane_tmux_window(p.lane_id, None).await;
             }
             ctx.broadcast(
@@ -4514,11 +4544,14 @@ pub async fn dispatch(
             // Restore client-follow before a real terminal attaches; the mediated TUI returns the
             // window to manual sizing on return.
             let w = window.clone();
+            // A listing that failed is an error, not "unavailable": a client told the window is
+            // gone drops the pane of an agent that is still running.
             let available = tokio::task::spawn_blocking(move || {
                 let _ = tmux.follow_client_named(&w);
                 tmux.has_named(&w)
             })
             .await
+            .map_err(internal)?
             .map_err(internal)?;
             let target = ctx.backend.exact_target_named(&window);
             let attach = attach_json(&*ctx.backend, &target);
@@ -4627,11 +4660,13 @@ pub async fn dispatch(
             let path = ctx.lanes.focus(p.lane_id).await.map_err(internal)?;
             let prefix = format!("term-{}-", p.lane_id);
             let tmux = ctx.backend.clone();
-            // Next free sequence for this lane's terminals.
+            // Next free sequence for this lane's terminals. A listing that failed must fail the
+            // open: numbering from an empty list restarts at 1 and collides with a live shell.
             let existing = {
                 let t = tmux.clone();
-                tokio::task::spawn_blocking(move || t.list_windows().unwrap_or_default())
+                tokio::task::spawn_blocking(move || t.list_windows())
                     .await
+                    .map_err(internal)?
                     .map_err(internal)?
             };
             let next = existing
@@ -4659,8 +4694,11 @@ pub async fn dispatch(
             let p: LaneId = parse(params)?;
             let prefix = format!("term-{}-", p.lane_id);
             let tmux = ctx.backend.clone();
-            let wins = tokio::task::spawn_blocking(move || tmux.list_windows().unwrap_or_default())
+            // An error, never an empty list: a client that is told there are no terminals
+            // unmounts every shell pane it has open.
+            let wins = tokio::task::spawn_blocking(move || tmux.list_windows())
                 .await
+                .map_err(internal)?
                 .map_err(internal)?;
             let mut terms: Vec<String> = wins
                 .into_iter()
@@ -4673,8 +4711,10 @@ pub async fn dispatch(
             // Every lane's open plain terminals - what the Grid tiles. Fleet-wide (unlike
             // `terminal.list`) so one call covers every visible lane.
             let tmux = ctx.backend.clone();
-            let wins = tokio::task::spawn_blocking(move || tmux.list_windows().unwrap_or_default())
+            // As in `terminal.list`: a failed listing is an error, not "no terminals".
+            let wins = tokio::task::spawn_blocking(move || tmux.list_windows())
                 .await
+                .map_err(internal)?
                 .map_err(internal)?;
             let mut terms: Vec<Value> = wins
                 .into_iter()
@@ -4705,6 +4745,7 @@ pub async fn dispatch(
             let id = p.id.clone();
             let available = tokio::task::spawn_blocking(move || tmux.has_named(&id))
                 .await
+                .map_err(internal)?
                 .map_err(internal)?;
             let target = ctx.backend.target_named(&p.id);
             let attach = attach_json(&*ctx.backend, &target);
@@ -5234,8 +5275,11 @@ pub async fn dispatch(
             for candidate in adopt_candidates {
                 let tmux = ctx.backend.clone();
                 let probe = candidate.clone();
+                // Not knowing is a reason to stop, not to start: a second controller beside one
+                // that survived is worse than a start that has to be asked for again.
                 let exists = tokio::task::spawn_blocking(move || tmux.has_named(&probe))
                     .await
+                    .map_err(internal)?
                     .map_err(internal)?;
                 if exists {
                     adopted = Some(candidate);
@@ -5622,6 +5666,7 @@ pub async fn dispatch(
                 tmux.has_named(&probe)
             })
             .await
+            .map_err(internal)?
             .map_err(internal)?;
             let target = ctx.backend.exact_target_named(&window);
             let attach = attach_json(&*ctx.backend, &target);
@@ -5933,6 +5978,34 @@ const RECENTLY_ACTIVE_SECS: i64 = 60;
 /// Coalesce burst requests for 500 ms while allowing ordinary client polls to see a fresh overlay.
 const OVERLAY_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// What one pane capture says about its agent: a pending dialog, running subagents, the spinner
+/// phrase, and a quota wall.
+type Sniff = (
+    Option<agent::prompt::PendingDialog>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The reading to fall back on while a window's sniff is being refreshed. An entry past its TTL
+/// is not fresh, but it beats nothing when the refresh fails; an entry taken under a different
+/// transcript status is not evidence about this one at all (see `sniff_cache_status_matches`).
+fn last_known_sniff(entry: Option<&crate::PromptCacheEntry>, status: AgentStatus) -> Sniff {
+    match entry {
+        Some((_, cached_status, dialog, subagent, spinner, quota))
+            if sniff_cache_status_matches(*cached_status, status) =>
+        {
+            (
+                dialog.clone(),
+                subagent.clone(),
+                spinner.clone(),
+                quota.clone(),
+            )
+        }
+        _ => (None, None, None, None),
+    }
+}
+
 /// A pane sniff captured for one transcript-derived status must not be reused after the base
 /// status changes. A direct `agent.prompt`/`agent.answer` capture has no base status and remains
 /// usable for all statuses; overlay captures record `Some(status)` and require an exact match.
@@ -6056,15 +6129,9 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // successful empty result still clears them.
     let mut window_starts = HashMap::new();
     let fresh: Result<Vec<agent::WindowMeta>, String> =
-        match tokio::task::spawn_blocking(move || {
-            let windows = tmux.list_windows_meta()?;
-            let starts = windows
-                .iter()
-                .filter_map(|w| tmux.window_started_at(&w.name).map(|at| (w.wid, at)))
-                .collect();
-            Ok::<_, repomon_core::Error>((windows, starts))
-        })
-        .await
+        // One probe for the windows and their start times. Asking per window forked tmux once or
+        // twice for every agent on every overlay refresh.
+        match tokio::task::spawn_blocking(move || tmux.list_windows_meta_with_starts()).await
         {
             Ok(Ok((w, starts))) => {
                 window_starts = starts;
@@ -6467,12 +6534,10 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
         // Use a shorter sniff TTL for running sessions because a new permission dialog may not
         // appear in the transcript.
         const RUNNING_SNIFF_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
-        type Sniff = (
-            Option<agent::prompt::PendingDialog>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
+        // How long a reading stays available as the fallback for a capture that fails. It is
+        // never served as fresh past its TTL; it only stops one failed capture from erasing a
+        // dialog or a spinner and making a working agent read as idle.
+        const SNIFF_LAST_KNOWN: std::time::Duration = std::time::Duration::from_secs(30);
         let mut sniffs: Vec<Sniff> = Vec::with_capacity(candidates.len());
         let mut misses: Vec<usize> = Vec::new();
         {
@@ -6490,8 +6555,10 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
                     {
                         sniffs.push((p.clone(), sub.clone(), spin.clone(), quota.clone()))
                     }
-                    _ => {
-                        sniffs.push((None, None, None, None));
+                    stale => {
+                        // Refresh it below. Until that succeeds, the slot holds the last
+                        // reading for this same status rather than nothing.
+                        sniffs.push(last_known_sniff(stale, *status));
                         misses.push(idx);
                     }
                 }
@@ -6512,23 +6579,37 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
                 Option<String>,
                 Option<u64>,
             );
-            let fresh: Vec<FreshSniff> = tokio::task::spawn_blocking(move || {
+            // `None` is a capture that failed: no reading, which is not the same as a pane with
+            // nothing in it.
+            let fresh: Vec<Option<FreshSniff>> = tokio::task::spawn_blocking(move || {
+                let mut wedged = false;
                 miss_windows
                     .iter()
-                    .map(|w| match tmux.capture_named(w, CaptureOpts::last(45)) {
-                        Ok(pane) => {
-                            use std::hash::{Hash, Hasher};
-                            let mut h = std::collections::hash_map::DefaultHasher::new();
-                            pane.hash(&mut h);
-                            (
-                                agent::prompt::detect_dialog(&pane),
-                                agent::prompt::detect_subagent_running(&pane),
-                                agent::prompt::detect_active_spinner(&pane),
-                                agent::prompt::detect_quota_exhausted(&pane),
-                                Some(h.finish()),
-                            )
+                    .map(|w| {
+                        // Once one capture has run out its deadline the server is not answering;
+                        // waiting the same deadline again for every other pane would hold this
+                        // overlay for minutes.
+                        if wedged {
+                            return None;
                         }
-                        Err(_) => (None, None, None, None, None),
+                        match tmux.capture_named(w, CaptureOpts::last(45)) {
+                            Ok(pane) => {
+                                use std::hash::{Hash, Hasher};
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                pane.hash(&mut h);
+                                Some((
+                                    agent::prompt::detect_dialog(&pane),
+                                    agent::prompt::detect_subagent_running(&pane),
+                                    agent::prompt::detect_active_spinner(&pane),
+                                    agent::prompt::detect_quota_exhausted(&pane),
+                                    Some(h.finish()),
+                                ))
+                            }
+                            Err(error) => {
+                                wedged = matches!(error, repomon_core::Error::Timeout(_));
+                                None
+                            }
+                        }
                     })
                     .collect::<Vec<_>>()
             })
@@ -6537,7 +6618,12 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
             let now_utc = chrono::Utc::now();
             let mut cache = ctx.prompt_cache.lock().await;
             let mut seen = ctx.pane_seen.lock().await;
-            for (&i, (p, sub, spin, quota, hash)) in misses.iter().zip(fresh) {
+            for (&i, fresh) in misses.iter().zip(fresh) {
+                // A failed capture leaves both the slot's last reading and the cache entry (with
+                // its age) as they were, so the next overlay tries again.
+                let Some((p, sub, spin, quota, hash)) = fresh else {
+                    continue;
+                };
                 let window = &candidates[i].2;
                 cache.insert(
                     window.clone(),
@@ -6569,7 +6655,7 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
                 windows.iter().map(|w| w.name.as_str()).collect();
             let mut cache = ctx.prompt_cache.lock().await;
             cache.retain(|w, (t, _, _, _, _, _)| {
-                live.contains(w.as_str()) && t.elapsed() < SNIFF_TTL
+                live.contains(w.as_str()) && t.elapsed() < SNIFF_LAST_KNOWN
             });
             let mut seen = ctx.pane_seen.lock().await;
             seen.retain(|w, _| live.contains(w.as_str()));
@@ -7867,13 +7953,19 @@ fn reuse_per_path_on_failure<T: Clone>(
 /// session records remain live after a CLI exits but leaves durable state behind.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
+    use repomon_core::process::{PROBE_DEADLINE, output_with_deadline};
     use std::process::Command;
     // Use untruncated `ps` executable paths because kernel process names can differ from executable
-    // basenames.
-    let ps = Command::new("ps")
-        .args(["-axww", "-o", "pid=,comm="])
-        .output()
-        .ok()?;
+    // basenames. Bounded, and a `ps` that failed is no answer at all: reading its empty output as
+    // "no agent processes" would truncate every lane's sessions.
+    let ps = output_with_deadline(
+        Command::new("ps").args(["-axww", "-o", "pid=,comm="]),
+        PROBE_DEADLINE,
+    )
+    .ok()?;
+    if !ps.status.success() {
+        return None;
+    }
     let pids: Vec<String> = std::str::from_utf8(&ps.stdout)
         .ok()?
         .lines()
@@ -7892,11 +7984,13 @@ fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
         return Some(counts);
     }
     // One lsof call listing just each process's cwd (one `n<path>` line per process).
-    let lsof = Command::new("lsof")
-        .args(["-a", "-d", "cwd", "-Fn", "-p"])
-        .arg(pids.join(","))
-        .output()
-        .ok()?;
+    let lsof = output_with_deadline(
+        Command::new("lsof")
+            .args(["-a", "-d", "cwd", "-Fn", "-p"])
+            .arg(pids.join(",")),
+        PROBE_DEADLINE,
+    )
+    .ok()?;
     for line in std::str::from_utf8(&lsof.stdout).unwrap_or("").lines() {
         if let Some(name) = line.strip_prefix('n') {
             let p = PathBuf::from(name);
@@ -8264,6 +8358,31 @@ pub(crate) fn pick_orchestrator_transcript(
     pick_orchestrator_transcript_in(&config::home(), session_id)
 }
 
+/// What to do with a freshly spawned window whose launch check returned an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedLaunch {
+    /// A second probe confirms the process exited: kill the window and revoke its identity.
+    TearDown,
+    /// Alive, or not known to be dead: leave the agent running and report a warning.
+    Keep,
+}
+
+/// Killing a window and revoking its identity are not undoable, so they need a positive answer.
+/// `Err` is a probe that could not run or timed out; it must never be read as death.
+fn after_failed_launch_check(recheck: &repomon_core::Result<bool>) -> FailedLaunch {
+    match recheck {
+        Ok(false) => FailedLaunch::TearDown,
+        Ok(true) | Err(_) => FailedLaunch::Keep,
+    }
+}
+
+/// Whether the tracked orchestrator session is kept after a window probe. Only a listing that
+/// succeeded and does not contain the window ends it. A probe that failed or timed out (this runs
+/// every two seconds, so on a starved machine some will) is not evidence that it stopped.
+fn orchestrator_survives(probe: &Result<bool, String>) -> bool {
+    !matches!(probe, Ok(false))
+}
+
 /// Clear a vanished orchestrator window and broadcast its stopped status, returning whether a
 /// session remains tracked.
 pub(crate) async fn reconcile_orchestrator(ctx: &Ctx) -> bool {
@@ -8272,11 +8391,11 @@ pub(crate) async fn reconcile_orchestrator(ctx: &Ctx) -> bool {
         None => return false,
     };
     let tmux = ctx.backend.clone();
-    // On a probe failure keep the session: don't declare it dead on a transient tmux hiccup.
-    let alive = tokio::task::spawn_blocking(move || tmux.has_named(&window))
+    let probe = tokio::task::spawn_blocking(move || tmux.has_named(&window))
         .await
-        .unwrap_or(true);
-    if alive {
+        .map_err(|error| error.to_string())
+        .and_then(|listed| listed.map_err(|error| error.to_string()));
+    if orchestrator_survives(&probe) {
         return true;
     }
     *ctx.orchestrator.lock().await = None;
@@ -12474,6 +12593,68 @@ mod tests {
         assert_eq!(stall_since(RateLimited, false, false, Some(old), now), None);
 
         assert_eq!(stall_since(Running, false, false, None, now), None);
+    }
+
+    #[test]
+    fn a_failed_capture_falls_back_to_the_last_reading_for_the_same_status_only() {
+        use repomon_core::model::AgentStatus::*;
+        let taken_long_ago = std::time::Instant::now();
+        let entry = |status| -> crate::PromptCacheEntry {
+            (
+                taken_long_ago,
+                status,
+                None,
+                Some("2 subagents".into()),
+                Some("Thinking".into()),
+                None,
+            )
+        };
+        let reading = (
+            None,
+            Some("2 subagents".to_string()),
+            Some("Thinking".to_string()),
+            None,
+        );
+        // Age is not this function's business: the caller already decided the entry needs a
+        // refresh, and this is only what shows if that refresh fails.
+        assert_eq!(
+            last_known_sniff(Some(&entry(Some(Running))), Running),
+            reading
+        );
+        assert_eq!(last_known_sniff(Some(&entry(None)), Waiting), reading);
+        // Evidence from another turn state is not evidence, and no entry is no evidence.
+        assert_eq!(
+            last_known_sniff(Some(&entry(Some(Waiting))), Running),
+            (None, None, None, None)
+        );
+        assert_eq!(last_known_sniff(None, Running), (None, None, None, None));
+    }
+
+    #[test]
+    fn an_unanswered_probe_never_ends_a_session_or_tears_a_window_down() {
+        // Only a listing that succeeded and lacks the window ends the orchestrator session.
+        assert!(orchestrator_survives(&Ok(true)));
+        assert!(orchestrator_survives(&Err(
+            "timed out: tmux list-windows".into()
+        )));
+        assert!(!orchestrator_survives(&Ok(false)));
+
+        // Only a confirmed death lets a failed launch check kill the window.
+        assert_eq!(
+            after_failed_launch_check(&Ok(false)),
+            FailedLaunch::TearDown
+        );
+        assert_eq!(after_failed_launch_check(&Ok(true)), FailedLaunch::Keep);
+        assert_eq!(
+            after_failed_launch_check(&Err(repomon_core::Error::Timeout(
+                "tmux display-message did not finish within 10s".into()
+            ))),
+            FailedLaunch::Keep
+        );
+        assert_eq!(
+            after_failed_launch_check(&Err(repomon_core::Error::Agent("fork failed".into()))),
+            FailedLaunch::Keep
+        );
     }
 
     #[test]

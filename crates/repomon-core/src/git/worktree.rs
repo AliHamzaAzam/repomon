@@ -4,7 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::process::background_command;
+use crate::process::{background_command, output_with_deadline};
+
+/// Ceiling for `git worktree list`, which only reads `.git/worktrees`. The fleet view polls it,
+/// so a wedged git must cost one refresh, not hold a blocking thread for good.
+const LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One worktree as reported by `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +28,11 @@ pub struct WorktreeEntry {
 
 /// List all worktrees of the repo whose main checkout lives at `repo_path`.
 pub fn list(repo_path: &Path) -> Result<Vec<WorktreeEntry>> {
-    let out = run(repo_path, &["worktree", "list", "--porcelain"])?;
+    let out = run_within(
+        repo_path,
+        &["worktree", "list", "--porcelain"],
+        Some(LIST_DEADLINE),
+    )?;
     Ok(parse_porcelain(&out))
 }
 
@@ -171,13 +179,23 @@ pub fn prune(repo_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Mutating worktree commands run unbounded: a checkout of a large tree is legitimately slow, and
+/// killing it half way leaves a worktree nobody asked for.
 fn run(repo_path: &Path, args: &[&str]) -> Result<String> {
-    let out = background_command("git")
-        .arg("-C")
-        .arg(repo_path)
-        .args(args)
-        .output()
-        .map_err(Error::Io)?;
+    run_within(repo_path, args, None)
+}
+
+fn run_within(
+    repo_path: &Path,
+    args: &[&str],
+    limit: Option<std::time::Duration>,
+) -> Result<String> {
+    let mut command = background_command("git");
+    command.arg("-C").arg(repo_path).args(args);
+    let out = match limit {
+        Some(limit) => output_with_deadline(&mut command, limit)?,
+        None => command.output().map_err(Error::Io)?,
+    };
     if !out.status.success() {
         return Err(Error::Git(format!(
             "git {} failed: {}",

@@ -38,7 +38,18 @@ fn main() {
     // stripped PATH, which would hide tmux and every agent binary from the whole process tree.
     // `set_var` is only sound while single-threaded, so this must precede the runtime.
     unsafe { repomon_daemon::path_env::repair_path_before_threads() };
-    tokio::runtime::Builder::new_multi_thread()
+    // Also before threads, and inherited by every agent the daemon starts.
+    repomon_core::process::raise_open_file_limit();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // The daemon proper keeps its threads ahead of the compilers it supervises. A bridge is a
+    // quiet stdio helper inside an agent's process tree and stays at the default. Guessing
+    // "bridge" wrongly only costs the daemon this boost, so a plain argument scan is enough.
+    let bridge = repomon_core::service::invoked_as_mcp_bridge()
+        || std::env::args_os().skip(1).any(|arg| arg == "mcp");
+    if !bridge {
+        runtime.on_thread_start(repomon_core::process::prefer_interactive_scheduling);
+    }
+    runtime
         .enable_all()
         .build()
         .expect("build the tokio runtime")
@@ -63,6 +74,10 @@ async fn run() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    if let Some((before, after)) = repomon_core::process::open_file_limit_change() {
+        tracing::debug!(before, after, "open-file soft limit");
+    }
 
     let mut config = Config::load().unwrap_or_default();
     // Keep derived MCP connection settings aligned with the endpoint this daemon actually binds.
