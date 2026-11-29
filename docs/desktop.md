@@ -9,7 +9,7 @@ fleet at once.
 | Topic | Sections |
 |---|---|
 | Setup | [Install](#install), [icons](#the-app-icon) |
-| Controls | [Keyboard](#keyboard-control), [settings](#settings), [boot diagnostics](#when-the-daemon-will-not-start) |
+| Controls | [Keyboard](#keyboard-control), [settings](#settings), [boot diagnostics](#when-the-daemon-will-not-start), [busy machines](#when-the-machine-is-busy) |
 | Projects | [Hidden projects](#hiding-projects), [notes](#repo-notes), [`repo.json`](#what-a-repository-says-about-itself) |
 | Orchestration | [Journal](#the-orchestration-journal), [playbooks](#playbooks), [duties](#standing-orchestrations), [approvals](#approval-policy), [Repomind](#repomind) |
 | Workspaces | [Git](#git-explorer), [editor](#in-app-editor), [extensions](#extensions) |
@@ -393,8 +393,8 @@ Most settings are stored by the daemon and shared with the TUI; the modal saves 
 price refresh, and model-rate edits apply immediately. The sidebar cost switch is a local desktop preference and also
 applies immediately.
 
-If the daemon connection drops for more than a few seconds, a banner appears rather than letting the UI sit silently
-stale; it clears as soon as the connection is restored.
+If the daemon stops answering, one row under the title bar says so and the fleet stays on screen, marked with the time
+it was last confirmed. See [When the machine is busy](#when-the-machine-is-busy).
 
 ## When the daemon will not start
 
@@ -417,6 +417,35 @@ resolves to "end the stale `repomond.exe` in Task Manager".
 The retrying rail offers **Show log**, which opens `repomond.out.log` in the system's text viewer, and **Copy
 diagnostics**, which puts the app version, the OS, the endpoint, the last error, the resolved daemon path, the log path,
 and the log tail on the clipboard in one block.
+
+## When the machine is busy
+
+Agents saturate a machine: a few of them compiling at once leave little CPU for anything else. Repomon used to read a
+late answer as a missing agent, so on a busy machine lanes and agents dropped out of the sidebar, terminals detached and
+the app reported a lost connection, all while the agents themselves were fine. Late is now treated as late.
+
+- **The fleet stays on screen.** A lane, agent or shell that a fleet snapshot leaves out is kept and marked as not
+  confirmed until it has been missing from three snapshots in a row and for 15 seconds. Past 30 seconds it is dropped
+  whatever the count. Its pane, scrollback and unsent draft stay with it. Removals you asked for, and ones the daemon
+  announces, still apply at once.
+- **One row reports the daemon.** Under the title bar: "The daemon is slow to answer", "Reconnecting to the daemon" or
+  "The daemon is stopped", with the time of the snapshot on screen. It is a row of the layout and covers nothing. One
+  slow answer does not raise it, and it says "Reconnected" briefly when it clears.
+- **Terminals repair themselves.** A terminal stream that falls behind or drops says "Screen out of date, refreshing"
+  in its header and resynchronises. Nothing needs restarting.
+- **The daemon outlives a slow helper.** Every `tmux` and `git` call it makes has a deadline. A call that misses it is
+  reported as slow, and the last known lanes and agents are served in the meantime. A missing answer is never read
+  as "the agent is gone".
+- **The supervisors are scheduled ahead of the work they supervise.** On macOS the login service no longer runs in
+  launchd's throttled background band. On Windows the daemon and each agent host run one priority class above normal,
+  and the logon task loses Task Scheduler's below-normal default. The agents and their builds stay at normal priority.
+
+A service installed by an earlier version keeps its old settings until it is reinstalled once: run
+`repomon daemon install`.
+
+`scripts/stress/` holds the harness these changes were measured with. It starts an isolated daemon with stand-in
+agents, makes `tmux` and `git` slow, hung and failing the way a starved machine does, and counts how often an agent or
+lane goes missing from the fleet and how long the daemon takes to answer.
 
 ## Hiding projects
 
@@ -767,9 +796,9 @@ about the ledger itself requires network access.
 - Agent terminal panes can occasionally show visual corruption (garbled or stale rows). The v0.7.0
   rendering fixes eliminated the main causes, but rare cases remain. Workaround: resize the pane or
   window slightly, which forces a clean refit and redraw.
-- Agent terminal screens can occasionally freeze and stop updating even though the agent is still running
-  underneath. Workaround: quit and reopen the app; the tmux-backed session is durable, so nothing is lost
-  and the pane comes back live.
+- A terminal whose stream stalls now repairs itself (see [When the machine is busy](#when-the-machine-is-busy)).
+  If a pane ever stays frozen with no "Screen out of date" note in its header, quitting and reopening the app
+  still brings it back live; the session underneath is durable, so nothing is lost. Please report it.
 - On Windows and Linux, `mod` is Ctrl, which is also the terminal's own control modifier. A bound Ctrl
   chord pressed while a terminal is focused currently fires the GUI action **and** reaches the agent.
   macOS is unaffected, since Cmd is not a terminal control key.
