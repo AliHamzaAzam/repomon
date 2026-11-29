@@ -60,9 +60,41 @@ struct Pane<'a> {
     last_output: RefCell<String>,
 }
 
+/// How many probes in a row must say the window is gone before a launch is failed for it.
+const DEAD_CONFIRMATIONS: u32 = 3;
+/// The pause between those probes: long enough that the next one is not answered from the same
+/// short-lived window listing as the last.
+#[cfg(not(test))]
+const DEAD_RECHECK: Duration = Duration::from_millis(450);
+#[cfg(test)]
+const DEAD_RECHECK: Duration = Duration::ZERO;
+
+/// Whether the window is alive, believing "gone" only when it is said [`DEAD_CONFIRMATIONS`]
+/// times in a row.
+///
+/// A launch that fails this check has its window killed, and one listing that leaves a live
+/// window out is what a busy backend produces: the agent that had just started was being killed
+/// for it. A probe that errors answers nothing: it is returned at once as "unknown", so the
+/// caller's own polling decides how long to keep asking and a slow backend is not asked three
+/// times per poll.
+fn confirmed_alive(
+    mut probe: impl FnMut() -> repomon_core::Result<bool>,
+    pause: Duration,
+) -> repomon_core::Result<bool> {
+    for attempt in 0..DEAD_CONFIRMATIONS {
+        if probe()? {
+            return Ok(true);
+        }
+        if attempt + 1 < DEAD_CONFIRMATIONS {
+            std::thread::sleep(pause);
+        }
+    }
+    Ok(false)
+}
+
 impl Input for Pane<'_> {
     fn check_alive(&self) -> Result<(), String> {
-        match self.backend.window_is_alive(self.window) {
+        match confirmed_alive(|| self.backend.window_is_alive(self.window), DEAD_RECHECK) {
             Ok(true) => Ok(()),
             Ok(false) => {
                 let _ = self.capture(false);
@@ -79,10 +111,18 @@ impl Input for Pane<'_> {
                     }
                 ))
             }
-            Err(error) => Err(format!(
-                "Unable to verify agent launch in {}: {error}",
-                self.window
-            )),
+            // Unknown: a busy or timed-out backend could not say. That is not a failed launch,
+            // and failing it here ends in the caller killing a healthy new agent and revoking
+            // its identity. The caller keeps waiting within its own budget; only a confirmed
+            // "gone" fails the launch.
+            Err(error) => {
+                tracing::warn!(
+                    window = self.window,
+                    %error,
+                    "could not verify the launched window; leaving it running"
+                );
+                Ok(())
+            }
         }
     }
     fn capture(&self, visible: bool) -> Result<String, String> {
@@ -251,112 +291,208 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    struct MissingWindow;
+    /// A backend that answers the liveness probe as scripted and has no pane output. Any call
+    /// the launch check has no business making panics.
+    struct ProbeOnly(fn() -> repomon_core::Result<bool>);
 
-    impl SessionBackend for MissingWindow {
+    fn busy() -> repomon_core::Result<bool> {
+        Err(repomon_core::Error::Agent("pipe busy".into()))
+    }
+
+    impl SessionBackend for ProbeOnly {
+        fn window_is_alive(&self, _window: &str) -> repomon_core::Result<bool> {
+            (self.0)()
+        }
         fn available(&self) -> bool {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn label(&self) -> String {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn session_exists(&self) -> bool {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn claim_or_verify_owner(&self, _me: &str) -> repomon_core::agent::backend::OwnerState {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn list_windows(&self) -> repomon_core::Result<Vec<String>> {
-            Ok(vec![])
+            unreachable!("unexpected backend call from the launch check")
         }
         fn list_windows_with_activity(
             &self,
         ) -> repomon_core::Result<Vec<repomon_core::agent::backend::WindowActivity>> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn spawn(
             &self,
             _lane: repomon_core::LaneId,
             _spec: &SpawnSpec,
         ) -> repomon_core::Result<String> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn spawn_named(&self, _window: &str, _spec: &SpawnSpec) -> repomon_core::Result<String> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn open_named(
             &self,
             _window: &str,
             _cwd: &std::path::Path,
         ) -> repomon_core::Result<String> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn capture_named(&self, _window: &str, _opts: CaptureOpts) -> repomon_core::Result<String> {
             Ok(String::new())
         }
         fn cursor_named(&self, _window: &str) -> Option<repomon_core::agent::backend::Cursor> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn size_named(&self, _window: &str) -> Option<(u16, u16)> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn resize_named(&self, _window: &str, _cols: u16, _rows: u16) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn follow_client_named(&self, _window: &str) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn alternate_on_named(&self, _window: &str) -> bool {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn scroll_wheel_named(
             &self,
             _window: &str,
             _event: repomon_core::agent::backend::ScrollEvent,
         ) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn send_literal_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn send_text_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn send_key_named(&self, _window: &str, _key: &str) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn kill_named(&self, _window: &str) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn configure(&self) {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn target_named(&self, _window: &str) -> String {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn exact_target_named(&self, _window: &str) -> String {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn attach_command(&self, _target: &str) -> repomon_core::agent::backend::AttachCommand {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn open_byte_stream(
             &self,
             _window: &str,
         ) -> repomon_core::Result<repomon_core::agent::backend::ByteStream> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
         fn close_byte_stream(&self, _window: &str, _tag: u64) -> repomon_core::Result<()> {
-            unreachable!("unexpected backend call for a vanished window")
+            unreachable!("unexpected backend call from the launch check")
         }
     }
 
     #[test]
     fn vanished_window_is_a_launch_error_even_without_a_task() {
-        let backend = MissingWindow;
+        let backend = ProbeOnly(|| Ok(false));
         let error = finish(&backend, "lane-1", &AgentKind::Codex, None, None).unwrap_err();
         assert!(error.to_string().contains("window disappeared"));
         assert!(error.to_string().contains("No pane output was available"));
+    }
+
+    fn pane(backend: &ProbeOnly) -> Pane<'_> {
+        Pane {
+            backend,
+            window: "lane-1",
+            last_output: RefCell::new(String::new()),
+        }
+    }
+
+    #[test]
+    fn only_a_window_seen_to_be_gone_fails_the_launch_check() {
+        // Alive.
+        assert_eq!(pane(&ProbeOnly(|| Ok(true))).check_alive(), Ok(()));
+
+        // Dead: the backend says the window does not exist.
+        let error = pane(&ProbeOnly(|| Ok(false))).check_alive().unwrap_err();
+        assert!(error.contains("window disappeared"), "{error}");
+
+        // Unknown: a busy pipe, a timeout or transport trouble is not a verdict.
+        assert_eq!(pane(&ProbeOnly(busy)).check_alive(), Ok(()));
+    }
+
+    #[test]
+    fn an_unknown_probe_keeps_the_launch_waiting_within_its_budget() {
+        // The wait ends on its own deadline, as an unverified composer, and never as a dead
+        // window: that is the difference between a warning and a killed agent.
+        let backend = ProbeOnly(busy);
+        let input = pane(&backend);
+        let error = wait_for(
+            &input,
+            Instant::now() + Duration::from_millis(10),
+            true,
+            ready,
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out waiting"), "{error}");
+
+        let warnings = finish_input(
+            &input,
+            &AgentKind::Codex,
+            None,
+            None,
+            Instant::now() + Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("could not be verified"));
+    }
+
+    #[test]
+    fn one_listing_without_the_window_does_not_fail_a_launch() {
+        // Gone, gone, alive: a window left out of two listings in a row by a busy backend.
+        let mut answers = vec![Ok(false), Ok(false), Ok(true)].into_iter();
+        assert!(confirmed_alive(|| answers.next().unwrap(), Duration::ZERO).unwrap());
+
+        // Only the same answer every time is believed.
+        let mut probes = 0;
+        let dead = confirmed_alive(
+            || {
+                probes += 1;
+                Ok(false)
+            },
+            Duration::ZERO,
+        );
+        assert!(!dead.unwrap());
+        assert_eq!(probes, DEAD_CONFIRMATIONS);
+    }
+
+    #[test]
+    fn a_probe_that_errors_is_unknown_at_once_and_never_a_dead_window() {
+        // Unknown is reported after one probe: the caller polls again on its own cadence, so
+        // a backend that is slow to fail is not asked three times per poll.
+        let mut probes = 0;
+        let unknown = confirmed_alive(
+            || {
+                probes += 1;
+                busy()
+            },
+            Duration::ZERO,
+        );
+        assert!(unknown.is_err());
+        assert_eq!(probes, 1);
+
+        // An error among "gone" answers leaves the verdict short of confirmed.
+        let mut answers = vec![Ok(false), busy(), Ok(false)].into_iter();
+        assert!(confirmed_alive(|| answers.next().unwrap(), Duration::ZERO).is_err());
     }
 
     #[test]
