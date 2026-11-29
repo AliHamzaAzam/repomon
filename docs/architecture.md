@@ -237,6 +237,13 @@ length-prefixed JSON with request/response ops (`hello`, `capture`, `cursor`, `s
 ## Performance posture
 
 - All git and tmux work runs in `spawn_blocking`; the reactor never blocks.
+- Every helper process on a polled path (tmux, `git worktree list`, `ps`, `lsof`) runs under a
+  deadline (`process::output_with_deadline`): 10 s for reads, 30 s for commands that change the
+  tmux server. A helper that outlives it is killed and reported as `Error::Timeout`, which callers
+  treat as "unknown" and never as "absent": the fleet keeps its last known lanes, windows and pane
+  evidence until a probe answers again.
+- The tmux socket lock covers socket bookkeeping, window creation and socket recovery only.
+  Ordinary commands run outside it, so one slow capture cannot stall every other tmux caller.
 - SQLite writes go through one owned connection on a dedicated thread.
 - The output streamer fast-polls only *visible* lanes, on an activity-driven backoff (the focused pane
   stays fast; idle/background panes back off to a cap) with a per-tick capture cap, and each tmux capture

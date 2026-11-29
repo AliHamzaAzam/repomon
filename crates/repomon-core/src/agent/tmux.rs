@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, Result};
 use crate::model::LaneId;
+use crate::process::{PROBE_DEADLINE, output_with_deadline, output_with_deadline_and_stdin};
 
 use super::backend::{
     AttachCommand, ByteStream, ByteStreamEvent, CaptureOpts, Cursor, OwnerState, ScrollEvent,
@@ -46,9 +47,24 @@ pub struct WindowMeta {
     pub agent_kind: Option<String>,
 }
 
+/// Window creation times keyed by [`WindowMeta::wid`]. A window with no entry has unknown age.
+pub type WindowStarts = std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>;
+
 /// A printable sentinel survives tmux vis-sanitization in the C/POSIX locale, unlike tabs; probe
 /// fields do not contain this sequence.
 const PROBE_FIELD_SEP: &str = "%#%";
+
+/// Chained onto every `new-session` that may start the server. tmux exits when its last session
+/// ends, and a first command that fails at once ends the only session there is: sent as a
+/// separate command, `exit-empty off` arrives after the server has already gone, and whatever
+/// was about to report the failed launch finds no server to ask. In one invocation the server
+/// runs both before it looks at the pane again.
+const KEEP_SERVER: [&str; 5] = [";", "set-option", "-g", "exit-empty", "off"];
+
+/// Field separator for `display-message`, which also runs its text through `strftime`: a `%`
+/// there is a conversion, so [`PROBE_FIELD_SEP`] does not survive it. Printable for the same
+/// vis-sanitization reason, and absent from every window name repomon creates.
+const DISPLAY_FIELD_SEP: &str = "|~|";
 
 /// The roomy grid every agent pane gets at spawn (and a brand-new session via `-x/-y`). Agents
 /// render their TUIs for wide terminals; a fresh pane must never inherit whatever small size the
@@ -218,7 +234,7 @@ impl TmuxRuntime {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_legacy_socket_path(&self) -> PathBuf {
-        self.socket_state.lock().unwrap().legacy(&self.session)[0].clone()
+        self.state().legacy(&self.session)[0].clone()
     }
 
     /// Return the resolved tmux program path.
@@ -229,29 +245,31 @@ impl TmuxRuntime {
     /// Probe tmux availability, version, source, and path.
     pub fn probe() -> crate::model::TmuxDoctorInfo {
         match resolve_tmux_uncached() {
-            Some(resolved) => match Command::new(&resolved.path).arg("-V").output() {
-                Ok(out) if out.status.success() => {
-                    let version_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    crate::model::TmuxDoctorInfo {
-                        available: true,
-                        version: if version_str.is_empty() {
-                            None
-                        } else {
-                            Some(version_str)
-                        },
-                        source: Some(resolved.source),
+            Some(resolved) => {
+                match output_with_deadline(Command::new(&resolved.path).arg("-V"), PROBE_DEADLINE) {
+                    Ok(out) if out.status.success() => {
+                        let version_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        crate::model::TmuxDoctorInfo {
+                            available: true,
+                            version: if version_str.is_empty() {
+                                None
+                            } else {
+                                Some(version_str)
+                            },
+                            source: Some(resolved.source),
+                            path: Some(resolved.path.to_string_lossy().into_owned()),
+                            not_applicable: false,
+                        }
+                    }
+                    _ => crate::model::TmuxDoctorInfo {
+                        available: false,
+                        version: None,
+                        source: None,
                         path: Some(resolved.path.to_string_lossy().into_owned()),
                         not_applicable: false,
-                    }
+                    },
                 }
-                _ => crate::model::TmuxDoctorInfo {
-                    available: false,
-                    version: None,
-                    source: None,
-                    path: Some(resolved.path.to_string_lossy().into_owned()),
-                    not_applicable: false,
-                },
-            },
+            }
             None => crate::model::TmuxDoctorInfo {
                 available: false,
                 version: None,
@@ -369,16 +387,42 @@ impl TmuxRuntime {
     }
 
     pub fn socket_path(&self) -> PathBuf {
-        self.socket_state.lock().unwrap().path(&self.session)
+        self.state().path(&self.session)
+    }
+
+    /// The socket bookkeeping. A panic in one tmux caller must not take tmux away from every
+    /// other caller for the life of the daemon, so a poisoned lock is still used.
+    fn state(&self) -> std::sync::MutexGuard<'_, super::tmux_socket::SocketState> {
+        self.socket_state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn execute(&self, args: &[&str]) -> Result<std::process::Output> {
-        self.socket_state.lock().unwrap().execute(
-            &tmux_program(),
-            &self.session,
-            args,
-            locale_env(),
-        )
+        use super::tmux_socket::{creates_window, missing_server, run_command};
+
+        let program = tmux_program();
+        if creates_window(args) {
+            // Creation is check-then-act against the socket state (discovery, `-N`, `record`),
+            // so it stays serialized from its first check to its last record.
+            return self
+                .state()
+                .execute(&program, &self.session, args, locale_env());
+        }
+        // Everything else needs the lock only to resolve the socket. The child then runs
+        // unlocked, so one slow capture cannot stall every other tmux caller behind it.
+        let path = self.state().ensure(&program, &self.session, false)?;
+        let out = run_command(&program, &path, args, locale_env(), false)?;
+        if out.status.success() || !missing_server(&out) {
+            return Ok(out);
+        }
+        // The server looked missing. With none on record that is simply the answer. With one on
+        // record the serialized path decides: it resolves the socket again, recovers a living
+        // server and retries, or refuses to report an empty fleet. The command did not reach a
+        // server above, so running it again there cannot deliver it twice.
+        let mut state = self.state();
+        if !state.knows_server() {
+            return Ok(out);
+        }
+        state.execute(&program, &self.session, args, locale_env())
     }
 
     fn run(&self, args: &[&str]) -> Result<String> {
@@ -465,13 +509,34 @@ impl TmuxRuntime {
         Ok(out.lines().map(str::to_string).collect())
     }
 
+    /// Expands `format` for `window`'s pane, or `None` when there is no such window.
+    ///
+    /// `display-message` is allowed to fall back when its target does not exist: asked about a
+    /// window that is gone, it answers for some other pane and exits zero. Every per-window
+    /// question therefore goes through here, which has tmux print the window's name first and
+    /// discards an answer that is about a different window.
+    fn display_for_window(&self, window: &str, format: &str) -> Result<Option<String>> {
+        let target = self.exact_target(window);
+        let asked = format!("#{{window_name}}{DISPLAY_FIELD_SEP}{format}");
+        let out = self.run_allow_absent(&["display-message", "-p", "-t", &target, &asked])?;
+        Ok(Self::answer_for_window(&out, window))
+    }
+
+    /// The part of a [`Self::display_for_window`] reply after the name, if the name is `window`.
+    fn answer_for_window(reply: &str, window: &str) -> Option<String> {
+        let (name, answer) = reply
+            .trim_end_matches(['\n', '\r'])
+            .split_once(DISPLAY_FIELD_SEP)?;
+        (name == window).then(|| answer.to_string())
+    }
+
     /// Fingerprint the pane's root process. The tmux pane PID survives a repomond restart, while
     /// the start time prevents a recycled PID from looking like the same agent.
     pub fn window_process_fingerprint(&self, window: &str) -> Result<Option<String>> {
-        let target = self.exact_target(window);
-        let out =
-            self.run_allow_absent(&["display-message", "-p", "-t", &target, "#{pane_pid}"])?;
-        let Some(pid) = out.trim().parse::<u32>().ok() else {
+        let Some(pid) = self
+            .display_for_window(window, "#{pane_pid}")?
+            .and_then(|pid| pid.trim().parse::<u32>().ok())
+        else {
             return Ok(None);
         };
         Ok(process_fingerprint(pid).map(|start| format!("{pid}:{start}")))
@@ -548,6 +613,71 @@ impl TmuxRuntime {
             .collect()
     }
 
+    /// [`Self::list_windows_meta`] plus each window's creation time keyed by window id, from the
+    /// same single fork. Asking per window instead costs one or two tmux forks each (and a `ps`
+    /// fork where the process table is not a file), on every overlay refresh.
+    pub fn list_windows_meta_with_starts(&self) -> Result<(Vec<WindowMeta>, WindowStarts)> {
+        let fmt = format!(
+            "#{{window_name}}{sep}#{{window_id}}{sep}#{{@repomon_session}}{sep}#{{@repomon_agent_kind}}{sep}#{{@repomon_started_at}}{sep}#{{pane_pid}}",
+            sep = PROBE_FIELD_SEP
+        );
+        let out = self.run_allow_absent(&["list-windows", "-t", &self.session, "-F", &fmt])?;
+        Ok(Self::parse_windows_meta_with_starts(
+            &out,
+            process_start_time,
+        ))
+    }
+
+    /// Parse `list_windows_meta_with_starts` probe lines
+    /// (`name%#%@id%#%session?%#%agent_kind?%#%started_at?%#%pane_pid`). The creation stamp wins;
+    /// a window from before the stamp existed falls back to its pane process, exactly as
+    /// `window_started_at` does.
+    fn parse_windows_meta_with_starts(
+        out: &str,
+        start_of_pid: impl Fn(u32) -> Option<chrono::DateTime<chrono::Utc>>,
+    ) -> (Vec<WindowMeta>, WindowStarts) {
+        let mut metas = Vec::new();
+        let mut starts = WindowStarts::new();
+        for line in out.lines() {
+            let mut it = line.splitn(6, PROBE_FIELD_SEP);
+            let Some(name) = it.next() else { continue };
+            let wid = it
+                .next()
+                .and_then(|w| w.strip_prefix('@'))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(u64::MAX);
+            let mut option = || {
+                it.next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            };
+            let session = option();
+            let agent_kind = option();
+            let stamp = option();
+            let pane_pid = option();
+            let started = stamp
+                .as_deref()
+                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+                .map(|at| at.with_timezone(&chrono::Utc))
+                .or_else(|| {
+                    pane_pid
+                        .and_then(|pid| pid.parse().ok())
+                        .and_then(&start_of_pid)
+                });
+            if let Some(started) = started {
+                starts.insert(wid, started);
+            }
+            metas.push(WindowMeta {
+                name: name.to_string(),
+                wid,
+                session,
+                agent_kind,
+            });
+        }
+        (metas, starts)
+    }
+
     /// Stamps a known new window’s transcript identity by name, treating disappearance as a benign
     /// no-op.
     pub fn set_window_session(&self, window: &str, session_id: &str) -> Result<()> {
@@ -620,10 +750,10 @@ impl TmuxRuntime {
         slots.into_iter().map(|(_, m)| m).collect()
     }
 
+    /// A convenience that reads a failed listing as "no". Anything that acts on the answer
+    /// must use [`Self::has_named`], which keeps "could not tell" apart from "not there".
     pub fn has_window(&self, lane: LaneId) -> bool {
-        self.list_windows()
-            .map(|w| w.contains(&Self::window_name(lane)))
-            .unwrap_or(false)
+        self.has_named(&Self::window_name(lane)).unwrap_or(false)
     }
 
     /// Launch `command` for `lane` in `cwd` in the lane's first *free* agent slot - a running
@@ -671,6 +801,11 @@ impl TmuxRuntime {
                 "-c",
                 &cwd,
                 command,
+                KEEP_SERVER[0],
+                KEEP_SERVER[1],
+                KEEP_SERVER[2],
+                KEEP_SERVER[3],
+                KEEP_SERVER[4],
             ])?;
         }
         self.stamp_window_started(&window, chrono::Utc::now())?;
@@ -723,17 +858,9 @@ impl TmuxRuntime {
     /// pane, when the app is actually showing a cursor (`cursor_flag`). `None` if the window is
     /// gone or the cursor is hidden. Used to draw the cursor in the mediated focus/insert view.
     pub fn cursor_named(&self, window: &str) -> Option<(u16, u16)> {
-        let target = self.exact_target(window);
         let out = self
-            .run_allow_absent(&[
-                "display-message",
-                "-p",
-                "-t",
-                &target,
-                "-F",
-                "#{cursor_x} #{cursor_y} #{cursor_flag}",
-            ])
-            .ok()?;
+            .display_for_window(window, "#{cursor_x} #{cursor_y} #{cursor_flag}")
+            .ok()??;
         let mut it = out.split_whitespace();
         let x: u16 = it.next()?.parse().ok()?;
         let y: u16 = it.next()?.parse().ok()?;
@@ -745,17 +872,9 @@ impl TmuxRuntime {
     /// clients render their emulator at exactly this grid instead of resizing the real pane
     /// (which would squeeze a simultaneously attached TUI's view).
     pub fn size_named(&self, window: &str) -> Option<(u16, u16)> {
-        let target = self.exact_target(window);
         let out = self
-            .run_allow_absent(&[
-                "display-message",
-                "-p",
-                "-t",
-                &target,
-                "-F",
-                "#{pane_width} #{pane_height}",
-            ])
-            .ok()?;
+            .display_for_window(window, "#{pane_width} #{pane_height}")
+            .ok()??;
         let mut it = out.split_whitespace();
         let cols: u16 = it.next()?.parse().ok()?;
         let rows: u16 = it.next()?.parse().ok()?;
@@ -780,22 +899,19 @@ impl TmuxRuntime {
         Ok(())
     }
 
-    /// Verify the returned window name before trusting its PID: tmux can resolve a missing exact
-    /// target to the current window, which must never be terminated instead.
+    /// The pid of `window`'s pane process while that process is running.
+    ///
+    /// `None` for a pane whose process has exited: tmux still reports the old pid, and by the
+    /// time a retained window is torn down that number may belong to an unrelated process,
+    /// which must never be signalled in its place. The name check (see
+    /// [`Self::display_for_window`]) keeps a missing window from resolving to another one.
     #[cfg(unix)]
     fn pane_pid(&self, window: &str) -> Option<u32> {
         let out = self
-            .run_allow_absent(&[
-                "display-message",
-                "-p",
-                "-t",
-                &self.exact_target(window),
-                "-F",
-                "#{window_name} #{pane_pid}",
-            ])
-            .ok()?;
-        let (name, pid) = out.trim().split_once(' ')?;
-        if name != window {
+            .display_for_window(window, "#{pane_dead} #{pane_pid}")
+            .ok()??;
+        let (dead, pid) = out.trim().split_once(' ')?;
+        if dead != "0" {
             return None;
         }
         pid.parse().ok()
@@ -806,7 +922,9 @@ impl TmuxRuntime {
     fn process_tree(root: u32) -> Vec<u32> {
         fn children_of(pid: u32, out: &mut Vec<u32>) {
             let pid_arg = pid.to_string();
-            let Ok(output) = Command::new("pgrep").args(["-P", &pid_arg]).output() else {
+            let Ok(output) =
+                output_with_deadline(Command::new("pgrep").args(["-P", &pid_arg]), PROBE_DEADLINE)
+            else {
                 return;
             };
             for child in String::from_utf8_lossy(&output.stdout)
@@ -832,11 +950,12 @@ impl TmuxRuntime {
                 // Children first: the pane shell should not disappear before its descendants have
                 // received the explicit termination signal.
                 for pid in Self::process_tree(root).into_iter().rev() {
-                    let pid_arg = pid.to_string();
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid_arg])
-                        .stderr(Stdio::null())
-                        .output();
+                    // The system call directly: forking `kill` once per process only to make
+                    // the same call is a fork a busy machine may not have to spare.
+                    // Never 0 or 1: to `kill`, 0 is this daemon's own process group.
+                    if let Some(pid) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 1) {
+                        unsafe { libc::kill(pid, libc::SIGTERM) };
+                    }
                 }
             }
         }
@@ -848,17 +967,10 @@ impl TmuxRuntime {
     /// Whether `window`'s app is on the *alternate screen* - i.e. a full-screen TUI (Claude, vim, …)
     /// that owns its own scrollback. `false` for a plain shell (whose scrollback lives in tmux).
     pub fn alternate_on_named(&self, window: &str) -> bool {
-        let target = self.exact_target(window);
-        self.run_allow_absent(&[
-            "display-message",
-            "-p",
-            "-t",
-            &target,
-            "-F",
-            "#{alternate_on}",
-        ])
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false)
+        self.display_for_window(window, "#{alternate_on}")
+            .ok()
+            .flatten()
+            .is_some_and(|s| s.trim() == "1")
     }
 
     /// Forward `ticks` mouse-wheel scroll events to `window`'s app, so a full-screen agent scrolls
@@ -874,8 +986,14 @@ impl TmuxRuntime {
         if event.ticks == 0 {
             return Ok(false);
         }
-        let state = self.run_allow_absent(&["display-message", "-p", "-t", &self.exact_target(window), "-F",
-            "#{pane_id}|#{alternate_on}|#{mouse_standard_flag}|#{mouse_button_flag}|#{mouse_any_flag}|#{mouse_sgr_flag}|#{mouse_utf8_flag}|#{pane_width}|#{pane_height}|#{pane_in_mode}"])?;
+        // A wheel event meant for a window that is gone must not be typed into another pane.
+        let Some(state) = self.display_for_window(
+            window,
+            "#{pane_id}|#{alternate_on}|#{mouse_standard_flag}|#{mouse_button_flag}|#{mouse_any_flag}|#{mouse_sgr_flag}|#{mouse_utf8_flag}|#{pane_width}|#{pane_height}|#{pane_in_mode}",
+        )?
+        else {
+            return Ok(false);
+        };
         let fields: Vec<_> = state.trim().split('|').collect();
         if fields.len() != 10
             || fields[1] != "1"
@@ -971,24 +1089,18 @@ impl TmuxRuntime {
             std::process::id(),
             NEXT_PASTE.fetch_add(1, Ordering::Relaxed)
         );
-        self.socket_state
-            .lock()
-            .unwrap()
-            .ensure(&tmux_program(), &self.session, false)?;
+        self.state().ensure(&tmux_program(), &self.session, false)?;
         let args = ["load-buffer", "-b", &buffer, "-"];
         let mut cmd = Command::new(tmux_program());
-        cmd.args(self.full_args(&args))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        let write = child
-            .stdin
-            .take()
-            .expect("piped stdin")
-            .write_all(text.as_bytes());
-        let output = child.wait_with_output()?;
-        let result = write.map_err(Error::Io).and_then(|()| {
+        cmd.args(self.full_args(&args));
+        // Bounded like every other tmux write: a server that never reads the buffer must not
+        // hold this sender, and the window's whole input queue behind it, forever.
+        let loaded = output_with_deadline_and_stdin(
+            &mut cmd,
+            text.as_bytes(),
+            super::tmux_socket::deadline_for(&args),
+        );
+        let result = loaded.and_then(|output| {
             if !output.status.success() {
                 return Err(Error::Agent(format!(
                     "tmux load-buffer failed: {}",
@@ -1055,51 +1167,72 @@ impl TmuxRuntime {
     /// drag-select), system-clipboard passthrough, and drag-select copies to the clipboard.
     /// Server-global, so calling it once per session creation is enough (idempotent).
     pub fn configure(&self) {
-        // Keep the server alive through transient periods with no windows, including probe
-        // teardown.
-        let _ = self.run(&["set", "-g", "exit-empty", "off"]);
-        let _ = self.run(&["set", "-g", "mouse", "on"]);
-        let _ = self.run(&["set", "-g", "set-clipboard", "on"]);
-        // History deep enough to scroll back through a long plan.
-        let _ = self.run(&["set", "-g", "history-limit", "50000"]);
+        let commands = Self::configure_commands(crate::clipboard::copy_pipe_command().as_deref());
+        // One tmux process for the whole list instead of one per option: this runs on every
+        // spawn, and each process is a fork the machine may be too busy to give.
+        let mut chained: Vec<&str> = Vec::new();
+        for (index, command) in commands.iter().enumerate() {
+            if index > 0 {
+                chained.push(";");
+            }
+            chained.extend(command.iter().map(String::as_str));
+        }
+        if self.run(&chained).is_ok() {
+            return;
+        }
+        // tmux abandons a sequence at its first failing command. Apply them one at a time so a
+        // single rejected option cannot cost the rest.
+        for command in &commands {
+            let args: Vec<&str> = command.iter().map(String::as_str).collect();
+            let _ = self.run(&args);
+        }
+    }
+
+    /// The server-wide options and key bindings [`Self::configure`] applies, one command each.
+    fn configure_commands(copy_pipe: Option<&str>) -> Vec<Vec<String>> {
+        let mut commands: Vec<Vec<&str>> = vec![
+            // Keep the server alive through transient periods with no windows, including probe
+            // teardown.
+            vec!["set", "-g", "exit-empty", "off"],
+            vec!["set", "-g", "mouse", "on"],
+            vec!["set", "-g", "set-clipboard", "on"],
+            // History deep enough to scroll back through a long plan.
+            vec!["set", "-g", "history-limit", "50000"],
+        ];
         // Drag-select pipes into the platform clipboard tool when one exists; otherwise fall
         // back to tmux's own buffer, which `set-clipboard on` above still forwards to the
         // terminal's clipboard via OSC52 on modern emulators.
-        let pipe = crate::clipboard::copy_pipe_command();
         for table in ["copy-mode", "copy-mode-vi"] {
-            let bind = ["bind", "-T", table, "MouseDragEnd1Pane", "send", "-X"];
-            let _ = match &pipe {
-                Some(cmd) => {
-                    let mut args = bind.to_vec();
-                    args.extend(["copy-pipe-and-cancel", cmd.as_str()]);
-                    self.run(&args)
-                }
-                None => {
-                    let mut args = bind.to_vec();
-                    args.push("copy-selection-and-cancel");
-                    self.run(&args)
-                }
-            };
+            let mut bind = vec!["bind", "-T", table, "MouseDragEnd1Pane", "send", "-X"];
+            match copy_pipe {
+                Some(pipe) => bind.extend(["copy-pipe-and-cancel", pipe]),
+                None => bind.push("copy-selection-and-cancel"),
+            }
+            commands.push(bind);
         }
-
-        // A thin status bar that always shows the way back, so detaching is discoverable.
-        let _ = self.run(&["set", "-g", "status", "on"]);
-        let _ = self.run(&["set", "-g", "status-interval", "0"]); // static → no idle redraw
-        let _ = self.run(&["set", "-g", "status-style", "bg=colour236,fg=colour250"]);
-        let _ = self.run(&["set", "-g", "status-left", "#[bold] repomon #[nobold]"]);
-        let _ = self.run(&["set", "-g", "status-left-length", "20"]);
-        let _ = self.run(&[
-            "set",
-            "-g",
-            "status-right",
-            "#[reverse] F12 #[noreverse] or #[reverse] ^B d #[noreverse] back to repomon ",
+        commands.extend([
+            // A thin status bar that always shows the way back, so detaching is discoverable.
+            vec!["set", "-g", "status", "on"],
+            vec!["set", "-g", "status-interval", "0"], // static → no idle redraw
+            vec!["set", "-g", "status-style", "bg=colour236,fg=colour250"],
+            vec!["set", "-g", "status-left", "#[bold] repomon #[nobold]"],
+            vec!["set", "-g", "status-left-length", "20"],
+            vec![
+                "set",
+                "-g",
+                "status-right",
+                "#[reverse] F12 #[noreverse] or #[reverse] ^B d #[noreverse] back to repomon ",
+            ],
+            vec!["set", "-g", "status-right-length", "60"],
+            // Detach keys: F12 leaves with one press (root table); prefix-d is the tmux default;
+            // prefix-q is an easy mnemonic. Detach leaves the agent running in the background.
+            vec!["bind", "-n", "F12", "detach-client"],
+            vec!["bind", "q", "detach-client"],
         ]);
-        let _ = self.run(&["set", "-g", "status-right-length", "60"]);
-
-        // Detach keys: F12 leaves with one press (root table); prefix-d is the tmux default;
-        // prefix-q is an easy mnemonic. Detach leaves the agent running in the background.
-        let _ = self.run(&["bind", "-n", "F12", "detach-client"]);
-        let _ = self.run(&["bind", "q", "detach-client"]);
+        commands
+            .into_iter()
+            .map(|command| command.into_iter().map(String::from).collect())
+            .collect()
     }
 
     /// The `session:window` target for an arbitrary named window (e.g. a terminal).
@@ -1107,11 +1240,10 @@ impl TmuxRuntime {
         format!("{}:{}", self.session, name)
     }
 
-    /// Is there a window with this exact name?
-    pub fn has_named(&self, name: &str) -> bool {
-        self.list_windows()
-            .map(|w| w.iter().any(|x| x == name))
-            .unwrap_or(false)
+    /// Is there a window with this exact name? `Err` means the listing failed or timed out,
+    /// which says nothing about the window.
+    pub fn has_named(&self, name: &str) -> Result<bool> {
+        Ok(self.list_windows()?.iter().any(|x| x == name))
     }
 
     /// Open a plain interactive shell in `cwd` as a named window (no agent); returns its
@@ -1145,6 +1277,11 @@ impl TmuxRuntime {
                 name,
                 "-c",
                 &cwd,
+                KEEP_SERVER[0],
+                KEEP_SERVER[1],
+                KEEP_SERVER[2],
+                KEEP_SERVER[3],
+                KEEP_SERVER[4],
             ])?;
         }
         self.stamp_window_started(name, chrono::Utc::now())?;
@@ -1185,6 +1322,11 @@ impl TmuxRuntime {
                 "-c",
                 &cwd,
                 command,
+                KEEP_SERVER[0],
+                KEEP_SERVER[1],
+                KEEP_SERVER[2],
+                KEEP_SERVER[3],
+                KEEP_SERVER[4],
             ])?;
         }
         self.stamp_window_started(name, chrono::Utc::now())?;
@@ -1316,10 +1458,11 @@ pub(super) fn process_fingerprint(pid: u32) -> Option<String> {
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        let output = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "lstart="])
-            .output()
-            .ok()?;
+        let output = output_with_deadline(
+            Command::new("ps").args(["-p", &pid.to_string(), "-o", "lstart="]),
+            PROBE_DEADLINE,
+        )
+        .ok()?;
         String::from_utf8(output.stdout)
             .ok()
             .map(|value| value.trim().to_string())
@@ -1333,27 +1476,61 @@ pub(super) fn process_fingerprint(pid: u32) -> Option<String> {
     }
 }
 
-/// The scheduler state of `pid` (`R`, `S`, `Z`, …), or `None` when there is no such process.
-#[cfg(unix)]
-pub(super) fn process_state(pid: u32) -> Option<String> {
+/// [`process_fingerprint`] for a process that is still running, and whether it is running.
+///
+/// An exited tmux server that nothing has reaped (a container with no reaping init) keeps its
+/// pid and its start time for good, so the plain fingerprint calls it alive. Socket recovery
+/// then waits forever on a server that will never answer and refuses to start another. Linux
+/// reports the state beside the start time; elsewhere init reaps and the question does not arise.
+pub(super) fn running_process_fingerprint(pid: u32) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+        // Field 3 (the first after the comm) is the state; field 22 is the start time.
+        if fields.next()?.starts_with('Z') {
+            return None;
+        }
+        fields.nth(18).map(str::to_string)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        process_fingerprint(pid)
+    }
+}
+
+/// The scheduler state of `pid` (`R`, `S`, `Z`, …), or `None` when there is no such process.
+#[cfg(all(unix, test))]
+pub(super) fn process_state(pid: u32) -> Option<String> {
+    probe_process_state(pid).ok().flatten()
+}
+
+/// [`process_state`] that keeps "the probe failed" apart from "there is no such process".
+#[cfg(unix)]
+fn probe_process_state(pid: u32) -> Result<Option<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Error::Io(error)),
+        };
         // `/proc/<pid>/stat` field 3 is the state, the first field after the parenthesised comm.
-        let after_comm = stat.rsplit_once(") ")?.1;
-        after_comm.split_whitespace().next().map(str::to_string)
+        Ok(stat
+            .rsplit_once(") ")
+            .and_then(|(_, after_comm)| after_comm.split_whitespace().next().map(str::to_string)))
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let output = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "stat="])
-            .output()
-            .ok()?;
-        String::from_utf8(output.stdout)
+        let output = output_with_deadline(
+            Command::new("ps").args(["-p", &pid.to_string(), "-o", "stat="]),
+            PROBE_DEADLINE,
+        )?;
+        Ok(String::from_utf8(output.stdout)
             .ok()
             .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty()))
     }
 }
 
@@ -1361,9 +1538,18 @@ pub(super) fn process_state(pid: u32) -> Option<String> {
 ///
 /// `kill -0` and [`process_fingerprint`] both answer yes for a zombie: the pid is still in the
 /// table, and on Linux `/proc/<pid>/stat` survives the exit with its starttime unchanged.
+///
+/// A probe that could not run (no process slot, or past its deadline on a starved machine) is
+/// not evidence of death, so that case falls back to whether the pid exists at all.
 #[cfg(unix)]
 pub(super) fn process_is_alive(pid: u32) -> bool {
-    process_state(pid).is_some_and(|state| !state.starts_with('Z'))
+    match probe_process_state(pid) {
+        Ok(state) => state.is_some_and(|state| !state.starts_with('Z')),
+        Err(_) => {
+            (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
 }
 
 /// Has the process fingerprinted as `(pid, start)` finished?
@@ -1406,10 +1592,11 @@ pub(super) fn process_start_time(pid: u32) -> Option<chrono::DateTime<chrono::Ut
     {
         use chrono::{Local, NaiveDateTime, TimeZone};
 
-        let output = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "lstart="])
-            .output()
-            .ok()?;
+        let output = output_with_deadline(
+            Command::new("ps").args(["-p", &pid.to_string(), "-o", "lstart="]),
+            PROBE_DEADLINE,
+        )
+        .ok()?;
         let raw = String::from_utf8(output.stdout).ok()?.trim().to_string();
         let naive = NaiveDateTime::parse_from_str(&raw, "%a %b %e %H:%M:%S %Y").ok()?;
         Local
@@ -1426,10 +1613,7 @@ pub(super) fn process_start_time(pid: u32) -> Option<chrono::DateTime<chrono::Ut
 
 impl SessionBackend for TmuxRuntime {
     fn maintain_socket(&self) -> Result<()> {
-        self.socket_state
-            .lock()
-            .unwrap()
-            .ensure(&tmux_program(), &self.session, false)?;
+        self.state().ensure(&tmux_program(), &self.session, false)?;
         Ok(())
     }
 
@@ -1466,30 +1650,26 @@ impl SessionBackend for TmuxRuntime {
     }
 
     fn window_started_at(&self, window: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-        let target = self.exact_target(window);
-        let raw = self
-            .run_allow_absent(&[
-                "display-message",
-                "-p",
-                "-t",
-                &target,
-                "#{@repomon_started_at}",
-            ])
-            .ok()?;
-        if let Ok(at) = chrono::DateTime::parse_from_rfc3339(raw.trim()) {
+        // The stamp and the pane pid in one question, about this window and no other.
+        let answer = self
+            .display_for_window(
+                window,
+                &format!("#{{@repomon_started_at}}{DISPLAY_FIELD_SEP}#{{pane_pid}}"),
+            )
+            .ok()??;
+        let (stamp, pid) = answer.split_once(DISPLAY_FIELD_SEP)?;
+        if let Ok(at) = chrono::DateTime::parse_from_rfc3339(stamp.trim()) {
             return Some(at.with_timezone(&chrono::Utc));
         }
-        let pid = self
-            .run_allow_absent(&["display-message", "-p", "-t", &target, "#{pane_pid}"])
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        process_start_time(pid)
+        process_start_time(pid.trim().parse().ok()?)
     }
 
     fn list_windows_meta(&self) -> Result<Vec<WindowMeta>> {
         TmuxRuntime::list_windows_meta(self)
+    }
+
+    fn list_windows_meta_with_starts(&self) -> Result<(Vec<WindowMeta>, WindowStarts)> {
+        TmuxRuntime::list_windows_meta_with_starts(self)
     }
 
     fn set_window_session(&self, window: &str, session_id: &str) -> Result<()> {
@@ -1559,13 +1739,10 @@ impl SessionBackend for TmuxRuntime {
     }
 
     fn window_is_alive(&self, window: &str) -> Result<bool> {
-        let out = self.run_allow_absent(&[
-            "display-message",
-            "-p",
-            "-t",
-            &self.exact_target(window),
-            "#{pane_dead} #{pane_pid}",
-        ])?;
+        // No such window is a real answer (not alive). An answer about another window is not.
+        let Some(out) = self.display_for_window(window, "#{pane_dead} #{pane_pid}")? else {
+            return Ok(false);
+        };
         let mut fields = out.split_whitespace();
         if fields.next() != Some("0") {
             return Ok(false);
@@ -1664,14 +1841,11 @@ impl SessionBackend for TmuxRuntime {
     fn open_byte_stream(&self, window: &str) -> Result<ByteStream> {
         let tag = NEXT_STREAM_TAG.fetch_add(1, Ordering::Relaxed);
         let target = self.exact_target(window);
-        let ids = self.run(&[
-            "display-message",
-            "-p",
-            "-t",
-            &target,
-            "-F",
-            "#{window_id} #{pane_id}",
-        ])?;
+        // The ids must be this window's: a stream opened on a fallback pane would show one
+        // agent's output under another agent's name.
+        let ids = self
+            .display_for_window(window, "#{window_id} #{pane_id}")?
+            .ok_or_else(|| Error::Agent(format!("no window named {window}")))?;
         let mut ids = ids.split_whitespace();
         let window_id = ids
             .next()
@@ -2011,6 +2185,312 @@ mod tests {
     }
 
     #[test]
+    fn parses_windows_meta_with_starts_from_one_probe() {
+        let sep = PROBE_FIELD_SEP;
+        let stamp = "2026-03-04T05:06:07+00:00";
+        let from_pid = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+        let out = [
+            format!("lane-1{sep}@3{sep}abc-123{sep}claude-code{sep}{stamp}{sep}4242"),
+            format!("lane-1-2{sep}@7{sep}{sep}antigravity{sep}{sep}5151"),
+            format!("lane-2{sep}@9{sep}{sep}{sep}not-a-date{sep}6161"),
+            format!("orchestrator{sep}@1{sep}{sep}{sep}{sep}"),
+        ]
+        .join("\n");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let (metas, starts) = TmuxRuntime::parse_windows_meta_with_starts(&out, |pid| {
+            asked.borrow_mut().push(pid);
+            (pid == 5151).then_some(from_pid)
+        });
+        // The meta half is exactly what the four-field probe yields for the same windows.
+        assert_eq!(
+            metas,
+            TmuxRuntime::parse_windows_meta(
+                &[
+                    format!("lane-1{sep}@3{sep}abc-123{sep}claude-code"),
+                    format!("lane-1-2{sep}@7{sep}{sep}antigravity"),
+                    format!("lane-2{sep}@9{sep}{sep}"),
+                    format!("orchestrator{sep}@1{sep}{sep}"),
+                ]
+                .join("\n")
+            )
+        );
+        // A stamped window never costs a process lookup; an unstamped or unreadable one falls
+        // back to its pane process; no stamp and no answer means unknown age, not "now".
+        assert_eq!(
+            starts.get(&3),
+            Some(
+                &chrono::DateTime::parse_from_rfc3339(stamp)
+                    .unwrap()
+                    .with_timezone(&chrono::Utc)
+            )
+        );
+        assert_eq!(starts.get(&7), Some(&from_pid));
+        assert_eq!(starts.get(&9), None);
+        assert_eq!(starts.get(&1), None);
+        assert_eq!(*asked.borrow(), vec![5151, 6161]);
+
+        let (metas, starts) = TmuxRuntime::parse_windows_meta_with_starts("", |_| None);
+        assert!(metas.is_empty() && starts.is_empty());
+    }
+
+    #[test]
+    fn windows_meta_with_starts_survives_locale_sanitized_output() {
+        // The sentinel-separated line parses whatever the tmux client's locale is.
+        let sep = PROBE_FIELD_SEP;
+        let out = format!("lane-81{sep}@5{sep}sid-123{sep}claude-code{sep}{sep}77\n");
+        let (metas, starts) = TmuxRuntime::parse_windows_meta_with_starts(&out, |_| None);
+        assert_eq!(TmuxRuntime::lane_windows_meta(&metas, 81).len(), 1);
+        assert!(starts.is_empty());
+
+        // A row whose separators were sanitized away must not become a lane window, and must
+        // not invent a start time.
+        let (garbled, starts) =
+            TmuxRuntime::parse_windows_meta_with_starts("lane-81_@0_sid_claude-code__77\n", |_| {
+                chrono::DateTime::from_timestamp(1, 0)
+            });
+        assert_eq!(garbled.len(), 1);
+        assert!(TmuxRuntime::parse_lane_window(&garbled[0].name).is_none());
+        assert!(starts.is_empty());
+    }
+
+    #[test]
+    fn live_windows_meta_with_starts_matches_the_per_window_probe() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-starts-{}", std::process::id()));
+        let cwd = std::env::temp_dir();
+        rt.spawn_named("lane-1", &cwd, "sleep 60").unwrap();
+        rt.spawn_named("lane-2", &cwd, "sleep 60").unwrap();
+        let (metas, starts) = rt.list_windows_meta_with_starts().unwrap();
+        assert_eq!(metas, rt.list_windows_meta().unwrap());
+        assert_eq!(metas.len(), 2);
+        for meta in &metas {
+            assert_eq!(
+                starts.get(&meta.wid).copied(),
+                SessionBackend::window_started_at(&rt, &meta.name),
+                "{} must report the same start either way",
+                meta.name
+            );
+            assert!(starts.contains_key(&meta.wid));
+        }
+    }
+
+    #[test]
+    fn configure_commands_are_safe_to_chain_into_one_tmux_call() {
+        for pipe in [None, Some("pbcopy"), Some("xclip -selection clipboard -in")] {
+            let commands = TmuxRuntime::configure_commands(pipe);
+            assert_eq!(commands.len(), 15);
+            for command in &commands {
+                assert!(matches!(command[0].as_str(), "set" | "bind"), "{command:?}");
+                // tmux reads an argument ending in `;` as a command separator, so no argument
+                // of a chained command may end with one.
+                assert!(command.iter().all(|arg| !arg.ends_with(';')), "{command:?}");
+            }
+            let copy_mode = &commands[4];
+            assert_eq!(
+                copy_mode.last().map(String::as_str),
+                Some(pipe.unwrap_or("copy-selection-and-cancel"))
+            );
+        }
+    }
+
+    #[test]
+    fn configure_applies_every_option_and_binding_in_one_pass() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-configure-{}", std::process::id()));
+        // `spawn_named` calls `configure` once the server exists.
+        rt.spawn_named("lane-1", &std::env::temp_dir(), "sleep 60")
+            .unwrap();
+        let global = |name: &str| rt.run(&["show-options", "-gv", name]).unwrap();
+        assert_eq!(global("exit-empty").trim(), "off");
+        assert_eq!(global("mouse").trim(), "on");
+        assert_eq!(global("history-limit").trim(), "50000");
+        assert_eq!(global("status-interval").trim(), "0");
+        // The last option in the list proves the sequence ran to its end.
+        assert_eq!(global("status-right-length").trim(), "60");
+        assert!(global("status-right").contains("back to repomon"));
+        let root_keys = rt.run(&["list-keys", "-T", "root"]).unwrap();
+        assert!(
+            root_keys
+                .lines()
+                .any(|line| line.contains("F12") && line.contains("detach-client")),
+            "{root_keys}"
+        );
+        let copy_keys = rt.run(&["list-keys", "-T", "copy-mode-vi"]).unwrap();
+        assert!(
+            copy_keys
+                .lines()
+                .any(|line| { line.contains("MouseDragEnd1Pane") && line.contains("-and-cancel") }),
+            "{copy_keys}"
+        );
+    }
+
+    #[test]
+    fn a_blocked_tmux_command_does_not_stall_other_callers() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-unlocked-{}", std::process::id()));
+        rt.spawn_named("lane-1", &std::env::temp_dir(), "sleep 60")
+            .unwrap();
+
+        // `wait-for` parks its client until another client signals the channel: a stand-in for
+        // any tmux call that is slow to return.
+        let blocked = {
+            let rt = rt.clone();
+            std::thread::spawn(move || rt.run(&["wait-for", "repomon-test-gate"]))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!blocked.is_finished(), "the gate must still be closed");
+
+        // While that call is parked, every other caller still gets served. Holding the socket
+        // lock across the child, as before, would make these wait out its whole deadline.
+        let started = std::time::Instant::now();
+        assert_eq!(rt.list_windows().unwrap(), ["lane-1"]);
+        assert!(rt.has_named("lane-1").unwrap());
+        rt.capture_named("lane-1", None).unwrap();
+        rt.spawn_named("lane-2", &std::env::temp_dir(), "sleep 60")
+            .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "other tmux calls were held up for {:?}",
+            started.elapsed()
+        );
+
+        rt.run(&["wait-for", "-S", "repomon-test-gate"]).unwrap();
+        blocked.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_failed_listing_is_an_error_and_never_an_absent_window() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-unknown-{}", std::process::id()));
+        // No server at all: genuinely nothing there, and that is an answer.
+        assert!(!rt.has_named("lane-1").unwrap());
+        rt.spawn_named("lane-1", &std::env::temp_dir(), "sleep 60")
+            .unwrap();
+        assert!(rt.has_named("lane-1").unwrap());
+        assert!(!rt.has_named("lane-9").unwrap());
+        assert!(SessionBackend::has_named(&rt, "lane-1").unwrap());
+
+        // A command tmux rejects outright is an error to the caller, not an empty listing.
+        let rejected = rt.run_allow_absent(&["list-windows", "-t", rt.session(), "--no-such-flag"]);
+        assert!(rejected.is_err(), "{rejected:?}");
+    }
+
+    #[test]
+    fn a_reply_about_another_window_is_not_an_answer() {
+        let sep = DISPLAY_FIELD_SEP;
+        assert_eq!(
+            TmuxRuntime::answer_for_window(&format!("lane-1{sep}0 4242\n"), "lane-1").as_deref(),
+            Some("0 4242")
+        );
+        // tmux fell back to a sibling: the reply is well formed and about the wrong window.
+        assert_eq!(
+            TmuxRuntime::answer_for_window(&format!("lane-2{sep}0 5151\n"), "lane-1"),
+            None
+        );
+        // A name that merely starts with the one asked for is still another window.
+        assert_eq!(
+            TmuxRuntime::answer_for_window(&format!("lane-1-2{sep}0 5151\n"), "lane-1"),
+            None
+        );
+        // An empty answer for the right window is an answer; no reply at all is not.
+        assert_eq!(
+            TmuxRuntime::answer_for_window(&format!("lane-1{sep}\n"), "lane-1").as_deref(),
+            Some("")
+        );
+        assert_eq!(TmuxRuntime::answer_for_window("", "lane-1"), None);
+    }
+
+    #[test]
+    fn a_dead_windows_name_never_answers_for_its_live_sibling() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-sibling-{}", std::process::id()));
+        let cwd = std::env::temp_dir();
+        rt.spawn_named("lane-1", &cwd, "sleep 60").unwrap();
+        rt.spawn_named("lane-2", &cwd, "sleep 60").unwrap();
+        assert!(SessionBackend::window_is_alive(&rt, "lane-2").unwrap());
+        rt.kill_named("lane-2").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rt.has_named("lane-2").unwrap() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(rt.list_windows().unwrap(), ["lane-1"]);
+
+        // tmux 3.4 itself still answers `display-message -t <session>:=lane-2`, about lane-1 and
+        // with exit status zero. That is the trap; nothing below may fall into it.
+
+        // Every per-window question about the dead name reports absence, not the sibling.
+        assert_eq!(
+            rt.display_for_window("lane-2", "#{pane_pid}").unwrap(),
+            None
+        );
+        assert!(!SessionBackend::window_is_alive(&rt, "lane-2").unwrap());
+        assert_eq!(SessionBackend::window_started_at(&rt, "lane-2"), None);
+        assert_eq!(rt.window_process_fingerprint("lane-2").unwrap(), None);
+        assert_eq!(rt.cursor_named("lane-2"), None);
+        assert_eq!(rt.size_named("lane-2"), None);
+        assert!(!rt.alternate_on_named("lane-2"));
+        assert_eq!(rt.pane_pid("lane-2"), None);
+        let scroll = ScrollEvent {
+            up: true,
+            ticks: 1,
+            col: 1,
+            row: 1,
+        };
+        assert!(!rt.scroll_if_active_named("lane-2", scroll).unwrap());
+        let stream = SessionBackend::open_byte_stream(&rt, "lane-2");
+        assert!(stream.is_err(), "a stream must not open on a fallback pane");
+
+        // The same questions about the live window still get real answers.
+        assert!(SessionBackend::window_is_alive(&rt, "lane-1").unwrap());
+        assert!(SessionBackend::window_started_at(&rt, "lane-1").is_some());
+        assert!(rt.window_process_fingerprint("lane-1").unwrap().is_some());
+        assert!(rt.size_named("lane-1").is_some());
+        assert!(rt.pane_pid("lane-1").is_some());
+    }
+
+    #[test]
+    fn a_dead_panes_stale_pid_is_never_offered_for_signalling() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-deadpid-{}", std::process::id()));
+        let cwd = std::env::temp_dir();
+        rt.spawn_named("lane-1", &cwd, "sleep 60").unwrap();
+        // A retained pane keeps reporting the pid of a process that no longer exists.
+        let target = rt.exact_target("lane-1");
+        rt.run(&["set-option", "-p", "-t", &target, "remain-on-exit", "on"])
+            .unwrap();
+        rt.run(&["respawn-pane", "-k", "-t", &target, "true"])
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while rt
+            .display_for_window("lane-1", "#{pane_dead}")
+            .unwrap()
+            .as_deref()
+            != Some("1")
+        {
+            assert!(std::time::Instant::now() < deadline, "the pane never died");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let stale = rt.display_for_window("lane-1", "#{pane_pid}").unwrap();
+        assert!(stale.is_some_and(|pid| pid.trim().parse::<u32>().is_ok()));
+        assert_eq!(rt.pane_pid("lane-1"), None);
+        assert!(!SessionBackend::window_is_alive(&rt, "lane-1").unwrap());
+        // Teardown of the dead window still works; it just signals nothing.
+        rt.kill_named("lane-1").unwrap();
+    }
+
+    #[test]
     fn parses_windows_activity_lines() {
         let sep = PROBE_FIELD_SEP;
         let out = format!(
@@ -2184,6 +2664,70 @@ mod tests {
             super::process_fingerprint(pid)
         );
         child.wait().expect("reap the child");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreaped_server_has_no_running_fingerprint() {
+        // Socket recovery asks "is the server I recorded still alive?" with this. A corpse that
+        // answered yes made it wait on a server that could never reply, and refuse to start
+        // another, for as long as the daemon ran.
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a child to outlive its own exit");
+        let pid = child.id();
+        let start = super::process_fingerprint(pid).expect("a running child has a fingerprint");
+        assert_eq!(
+            super::running_process_fingerprint(pid).as_deref(),
+            Some(start.as_str()),
+            "while it runs, both fingerprints agree"
+        );
+
+        child.kill().expect("kill the child");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::process_is_alive(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Unreaped: the plain fingerprint is unchanged, which is exactly the trap.
+        assert_eq!(
+            super::process_fingerprint(pid).as_deref(),
+            Some(start.as_str())
+        );
+        assert_eq!(super::running_process_fingerprint(pid), None);
+        child.wait().expect("reap the child");
+        assert_eq!(super::running_process_fingerprint(pid), None);
+    }
+
+    #[test]
+    fn a_first_command_that_exits_at_once_does_not_take_the_server_down() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        // tmux exits with its last session unless told otherwise. Told in a second command, it
+        // had already exited about half the time here, and the caller got "server exited
+        // unexpectedly" instead of a window it could inspect for the launch error.
+        for round in 0..8 {
+            let rt = TmuxRuntime::isolated(format!("repomon-keep-{}-{round}", std::process::id()));
+            rt.spawn_named("lane-1", &std::env::temp_dir(), "exit 3")
+                .unwrap_or_else(|error| panic!("round {round}: {error}"));
+            assert_eq!(
+                rt.run(&["show-options", "-gv", "exit-empty"])
+                    .unwrap()
+                    .trim(),
+                "off",
+                "round {round}: the server must outlive its first, failed command"
+            );
+            // The window itself is gone, and that is reported as absence, not as an error.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while rt.has_named("lane-1").unwrap() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(!rt.has_named("lane-1").unwrap());
+            // And the next launch reuses the server instead of racing a new one into place.
+            rt.spawn(1, &std::env::temp_dir(), "sleep 60").unwrap();
+            assert!(rt.has_named("lane-1").unwrap());
+        }
     }
 
     #[cfg(unix)]
@@ -2470,11 +3014,11 @@ while True:
         SessionBackend::finish_launch(&rt, &window).unwrap();
         rt.send_key_named(&window, "Enter").unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while rt.has_named(&window) && std::time::Instant::now() < deadline {
+        while rt.has_named(&window).unwrap() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(
-            !rt.has_named(&window),
+            !rt.has_named(&window).unwrap(),
             "successful launches must not retain dead panes"
         );
     }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::error::Result;
 use crate::model::LaneId;
 
-use super::tmux::{TmuxRuntime, WindowMeta};
+use super::tmux::{TmuxRuntime, WindowMeta, WindowStarts};
 
 /// Describes a launch using a configured base command, arguments, working directory, and
 /// environment overrides; shell backends quote appended arguments and assignments, while direct
@@ -178,6 +178,18 @@ pub trait SessionBackend: Send + Sync {
             .collect())
     }
 
+    /// [`Self::list_windows_meta`] together with each window's creation time, keyed by window id.
+    /// The overlay asks for both on every refresh, so a backend that can answer in one round
+    /// trip overrides this; the default asks window by window.
+    fn list_windows_meta_with_starts(&self) -> Result<(Vec<WindowMeta>, WindowStarts)> {
+        let windows = self.list_windows_meta()?;
+        let starts = windows
+            .iter()
+            .filter_map(|w| self.window_started_at(&w.name).map(|at| (w.wid, at)))
+            .collect();
+        Ok((windows, starts))
+    }
+
     /// Persist a transcript identity on a named window when the backend supports it.
     fn set_window_session(&self, _window: &str, _session_id: &str) -> Result<()> {
         Ok(())
@@ -325,16 +337,17 @@ pub trait SessionBackend: Send + Sync {
     // ---- provided helpers (backend-agnostic, built on `list_windows` + the shared lane/window
     // naming convention, which is identical across backends) ----
 
-    /// Is there a window with this exact name?
-    fn has_named(&self, name: &str) -> bool {
-        self.list_windows()
-            .map(|w| w.iter().any(|x| x == name))
-            .unwrap_or(false)
+    /// Is there a window with this exact name? `Err` means the listing itself failed, which is
+    /// not an answer: a caller must never act on it as though the window were gone.
+    fn has_named(&self, name: &str) -> Result<bool> {
+        Ok(self.list_windows()?.iter().any(|x| x == name))
     }
 
-    /// Does `lane`'s first agent slot window exist?
+    /// Does `lane`'s first agent slot window exist? A convenience that reads a failed listing
+    /// as "no"; anything that acts on the answer must use [`Self::has_named`] instead.
     fn has_window(&self, lane: LaneId) -> bool {
         self.has_named(&TmuxRuntime::window_name(lane))
+            .unwrap_or(false)
     }
 
     /// `lane`'s live agent windows, in slot order.

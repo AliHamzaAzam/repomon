@@ -29,6 +29,11 @@ pub enum Error {
     #[error("local llm error: {0}")]
     LocalLlm(String),
 
+    /// A helper process outlived its deadline and was killed. This never means its target is
+    /// absent: the answer is unknown, so callers keep their last known state.
+    #[error("timed out: {0}")]
+    Timeout(String),
+
     #[error("{0}")]
     Other(String),
 }
