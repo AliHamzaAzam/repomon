@@ -805,6 +805,10 @@ summary:focus-visible,
 }
 .home-section-head h2 { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .home-section-head h2 > span { color: var(--muted); font: 400 11px var(--font-mono); }
+/* Where an answer given from this board is confirmed. Present even when empty, so the
+   announcement is heard and nothing shifts when it appears. */
+.home-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; margin-left: auto; color: var(--muted); font-size: 12px; }
+.home-status svg { flex: none; color: var(--signal); }
 
 .home-strip {
   display: grid;
@@ -837,8 +841,14 @@ summary:focus-visible,
 .home-age { display: flex; justify-content: flex-end; font: 11px var(--font-mono); color: var(--muted); }
 
 /* An attention row. State and age close the first line, as they do on every row; the second
-   line holds what the agent asked. The row is still one control: its button stretches over the
-   whole strip. */
+   line holds what the agent asked and what can be done about it. The row is still one control:
+   its button stretches over the whole strip, and the choices sit above that. */
+.home-attention-slot {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--motion-snap) var(--ease-snap), opacity var(--motion-snap) var(--ease-snap);
+}
+.home-attention-slot.is-leaving { grid-template-rows: 0fr; overflow: hidden; opacity: 0; }
 .home-attention {
   position: relative;
   display: grid;
@@ -865,11 +875,20 @@ summary:focus-visible,
   color: var(--muted);
   font: 12px var(--font-mono);
 }
+/* What is being approved, when the dialog shows it: the command or the file, in the content
+   colour so it is not mistaken for the agent's sentence. */
+.home-question-body { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; color: var(--foreground); }
+.home-question-more { flex: none; color: var(--muted); }
+/* Long choices give way before the question does: the group is capped and its labels truncate. */
+.home-answers { position: relative; z-index: 1; grid-column: 3; display: flex; justify-content: flex-end; gap: 6px; min-width: 0; max-width: min(34rem, 52cqi); }
 .home-answer {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 0 1 auto;
+  min-width: 2.5rem;
   min-height: 24px;
+  max-width: 15rem;
   padding: 2px 10px;
   border: 1px solid var(--line);
   border-radius: 0.375rem;
@@ -877,9 +896,21 @@ summary:focus-visible,
   color: var(--foreground);
   font: 500 11px var(--font-sans);
   white-space: nowrap;
+  transition: background-color var(--motion-tap) var(--ease-tap), border-color var(--motion-tap) var(--ease-tap);
 }
+.home-answer.is-short { flex-shrink: 0; }
+.home-answer:hover:not(:disabled) { border-color: var(--muted); }
+.home-answer.is-primary { border-color: var(--signal); background: var(--signal); color: var(--background); }
+.home-answer.is-primary:hover:not(:disabled) { border-color: var(--foreground); }
+.home-answer:disabled { cursor: default; }
+.home-attention.is-sending .home-answer { opacity: 0.55; }
 /* The row itself opens the lane. This is that action made visible, not a second control. */
 .home-answer-open { grid-column: 3; justify-self: end; }
+/* A choice's number shows while the keyboard is on its row, which is when the number works.
+   Pointer focus is left out: a button that grew under the pointer could lose the click. */
+.home-answer-key { display: none; color: var(--muted); font: 10px var(--font-mono); }
+.home-answer.is-primary .home-answer-key { color: inherit; }
+.home-attention:has(:focus-visible) .home-answer-key { display: inline; }
 
 /* Zero urgency: the quiet summary takes the attention header's place. */
 .home-quiet { padding: 18px 24px; font-size: 13px; }
@@ -1307,6 +1338,12 @@ summary:focus-visible,
 .context-pr { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 10px 0; text-align: left; line-height: 1.6; font-size: 12px; border-bottom: 1px solid var(--line); }
 .context-pr svg { flex-shrink: 0; }
 .home-context { display: none; }
+/* Long choices take a line of their own until the pane is wide enough to seat them beside the
+   question without truncating either. */
+@container (max-width: 1279px) {
+  .home-attention.has-long-choices .home-question,
+  .home-attention.has-long-choices .home-answers { grid-column: 2 / -1; max-width: none; }
+}
 /* Two lane columns arrive before the rail does: a pane this wide has room for them, and one
    column would leave most of each row empty. */
 @container (min-width: 960px) {

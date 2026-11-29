@@ -34,9 +34,22 @@ describe("index.css Home board", () => {
     expect(rule(".home-compose .home-compose-field .home-compose-input:focus-visible")).toContain("outline: none;");
   });
 
+  it("gives every inline answer a 24px target and never truncates a short one", () => {
+    expect(rule(".home-answer")).toContain("min-height: 24px;");
+    expect(rule(".home-answer.is-short")).toContain("flex-shrink: 0;");
+    expect(rule(".home-answer.is-primary")).toContain("background: var(--signal); color: var(--background);");
+  });
+
   it("makes the whole attention row the lane's button and rings the row when it has focus", () => {
     expect(rule(".home-attention-open::after")).toContain("position: absolute; inset: 0;");
     expect(rule(".home-attention .home-attention-open:focus-visible::after")).toContain("outline: 2px solid var(--signal);");
+    // The choices sit above the stretched button so they take their own clicks.
+    expect(rule(".home-answers")).toContain("z-index: 1;");
+  });
+
+  it("lets an answered row leave on the snap spring", () => {
+    expect(rule(".home-attention-slot")).toContain("transition: grid-template-rows var(--motion-snap) var(--ease-snap), opacity var(--motion-snap) var(--ease-snap);");
+    expect(rule(".home-attention-slot.is-leaving")).toContain("grid-template-rows: 0fr;");
   });
 
   it("holds the shared empty block's hover tint where its label keeps 4.5:1", () => {

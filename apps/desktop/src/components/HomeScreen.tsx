@@ -1,7 +1,7 @@
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, untrack, type JSX } from "solid-js";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
-import type { AgentChoice, Lane, PullRequestSummary } from "../bindings";
+import type { AgentChoice, Lane, PendingDialog, PullRequestSummary } from "../bindings";
 import { pullRequests, refreshPullRequests } from "../stores/pullRequests";
 import { isForeground, startVisibilityPolling } from "../stores/visibilityPolling";
 import { fetchAgentChoices, modelChoicesFor, pickDefaultAgent } from "../ipc/agentChoices";
@@ -13,8 +13,10 @@ import type { ActionsStore } from "../stores/actions";
 import { isUnconfirmed, laneIndicatorTitle, laneState, type FleetStore } from "../stores/fleet";
 import {
   formatStripAge,
+  inlineOptions,
   laneTitle,
   needsInputLanes,
+  promptRows,
   provideAttentionQueue,
   recentLanes,
   stripStatus,
@@ -23,6 +25,7 @@ import {
 } from "../stores/home";
 import { plural } from "../plural";
 import Select from "./controls/Select";
+import { dialogSummary, optionLabel, validDialog } from "./ConversationPane";
 import { AgentIcon, IconArrowUp, IconBolt, IconCheck, IconChevronRight, IconFolder, IconGitBranch, IconIdle, IconPlay, IconPlus, IconRefresh, IconStop } from "./icons";
 
 /// Re-fetches the headline cache and the PR list on this cadence, matching the daemon's own
@@ -35,6 +38,23 @@ const HEADLINE_BATCH = 6;
 /// How long Home shows placeholder strips for a fleet that has not synced before it says so.
 /// The same patience the shell gives a dropped connection.
 const UNSYNCED_PATIENCE_MS = 5_000;
+/// How long an answered row takes to leave. Matches `--motion-snap`.
+const ROW_LEAVE_MS = 310;
+/// How long an answered lane is kept out of the attention list while the fleet still reports
+/// the question it was asking. Past this the answer is taken not to have landed.
+const ANSWER_HOLD_MS = 8_000;
+/// How long pointer clicks on the board are ignored after an answer lands. The rows below slide
+/// up under the pointer, and the second half of a double click must not answer the next
+/// question or open whichever lane arrived there.
+const ANSWER_GUARD_MS = 600;
+/// How long the confirmation of an answer stays in the section header.
+const CONFIRMATION_MS = 6_000;
+/// How long a failed dialog read waits before it is tried again.
+const PROMPT_RETRY_MS = 10_000;
+/// A choice this short is never truncated: "Yes" must not give way to its longer neighbours.
+const SHORT_CHOICE = 12;
+/// Past this many characters across a row's choices, a narrow pane gives them their own line.
+const LONG_CHOICES = 28;
 
 // Preserve the strip board, but make the ordinary repo/branch pair its first-class identity.
 // Wide windows show more lanes beside repository context, without stretching each strip.
@@ -107,8 +127,11 @@ function laneRowTitle(lane: Lane, headline: string | null | undefined, status: s
   return lines.join("\n");
 }
 
-function LaneStrip(props: { lane: Lane; headline?: string | null; repeated?: boolean; onOpen: () => void }) {
-  const status = () => stripStatus(props.lane);
+function LaneStrip(props: { lane: Lane; headline?: string | null; repeated?: boolean; answered?: string; onOpen: () => void }) {
+  // An answered lane waits here until the fleet catches up: saying "Decision" for a question
+  // that has just been answered would send the operator back to it.
+  const status = (): ReturnType<typeof stripStatus> =>
+    props.answered !== undefined ? { icon: "check", tone: "muted", label: "Answered" } : stripStatus(props.lane);
   return (
     <button
       type="button"
@@ -118,7 +141,7 @@ function LaneStrip(props: { lane: Lane; headline?: string | null; repeated?: boo
       aria-label={`${laneIdentity(props.lane, props.headline)}${props.repeated ? `, lane ${props.lane.id}` : ""}, ${status().label}`}
       title={laneRowTitle(props.lane, props.headline, status().label)}
     >
-      <StripStatusMark status={status()} title={laneIndicatorTitle(props.lane)} />
+      <StripStatusMark status={status()} title={props.answered !== undefined ? `Answered ${props.answered}` : laneIndicatorTitle(props.lane)} />
       <LaneIdentity lane={props.lane} headline={props.headline} repeated={props.repeated} />
       <span class={`home-state ${STATUS_TONE[status().tone]}`}>{status().label}</span>
       <span class="home-age" title={`Last activity: ${props.lane.last_activity_at}`}>{formatStripAge(props.lane.last_activity_at)}</span>
@@ -126,40 +149,98 @@ function LaneStrip(props: { lane: Lane; headline?: string | null; repeated?: boo
   );
 }
 
-/// A lane that needs the operator. State and age close its first line, as on every row; the
-/// second line holds what the agent asked. The whole row opens the lane.
-function AttentionRow(props: { row: NeedsYouRow; headline?: string | null; repeated?: boolean; onOpen: () => void }) {
+/// A lane that needs the operator. The row opens the lane, as every row does; a short list of
+/// choices is answered in place, by button or by its number while the row has focus.
+function AttentionRow(props: {
+  row: NeedsYouRow;
+  headline?: string | null;
+  repeated?: boolean;
+  /// The dialog read for this row. `undefined` while unread or unreadable, `null` for none.
+  dialog: PendingDialog | null | undefined;
+  /// An answer is on its way to the daemon, for this row or another.
+  busy: boolean;
+  sending: boolean;
+  leaving: boolean;
+  onOpen: () => void;
+  onAnswer: (index: number) => void;
+}) {
   const questionId = createUniqueId();
   const lane = () => props.row.lane;
   const status = () => stripStatus(lane());
+  const options = createMemo(() => inlineOptions(props.dialog));
+  const body = createMemo(() => (props.dialog?.body ?? []).filter((line) => line.trim()));
+  // Choices too long to share a line with the question in a narrow pane get a line of their own.
+  const longChoices = createMemo(() => options().reduce((total, option) => total + optionLabel(option).length, 0) > LONG_CHOICES);
   const question = () => {
+    const dialog = props.dialog;
+    if (dialog) return dialog.title ? `${dialog.title}: "${dialog.question}"` : `"${dialog.question}"`;
     if (props.row.question) return props.row.isQuestion ? `"${props.row.question}"` : props.row.question;
     return status().label === "Turn complete" ? "Ready for your review" : "Waiting on you";
   };
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+    if (!/^[1-9]$/.test(event.key)) return;
+    const index = Number(event.key) - 1;
+    if (index >= options().length) return;
+    event.preventDefault();
+    props.onAnswer(index);
+  }
   return (
-    <div class="home-attention">
-      <StripStatusMark status={status()} title={laneIndicatorTitle(lane())} />
-      <button
-        type="button"
-        data-home-row
-        data-lane-id={lane().id}
-        class="home-attention-open"
-        onClick={props.onOpen}
-        aria-label={`${laneIdentity(lane(), props.headline)}${props.repeated ? `, lane ${lane().id}` : ""}, ${status().label}`}
-        aria-describedby={questionId}
-        title={laneRowTitle(lane(), props.headline, status().label)}
-      >
-        <LaneIdentity lane={lane()} headline={props.headline} repeated={props.repeated} />
-      </button>
-      <span class="home-meta">
-        <span class={`home-state ${STATUS_TONE[status().tone]}`}>{status().label}</span>
-        <span class="home-age" title={`Last activity: ${lane().last_activity_at}`}>{formatStripAge(lane().last_activity_at)}</span>
-      </span>
-      <span class="home-question" id={questionId}>
-        <span class="truncate">{question()}</span>
-      </span>
-      {/* The row itself opens the lane. This is that action made visible, not a second control. */}
-      <span class="home-answer home-answer-open" aria-hidden="true">Open</span>
+    <div class="home-attention-slot" classList={{ "is-leaving": props.leaving }} inert={props.leaving || undefined} aria-hidden={props.leaving ? "true" : undefined}>
+      <div class="home-attention" classList={{ "is-sending": props.sending, "has-long-choices": longChoices() }}>
+        <StripStatusMark status={status()} title={laneIndicatorTitle(lane())} />
+        <button
+          type="button"
+          data-home-row
+          data-lane-id={lane().id}
+          class="home-attention-open"
+          onClick={props.onOpen}
+          onKeyDown={onKeyDown}
+          aria-label={`${laneIdentity(lane(), props.headline)}${props.repeated ? `, lane ${lane().id}` : ""}, ${status().label}`}
+          aria-describedby={questionId}
+          aria-keyshortcuts={options().length ? options().map((_, index) => String(index + 1)).join(" ") : undefined}
+          title={laneRowTitle(lane(), props.headline, status().label)}
+        >
+          <LaneIdentity lane={lane()} headline={props.headline} repeated={props.repeated} />
+        </button>
+        <span class="home-meta">
+          <span class={`home-state ${STATUS_TONE[status().tone]}`}>{status().label}</span>
+          <span class="home-age" title={`Last activity: ${lane().last_activity_at}`}>{formatStripAge(lane().last_activity_at)}</span>
+        </span>
+        <span class="home-question" id={questionId}>
+          <span class="truncate">{question()}</span>
+          <Show when={body()[0]}>
+            {(line) => (
+              <span class="home-question-body" title={body().join("\n")}>
+                <span class="truncate">{line()}</span>
+                <Show when={body().length > 1}><span class="home-question-more">+{plural(body().length - 1, "line")}</span></Show>
+              </span>
+            )}
+          </Show>
+        </span>
+        <Show
+          when={options().length > 0}
+          fallback={<span class="home-answer home-answer-open" aria-hidden="true">Open</span>}
+        >
+          <div class="home-answers" role="group" aria-label={`Answer ${laneIdentity(lane(), props.headline)}`}>
+            <For each={options()}>
+              {(option, index) => (
+                <button
+                  type="button"
+                  class="home-answer focus-ring"
+                  classList={{ "is-primary": index() === 0, "is-short": optionLabel(option).length <= SHORT_CHOICE }}
+                  disabled={props.busy}
+                  title={option.description ? `${option.text}\n${option.description}` : option.text}
+                  onClick={() => props.onAnswer(index())}
+                >
+                  <span class="home-answer-key" aria-hidden="true">{index() + 1}</span>
+                  <span class="truncate">{optionLabel(option)}</span>
+                </button>
+              )}
+            </For>
+          </div>
+        </Show>
+      </div>
     </div>
   );
 }
@@ -195,6 +276,7 @@ export interface HomeScreenProps {
 
 export default function HomeScreen(props: HomeScreenProps) {
   let inputRef: HTMLInputElement | undefined;
+  let stripsRef: HTMLDivElement | undefined;
   let disposed = false;
   onCleanup(() => { disposed = true; });
 
@@ -364,6 +446,183 @@ export default function HomeScreen(props: HomeScreenProps) {
     void fetchHeadlines(stripLaneIds());
   });
 
+  // --- Answering from Home ---------------------------------------------------------------------
+
+  // Lanes answered from here, until the fleet stops reporting the question they were asked.
+  // `row` and `index` are where the row stood, so it can be seen leaving from that place even
+  // when the fleet has already moved the lane on.
+  const [answered, setAnswered] = createSignal<Record<number, { label: string; fingerprint: string; leaving: boolean; row: NeedsYouRow; index: number }>>({});
+  const [answering, setAnswering] = createSignal<number | null>(null);
+  const [answerProblem, setAnswerProblem] = createSignal<Problem | null>(null);
+  const [confirmation, setConfirmation] = createSignal<string | null>(null);
+  const answerTimers = new Map<number, ReturnType<typeof setTimeout>[]>();
+  let confirmationTimer: ReturnType<typeof setTimeout> | undefined;
+  let problemTimer: ReturnType<typeof setTimeout> | undefined;
+  let guardUntil = 0;
+
+  const answeredFor = (row: NeedsYouRow) => {
+    const done = answered()[row.lane.id];
+    return done && (done.leaving || done.fingerprint === (row.prompt?.fingerprint ?? "")) ? done : undefined;
+  };
+  // What the attention list renders: every lane that needs the operator, less the ones just
+  // answered. A row on its way out is still listed so it can be seen leaving.
+  const attention = createMemo(() => {
+    const rows = needsInput().filter((row) => { const done = answeredFor(row); return !done || done.leaving; });
+    for (const [id, done] of Object.entries(answered())) {
+      if (done.leaving && !rows.some((row) => row.lane.id === Number(id))) rows.splice(Math.min(done.index, rows.length), 0, done.row);
+    }
+    return rows;
+  });
+  const waiting = createMemo(() => attention().filter((row) => !answeredFor(row)));
+  // Answered lanes the fleet still reports as asking. They sit at the head of the recent lanes,
+  // marked Answered, until the next report moves them there for real.
+  const settled = createMemo(() => needsInput().filter((row) => { const done = answeredFor(row); return !!done && !done.leaving; }));
+  const settledIds = createMemo(() => new Set(settled().map((row) => row.lane.id)));
+  const recentList = createMemo(() => [...settled().map((row) => row.lane), ...recent()]);
+  // Rows keyed by lane, so a fleet update repaints a row in place instead of replacing the
+  // element the operator has focus on.
+  const attentionById = createMemo(() => new Map(attention().map((row) => [row.lane.id, row])));
+  const attentionIds = createMemo(() => attention().map((row) => row.lane.id), [] as number[], {
+    equals: (a, b) => a.length === b.length && a.every((id, index) => id === b[index]),
+  });
+
+  function dropAnswered(laneId: number) {
+    for (const timer of answerTimers.get(laneId) ?? []) clearTimeout(timer);
+    answerTimers.delete(laneId);
+    setAnswered((prev) => {
+      if (!(laneId in prev)) return prev;
+      const next = { ...prev };
+      delete next[laneId];
+      return next;
+    });
+  }
+  // The fleet has caught up with an answer once the lane stops asking, or asks something else.
+  createEffect(() => {
+    const rows = new Map(needsInput().map((row) => [row.lane.id, row]));
+    for (const [id, done] of Object.entries(answered())) {
+      if (done.leaving) continue;
+      const row = rows.get(Number(id));
+      if (!row || (row.prompt?.fingerprint ?? "") !== done.fingerprint) dropAnswered(Number(id));
+    }
+  });
+  onCleanup(() => {
+    for (const timers of answerTimers.values()) timers.forEach(clearTimeout);
+    if (confirmationTimer !== undefined) clearTimeout(confirmationTimer);
+    if (problemTimer !== undefined) clearTimeout(problemTimer);
+  });
+
+  // The dialog read for each row, with what the row was asking when it was read.
+  const [dialogs, setDialogs] = createSignal<Record<number, { fingerprint: string; dialog: PendingDialog | null }>>({});
+  const promptInFlight = new Map<number, string>();
+  const promptFailedAt = new Map<number, number>();
+  const [foreground, setForeground] = createSignal(isForeground());
+  onMount(() => {
+    const update = () => setForeground(isForeground());
+    window.addEventListener("focus", update);
+    window.addEventListener("blur", update);
+    document.addEventListener("visibilitychange", update);
+    onCleanup(() => {
+      window.removeEventListener("focus", update);
+      window.removeEventListener("blur", update);
+      document.removeEventListener("visibilitychange", update);
+    });
+  });
+  const dialogFor = (row: NeedsYouRow) => {
+    const read = dialogs()[row.lane.id];
+    return read && read.fingerprint === row.prompt?.fingerprint ? read.dialog : undefined;
+  };
+  // Read the live dialog for the first few rows that are asking something, once per question.
+  // Each read costs the daemon a pane capture, and nobody answers from a window they are not
+  // in, so a background window waits until it is back in front.
+  createEffect(() => {
+    const wanted = promptRows(waiting());
+    if (!foreground()) return;
+    const known = dialogs();
+    for (const row of wanted) {
+      const { window: target, fingerprint } = row.prompt!;
+      const laneId = row.lane.id;
+      if (known[laneId]?.fingerprint === fingerprint || promptInFlight.get(laneId) === fingerprint) continue;
+      if (Date.now() - (promptFailedAt.get(laneId) ?? 0) < PROMPT_RETRY_MS) continue;
+      promptInFlight.set(laneId, fingerprint);
+      void daemonCall("agent.prompt", { lane_id: laneId, window: target })
+        .then((result) => {
+          if (disposed) return;
+          promptFailedAt.delete(laneId);
+          setDialogs((prev) => ({ ...prev, [laneId]: { fingerprint, dialog: validDialog(result?.dialog) ? result.dialog : null } }));
+        })
+        // An unread row offers the lane instead of choices. Nothing is lost by waiting.
+        .catch(() => { promptFailedAt.set(laneId, Date.now()); })
+        .finally(() => { if (promptInFlight.get(laneId) === fingerprint) promptInFlight.delete(laneId); });
+    }
+  });
+  function forgetDialog(laneId: number) {
+    promptFailedAt.delete(laneId);
+    setDialogs((prev) => {
+      if (!(laneId in prev)) return prev;
+      const next = { ...prev };
+      delete next[laneId];
+      return next;
+    });
+  }
+
+  /// Put the keyboard on the next question that can be answered here, so it is one key away:
+  /// the nearest one below the answered row, else the nearest above. With none left it goes to
+  /// the row that took the answered one's place, and with no attention rows at all to the first
+  /// recent lane. Never to the composer, where the next digit would be typed into a task.
+  function focusAfterAnswer(order: NeedsYouRow[], laneId: number) {
+    const index = order.findIndex((row) => row.lane.id === laneId);
+    const remaining = order.filter((row) => row.lane.id !== laneId);
+    const answerable = (row: NeedsYouRow) => inlineOptions(dialogFor(row)).length > 0;
+    const target = remaining.slice(index).find(answerable)
+      ?? remaining.slice(0, index).reverse().find(answerable)
+      ?? remaining[index]
+      ?? remaining[index - 1];
+    const next = target
+      ? stripsRef?.querySelector<HTMLElement>(`[data-home-row][data-lane-id="${target.lane.id}"]`)
+      : stripsRef?.querySelector<HTMLElement>(".home-lane-grid [data-home-row]");
+    next?.focus();
+  }
+
+  async function answer(row: NeedsYouRow, index: number) {
+    const prompt = row.prompt;
+    const dialog = dialogFor(row);
+    const option = dialog?.options[index];
+    const laneId = row.lane.id;
+    if (!prompt || !dialog || !option || answering() !== null || untrack(answered)[laneId]) return;
+    const repo = repoLabel(row.lane);
+    const hadFocus = !!stripsRef?.querySelector(`[data-home-row][data-lane-id="${laneId}"]`)?.closest(".home-attention")?.contains(document.activeElement);
+    setAnswering(laneId);
+    setAnswerProblem(null);
+    try {
+      const result = await daemonCall("agent.answer", { lane_id: laneId, window: prompt.window, choice: index, expect_summary: dialogSummary(dialog) });
+      if (disposed) return;
+      const label = result?.answered?.trim() || optionLabel(option);
+      const order = untrack(waiting);
+      guardUntil = Date.now() + ANSWER_GUARD_MS;
+      setAnswered((prev) => ({ ...prev, [laneId]: { label, fingerprint: prompt.fingerprint, leaving: true, row, index: Math.max(0, order.findIndex((item) => item.lane.id === laneId)) } }));
+      answerTimers.set(laneId, [
+        setTimeout(() => setAnswered((prev) => (prev[laneId] ? { ...prev, [laneId]: { ...prev[laneId], leaving: false } } : prev)), ROW_LEAVE_MS),
+        // Still asking the same thing after this long: the answer did not land. Bring the row
+        // back with a fresh read rather than keep saying Answered.
+        setTimeout(() => { forgetDialog(laneId); dropAnswered(laneId); }, ANSWER_HOLD_MS),
+      ]);
+      setConfirmation(`Answered ${label} · ${repo}`);
+      if (confirmationTimer !== undefined) clearTimeout(confirmationTimer);
+      confirmationTimer = setTimeout(() => setConfirmation(null), CONFIRMATION_MS);
+      if (hadFocus) focusAfterAnswer(order, laneId);
+      void props.fleet.refresh();
+    } catch (cause) {
+      if (disposed) return;
+      // Most often the question changed underneath the row. Read it again.
+      forgetDialog(laneId);
+      setAnswerProblem(problemFrom(`Couldn't answer ${repo}`, cause));
+      if (problemTimer !== undefined) clearTimeout(problemTimer);
+      problemTimer = setTimeout(() => setAnswerProblem(null), 12_000);
+    } finally {
+      setAnswering(null);
+    }
+  }
+
   // --- Starting a task -------------------------------------------------------------------------
 
   async function submit(event: Event) {
@@ -423,18 +682,36 @@ export default function HomeScreen(props: HomeScreenProps) {
     }
   }
 
-  // --- Keyboard --------------------------------------------------------------------------------
+  // --- Pointer and keyboard --------------------------------------------------------------------
 
-  /// Arrow keys follow the board as it is laid out, one column or two.
+  /// Swallow pointer clicks on the board for a moment after an answer lands. A click made from
+  /// the keyboard carries no pointer detail and is let through.
+  function guardClick(event: MouseEvent) {
+    if (event.detail === 0 || Date.now() >= guardUntil) return;
+    event.stopPropagation();
+    event.preventDefault();
+  }
+
+  /// Arrow keys follow the board as it is laid out, one column or two. From a choice button,
+  /// left and right step through that row's choices, and up and down leave for the next row.
   function navigate(event: KeyboardEvent & { currentTarget: HTMLDivElement }) {
     if (!["ArrowDown", "ArrowUp", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
     const active = document.activeElement;
     const down = event.key === "ArrowDown", up = event.key === "ArrowUp";
     const vertical = down || up;
     const direction = down || event.key === "ArrowRight" ? 1 : -1;
+    const answers = active instanceof HTMLElement ? active.closest(".home-answers") : null;
+    if (answers && !vertical) {
+      const buttons = Array.from(answers.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+      const next = buttons[buttons.indexOf(active as HTMLButtonElement) + direction];
+      if (next) { event.preventDefault(); next.focus(); }
+      return;
+    }
     const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("[data-home-row]"))
-      .filter((row) => row.getClientRects().length > 0);
-    const current = rows.find((row) => row === active);
+      .filter((row) => row.getClientRects().length > 0 && !row.closest("[inert]"));
+    const current = answers
+      ? answers.closest(".home-attention")?.querySelector<HTMLElement>("[data-home-row]")
+      : rows.find((row) => row === active);
     if (!current) return;
     const from = current.getBoundingClientRect();
     const candidates = rows.filter((row) => row !== current).map((row) => ({row, rect:row.getBoundingClientRect()}))
@@ -606,12 +883,12 @@ export default function HomeScreen(props: HomeScreenProps) {
             </div>
           </Match>
           <Match when={true}>
-            <div class="home-strips" onKeyDown={navigate}>
+            <div class="home-strips" ref={(element) => { stripsRef = element; element.addEventListener("click", guardClick, true); }} onKeyDown={navigate}>
               <Show when={props.fleet.fleetLanes().length > 0}>
                 <section aria-labelledby={attentionHeading}>
-                  <header class="home-section-head" classList={{ "home-quiet": needsInput().length === 0 }}>
+                  <header class="home-section-head" classList={{ "home-quiet": waiting().length === 0 }}>
                     <Show
-                      when={needsInput().length > 0}
+                      when={waiting().length > 0}
                       fallback={<>
                         <IconCheck size={16} />
                         <h2 id={attentionHeading}>Nothing needs you</h2>
@@ -619,33 +896,49 @@ export default function HomeScreen(props: HomeScreenProps) {
                         <span class="home-quiet-detail">{plural(props.fleet.fleetLanes().length, "lane")}</span>
                       </>}
                     >
-                      <h2 id={attentionHeading}>Needs you <span>{needsInput().length}</span></h2>
+                      <h2 id={attentionHeading}>Needs you <span>{waiting().length}</span></h2>
                     </Show>
+                    <span class="home-status" role="status">
+                      <Show when={confirmation()}>
+                        {(message) => <><IconCheck size={14} /><span class="truncate">{message()}</span></>}
+                      </Show>
+                    </span>
                   </header>
-                  <For each={needsInput()}>
-                    {(row) => (
-                      <AttentionRow
-                        row={row}
-                        headline={headlines()[row.lane.id]}
-                        repeated={repeated(row.lane)}
-                        onOpen={() => props.fleet.setSelectedLaneId(row.lane.id)}
-                      />
+                  <Show when={answerProblem()}>{(failed) => <ProblemNote problem={failed()} />}</Show>
+                  <For each={attentionIds()}>
+                    {(laneId) => (
+                      <Show when={attentionById().get(laneId)}>
+                        {(row) => (
+                          <AttentionRow
+                            row={row()}
+                            headline={headlines()[laneId]}
+                            repeated={repeated(row().lane)}
+                            dialog={dialogFor(row())}
+                            busy={answering() !== null}
+                            sending={answering() === laneId}
+                            leaving={!!answeredFor(row())?.leaving}
+                            onOpen={() => props.fleet.setSelectedLaneId(laneId)}
+                            onAnswer={(index) => void answer(row(), index)}
+                          />
+                        )}
+                      </Show>
                     )}
                   </For>
                 </section>
                 <div class="home-attention-rule" role="separator" aria-label="End of attention strip" />
               </Show>
-              <Show when={recent().length > 0}>
+              <Show when={recentList().length > 0}>
                 <section aria-labelledby={recentHeading}>
                   <header class="home-section-head">
-                    <h2 id={recentHeading}>Recent lanes <span>{recent().length}</span></h2>
+                    <h2 id={recentHeading}>Recent lanes <span>{recentList().length}</span></h2>
                   </header>
-                  <div class="home-lane-grid"><For each={recent()}>
+                  <div class="home-lane-grid"><For each={recentList()}>
                     {(lane) => (
                       <LaneStrip
                         lane={lane}
                         headline={headlines()[lane.id]}
                         repeated={repeated(lane)}
+                        answered={settledIds().has(lane.id) ? answered()[lane.id]?.label : undefined}
                         onOpen={() => props.fleet.setSelectedLaneId(lane.id)}
                       />
                     )}
