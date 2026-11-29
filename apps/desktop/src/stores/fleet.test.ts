@@ -701,6 +701,47 @@ describe("ticketed manual refresh events", () => {
   });
 });
 
+describe("event subscription", () => {
+  const empty = { repos: [], lanes: [], usage: [], terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null };
+
+  it("tries again after a refusal and reloads once it is listening", async () => {
+    vi.useFakeTimers();
+    const subscribe = vi.fn<FleetSource["subscribe"]>()
+      .mockRejectedValueOnce(new Error("daemon connection is still starting"))
+      .mockResolvedValue(() => {});
+    const load = vi.fn(async () => empty);
+    const source: FleetSource = { load, refreshUsage: async () => {}, subscribe };
+    const view = createRoot((dispose) => ({ fleet: createFleetStore(source), dispose }));
+    try {
+      view.fleet.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      const loadsBefore = load.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(999);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(subscribe).toHaveBeenCalledTimes(2);
+      // Events announced during the gap were never heard, so the fleet is read again.
+      expect(load.mock.calls.length).toBeGreaterThan(loadsBefore);
+    } finally { view.fleet.stop(); view.dispose(); vi.useRealTimers(); }
+  });
+
+  it("stops trying when the store stops", async () => {
+    vi.useFakeTimers();
+    const subscribe = vi.fn<FleetSource["subscribe"]>().mockRejectedValue(new Error("refused"));
+    const source: FleetSource = { load: async () => empty, refreshUsage: async () => {}, subscribe };
+    const view = createRoot((dispose) => ({ fleet: createFleetStore(source), dispose }));
+    try {
+      view.fleet.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      view.fleet.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+    } finally { view.dispose(); vi.useRealTimers(); }
+  });
+});
+
 describe("serialized fleet refresh", () => {
   function harness() {
     const pending: Array<{ resolve: (snapshot: Awaited<ReturnType<FleetSource["load"]>>) => void; reject: (error: Error) => void }> = [];

@@ -61,6 +61,9 @@ export interface FleetSnapshot {
   costToday?: number | null;
 }
 
+/// Waits between attempts to subscribe to daemon events after a refusal. The last one repeats.
+const SUBSCRIBE_RETRY_MS = [1000, 3000, 10_000];
+
 export interface FleetSource {
   /// `scope` is advice: a source that always returns everything is correct, only wasteful.
   load(scope?: FleetLoadScope): Promise<FleetSnapshot>;
@@ -804,6 +807,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   }
 
   let subscriptionReady: Promise<void> = Promise.resolve();
+  let subscribeRetry: ReturnType<typeof setTimeout> | undefined;
   type UsageWait = {
     requestId?: number;
     early: Map<number, UsageRefreshed>;
@@ -916,13 +920,29 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     void refresh();
     // Heartbeat poll at 1.2s cadence to ensure fast UI updates without excessive overhead.
     stopPolling = startVisibilityPolling(autoRefresh, 1200);
-    subscriptionReady = source
+    subscriptionReady = subscribe(token);
+  }
+
+  /// Listen for daemon events, trying again for as long as the store runs. A subscription the
+  /// host refused once (its daemon connection was still coming up) used to be dropped for good,
+  /// which left the store on its heartbeat poll alone until the next reconnect.
+  function subscribe(token: number, attempt = 0): Promise<void> {
+    return source
       .subscribe(usageEvent)
       .then((stop) => {
-        if (active && token === loadToken) unsubscribe = stop;
-        else stop();
+        if (!active || token !== loadToken) return stop();
+        unsubscribe = stop;
+        // Whatever was announced while nobody was listening was missed: read it instead.
+        if (attempt > 0) void resync();
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!active || token !== loadToken) return;
+        const delay = SUBSCRIBE_RETRY_MS[Math.min(attempt, SUBSCRIBE_RETRY_MS.length - 1)];
+        subscribeRetry = setTimeout(() => {
+          subscribeRetry = undefined;
+          if (active && token === loadToken) subscriptionReady = subscribe(token, attempt + 1);
+        }, delay);
+      });
   }
 
   function stop() {
@@ -940,6 +960,8 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     if (usageWait) settleUsage(usageWait, undefined);
     stopPolling?.();
     stopPolling = undefined;
+    if (subscribeRetry !== undefined) clearTimeout(subscribeRetry);
+    subscribeRetry = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
   }
