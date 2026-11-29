@@ -142,14 +142,42 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
             // a tree at runtime - otherwise the watch set only reflects startup, and a removed repo
             // keeps churning fsevents until the next restart.
             *ctx_w.watcher.lock().await = Some(watcher);
-            while let Ok(change) = rx.recv().await {
-                // Drop this worktree's cached git state so it re-walks (rate-limited) on the next
-                // list - the only thing that should trigger a fresh gix status walk.
-                ctx_w.lanes.invalidate_state(&change.path);
-                ctx_w.broadcast(
-                    "event.repo.changed",
-                    json!({ "path": change.path.to_string_lossy(), "kind": format!("{:?}", change.kind) }),
-                );
+            loop {
+                match forwarded(rx.recv().await) {
+                    Forward::Change(change) => {
+                        // Drop this worktree's cached git state so it re-walks (rate-limited) on
+                        // the next list - the only thing that should trigger a fresh gix status
+                        // walk. Off the runtime: it resolves every cached worktree path, and a
+                        // slow disk here is what makes this task fall behind in the first place.
+                        let lanes = ctx_w.lanes.clone();
+                        let path = change.path.clone();
+                        let _ = tokio::task::spawn_blocking(move || lanes.invalidate_state(&path))
+                            .await;
+                        ctx_w.broadcast(
+                            "event.repo.changed",
+                            json!({ "path": change.path.to_string_lossy(), "kind": format!("{:?}", change.kind) }),
+                        );
+                    }
+                    Forward::Everything(missed) => {
+                        tracing::warn!(
+                            missed,
+                            "repo watcher fell behind; treating every worktree as changed"
+                        );
+                        // Which trees the dropped changes named is not known, so every worktree
+                        // on record has its cached state marked for a fresh walk.
+                        if let Ok(metas) = ctx_w.store.list_lane_meta().await {
+                            let lanes = ctx_w.lanes.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for meta in metas {
+                                    lanes.invalidate_state(&meta.worktree_path);
+                                }
+                            })
+                            .await;
+                        }
+                        ctx_w.broadcast("event.repo.changed", json!({ "path": null }));
+                    }
+                    Forward::Stop => break,
+                }
             }
         });
     }
@@ -159,6 +187,9 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         let ctx_t = ctx.clone();
         tokio::spawn(async move {
             let mut tick = interval(Duration::from_secs(60));
+            // After a stall, one hint: the default policy fires every tick that was missed in a
+            // burst, and each one makes every client refetch the fleet.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -279,6 +310,32 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
     }
 }
 
+/// What the watcher forwarding loop does with one receive.
+#[derive(Debug)]
+enum Forward {
+    /// One watched tree changed.
+    Change(repomon_core::RepoChange),
+    /// This many changes were dropped before they could be read, so anything may have changed.
+    Everything(u64),
+    /// The watcher is gone.
+    Stop,
+}
+
+/// A receiver that fell behind has lost changes, not its subscription. Ending the loop there, as
+/// a plain `while let Ok(..)` does, silently stops every repo-change notification and every
+/// git-state invalidation for the life of the daemon, the first time the machine is busy enough
+/// to starve this task for a few seconds.
+fn forwarded(
+    received: Result<repomon_core::RepoChange, tokio::sync::broadcast::error::RecvError>,
+) -> Forward {
+    use tokio::sync::broadcast::error::RecvError;
+    match received {
+        Ok(change) => Forward::Change(change),
+        Err(RecvError::Lagged(missed)) => Forward::Everything(missed),
+        Err(RecvError::Closed) => Forward::Stop,
+    }
+}
+
 /// Serve the MCP protocol over stdio for the repomind orchestrator and its workers, reached
 /// either as `repomond mcp` or as the `repomond-mcp` executable.
 async fn run_mcp(socket_override: Option<PathBuf>) {
@@ -304,6 +361,36 @@ async fn run_mcp(socket_override: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lagging_watcher_receiver_means_everything_changed_and_keeps_running() {
+        use repomon_core::watch::ChangeKind;
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<repomon_core::RepoChange>(2);
+        let change = |path: &str| repomon_core::RepoChange {
+            path: PathBuf::from(path),
+            kind: ChangeKind::Worktree,
+        };
+        for path in ["/a", "/b", "/c", "/d"] {
+            tx.send(change(path)).unwrap();
+        }
+
+        // Two of the four were overwritten before this receiver ran.
+        assert!(matches!(forwarded(rx.recv().await), Forward::Everything(2)));
+        // The subscription survives: the retained changes and later ones still arrive.
+        assert!(
+            matches!(forwarded(rx.recv().await), Forward::Change(c) if c.path == Path::new("/c"))
+        );
+        assert!(
+            matches!(forwarded(rx.recv().await), Forward::Change(c) if c.path == Path::new("/d"))
+        );
+        tx.send(change("/e")).unwrap();
+        assert!(
+            matches!(forwarded(rx.recv().await), Forward::Change(c) if c.path == Path::new("/e"))
+        );
+
+        drop(tx);
+        assert!(matches!(forwarded(rx.recv().await), Forward::Stop));
+    }
 
     #[tokio::test]
     async fn ipc_is_bound_before_startup_can_spawn_children() {
