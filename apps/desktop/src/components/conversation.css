@@ -5,7 +5,10 @@
    includes the pending queue and footer below it) - the Latest output pill anchors to this
    element's bottom edge so it tracks the scroll area regardless of how tall the footer or an
    active pending queue currently is, instead of a fixed pixel guess. */
-.conversation-scroll-area { flex:1; min-height:0; position:relative; display:flex; flex-direction:column; }
+.conversation-scroll-area { flex:1; min-height:0; position:relative; display:flex; flex-direction:column; border-bottom:1px solid transparent; }
+/* The footer's boundary. Drawn only while rows continue underneath it: a ledger that ends above
+   the footer needs no rule, and one that scrolls under it must not look like it stops there. */
+.conversation-scroll-area.is-clipped { border-bottom-color:var(--line); }
 .conversation-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; }
 /* Same max-width/padding computation as conversation-pending-inner, so the pill's right edge
    lines up with the ledger's own right edge rather than the pane's outer edge. */
@@ -56,16 +59,18 @@
 .conversation-older { font-size:11px; color:var(--muted); margin:0 calc(var(--conversation-gutter) + var(--conversation-gap)) 24px; }
 .conversation-history-boundary { font-size:11px; color:var(--muted); margin:0 calc(var(--conversation-gutter) + var(--conversation-gap)) 24px; }
 .conversation-footer { flex:none; width:100%; max-width:var(--conversation-width); margin-inline:auto; background:var(--background); padding:0 calc(var(--conversation-edge) + var(--conversation-gutter) + var(--conversation-gap)) 16px; }
-.conversation-terminal-line { display:flex; align-items:baseline; gap:16px; max-width:var(--conversation-track); margin-inline:auto; padding:8px 0; }
+.conversation-terminal-line { display:flex; align-items:center; gap:16px; max-width:var(--conversation-track); margin-inline:auto; padding:4px 0; }
 .conversation-activity { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:10px/1.5 var(--font-mono); color:var(--signal); }
 .conversation-compact-context { display:flex; align-items:baseline; gap:10px; min-width:0; font-size:10px; color:var(--muted); }
 .conversation-compact-context strong { font-weight:500; color:var(--foreground); }
 .conversation-compact-context > span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.conversation-controls { margin-left:auto; font-size:10px; color:var(--muted); }
-.conversation-controls:hover { color:var(--foreground); }
-.conversation-controls + .conversation-tail { margin-left:0; }
-.conversation-tail { display:flex; align-items:center; gap:6px; margin-left:auto; flex-shrink:0; font-size:10px; color:var(--muted); }
-.conversation-tail:hover { color:var(--foreground); }
+/* Both footer actions are 24px targets. The negative inline margin hands the padding back, so
+   their text keeps the body track's edge and the gap it had as bare text. */
+.conversation-controls { display:inline-flex; align-items:center; min-height:24px; padding:4px 6px; margin:0 -6px 0 auto; border-radius:.25rem; font-size:10px; color:var(--muted); }
+.conversation-controls:hover { color:var(--foreground); background:var(--raised); }
+.conversation-controls + .conversation-tail { margin-left:-6px; }
+.conversation-tail { display:flex; align-items:center; gap:6px; min-height:24px; padding:4px 6px; margin:0 -6px 0 auto; border-radius:.25rem; flex-shrink:0; font-size:10px; color:var(--muted); }
+.conversation-tail:hover { color:var(--foreground); background:var(--raised); }
 .conversation-dialog { display:flex; flex-direction:column; gap:10px; padding:14px 16px; max-height:min(60vh, 420px); max-width:var(--conversation-track); margin:0 auto 10px; overflow:auto; background:var(--surface); border-top:2px solid var(--attention); user-select:text; }
 .conversation-question { font:13px/1.5 var(--font-sans); font-weight:600; color:var(--foreground); margin:0; }
 .conversation-question-title { font-weight:500; color:var(--muted); }

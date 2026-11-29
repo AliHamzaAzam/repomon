@@ -353,10 +353,11 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [following, setFollowing] = createSignal(true);
-  // Whether the ledger is taller than its viewport. Read from the element, never assumed: the
-  // Latest output pill is a statement about what is off screen, and has no place on a ledger
-  // that fits.
+  // Whether the ledger is taller than its viewport, and whether its last line is in view. Both
+  // are read from the element, never assumed: the Latest output pill and the rule above the
+  // footer are statements about what is off screen, and neither belongs on a ledger that fits.
   const [overflowing, setOverflowing] = createSignal(false);
+  const [atEnd, setAtEnd] = createSignal(true);
   let scroll!: HTMLDivElement;
   let ledger!: HTMLDivElement;
   let pendingScroll = 0;
@@ -445,6 +446,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     const hidden = scroll.scrollHeight - scroll.clientHeight;
     const overflows = hidden > 8;
     setOverflowing(overflows);
+    setAtEnd(hidden - scroll.scrollTop < 2);
     // A ledger that fits has no bottom to scroll away from. Paging in older rows parks
     // `following` at false to hold the reading position; left there on a ledger that still fits,
     // the next reply long enough to overflow would arrive unfollowed, behind a pill.
@@ -662,7 +664,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
   return <section class="conversation" aria-label="Conversation" onMouseUp={copySelectionToClipboard} onKeyUp={copySelectionToClipboard}>
     <div class="conversation-layout">
     <div class="conversation-main">
-    <div class="conversation-scroll-area">
+    <div class="conversation-scroll-area" classList={{ "is-clipped": overflowing() && !atEnd() }}>
     <div class="conversation-scroll" ref={scroll} onScroll={onLedgerScroll}>
       <div class="conversation-ledger" ref={ledger}>
         <Show when={sourceNote()}>{(note) => <p class="conversation-source-note">{note()}</p>}</Show>
@@ -703,7 +705,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
       </div>
     </Show>
     <footer class="conversation-footer" classList={{"is-pending": !!dialog()}}>
-      <Show when={dialog()} fallback={<div class="conversation-terminal-line"><Show when={transcript.activity() && activityLabel(transcript.activity()!)}>{(label) => <span class="conversation-activity">{label()}</span>}</Show><Show when={props.lane}><span class="conversation-compact-context"><strong>{props.lane!.repo.label ?? props.lane!.repo.name}</strong><span>{props.lane!.worktree.branch ?? "Detached HEAD"}</span><Show when={props.lane!.state?.dirty}><span>{props.lane!.state.dirty.staged} staged · {props.lane!.state.dirty.unstaged} unstaged</span></Show></span></Show><Show when={props.onCommand}><button class="conversation-controls focus-ring" onClick={() => void controls()}>Agent controls</button></Show><button class="conversation-tail focus-ring" onClick={props.onTerminal} aria-label="Expand terminal">Open live terminal <IconChevronRight size={12} /></button></div>}>{(pending) => <PendingDecision dialog={pending()} busy={busy()} onAnswer={(index) => void answer(index)} />}</Show>
+      <Show when={dialog()} fallback={<div class="conversation-terminal-line"><Show when={transcript.activity() && activityLabel(transcript.activity()!)}>{(label) => <span class="conversation-activity">{label()}</span>}</Show><Show when={props.lane}><span class="conversation-compact-context"><strong>{props.lane!.repo.label ?? props.lane!.repo.name}</strong><span>{props.lane!.worktree.branch ?? "Detached HEAD"}</span><Show when={props.lane!.state?.dirty}><span>{props.lane!.state.dirty.staged} staged · {props.lane!.state.dirty.unstaged} unstaged</span></Show></span></Show><Show when={props.onCommand}><button class="conversation-controls focus-ring" onClick={() => void controls()}>Agent controls</button></Show><button class="conversation-tail focus-ring" onClick={props.onTerminal}>Open live terminal <IconChevronRight size={12} /></button></div>}>{(pending) => <PendingDecision dialog={pending()} busy={busy()} onAnswer={(index) => void answer(index)} />}</Show>
       <Show when={error()}><p class="text-xs text-fault px-5 py-2" role="alert">{error()}</p></Show>
       {/* The watch is being re-established after a timeout or a dropped connection. The loaded
           rows stay; say that they may be behind rather than presenting them as live. */}

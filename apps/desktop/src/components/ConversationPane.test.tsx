@@ -272,7 +272,8 @@ describe("session activity, pinned above the composer", () => {
     });
     mount();
     await screen.findByText("Whisking… (33s, 1.1k tokens)");
-    expect(screen.getByRole("button", {name:"Expand terminal"})).toBeInTheDocument();
+    // Named by the words on it, so it can be asked for by voice.
+    expect(screen.getByRole("button", {name:"Open live terminal"})).toBeInTheDocument();
     update([], [], {activity:null});
     await waitFor(() => expect(screen.queryByText(/Whisking/)).not.toBeInTheDocument());
   });
@@ -947,6 +948,7 @@ describe("Latest output pill: only on a ledger that overflows", () => {
     stubScrollMetrics(scrollEl, { scrollHeight: 200, clientHeight: 400, scrollTop: 0 });
     await screen.findByText("Earlier context");
     expect(screen.queryByRole("button", { name: /Latest output/ })).not.toBeInTheDocument();
+    expect(result.container.querySelector(".conversation-scroll-area")).not.toHaveClass("is-clipped");
 
     // A reply long enough to overflow arrives. The reader never left the bottom, so it is followed.
     stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 1600 });
@@ -958,5 +960,20 @@ describe("Latest output pill: only on a ledger that overflows", () => {
     stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 900 });
     fireEvent.scroll(scrollEl);
     expect(await screen.findByRole("button", { name: /Latest output/ })).toBeInTheDocument();
+  });
+
+  it("draws the footer's boundary only while rows continue underneath it", async () => {
+    items = [row("a1", "First answer")];
+    const result = mount();
+    await screen.findByText("First answer");
+    const scrollEl = result.container.querySelector(".conversation-scroll") as HTMLElement;
+    const area = result.container.querySelector(".conversation-scroll-area") as HTMLElement;
+    expect(area).not.toHaveClass("is-clipped");
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 800 });
+    fireEvent.scroll(scrollEl);
+    expect(area).toHaveClass("is-clipped");
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 1600 });
+    fireEvent.scroll(scrollEl);
+    expect(area).not.toHaveClass("is-clipped");
   });
 });

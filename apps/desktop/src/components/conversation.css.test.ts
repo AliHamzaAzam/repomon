@@ -49,3 +49,21 @@ describe("conversation.css gutter tokens at each documented breakpoint", () => {
     expect(at480).toContain("--conversation-edge:8px");
   });
 });
+
+// The footer's two text actions are real targets, and the ledger says when it runs under it.
+describe("conversation.css footer boundary and targets", () => {
+  const raw = readFileSync(path.resolve(process.cwd(), "src/components/conversation.css"), "utf-8");
+  const rule = (selector: string) => raw.match(new RegExp(`(?:^|\\n)${selector.replace(/[.+]/g, "\\$&")}\\s*{[^}]*}`))?.[0] ?? "";
+
+  it("gives Agent controls and Open live terminal a 24px hit area", () => {
+    for (const selector of [".conversation-controls", ".conversation-tail"]) {
+      expect(rule(selector)).toContain("min-height:24px");
+      expect(rule(selector)).toContain("padding:4px 6px");
+    }
+  });
+
+  it("reserves the boundary so drawing it never moves the footer", () => {
+    expect(rule(".conversation-scroll-area")).toContain("border-bottom:1px solid transparent");
+    expect(rule(".conversation-scroll-area.is-clipped")).toContain("border-bottom-color:var(--line)");
+  });
+});
