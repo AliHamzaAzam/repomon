@@ -82,6 +82,13 @@
 .conversation-controls + .conversation-tail { margin-left:-6px; }
 .conversation-tail { display:flex; align-items:center; gap:6px; min-height:24px; padding:4px 6px; margin:0 -6px 0 auto; border-radius:.25rem; flex-shrink:0; font-size:10px; color:var(--muted); }
 .conversation-tail:hover { color:var(--foreground); background:var(--raised); }
+/* After an answer: the same seat the question had, without its attention rule. */
+.conversation-answered { display:flex; align-items:center; gap:10px; max-width:var(--conversation-track); margin:0 auto 6px; padding:8px 8px 8px 12px; background:var(--surface); border:1px solid var(--line); font-size:12px; }
+.conversation-answered-mark { display:flex; flex:none; color:var(--signal); }
+.conversation-answered p { flex:1; min-width:0; margin:0; }
+.conversation-answered-action { display:inline-flex; align-items:center; gap:8px; flex:none; min-height:24px; padding:3px 10px; border:1px solid var(--line); border-radius:.375rem; background:var(--surface); font-size:11px; font-weight:500; }
+.conversation-answered-action:hover { background:var(--raised); }
+.conversation-answered-action kbd { font:10px var(--font-mono); color:var(--muted); }
 .conversation-dialog { display:flex; flex-direction:column; gap:10px; padding:14px 16px; max-height:min(60vh, 420px); max-width:var(--conversation-track); margin:0 auto 10px; overflow:auto; background:var(--surface); border-top:2px solid var(--attention); user-select:text; }
 .conversation-question { font:13px/1.5 var(--font-sans); font-weight:600; color:var(--foreground); margin:0; }
 .conversation-question-title { font-weight:500; color:var(--muted); }

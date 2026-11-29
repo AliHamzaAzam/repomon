@@ -4,7 +4,7 @@ import { daemonCall, type ActivitySnapshot, type TranscriptTarget } from "../ipc
 import { createTranscript, type ConversationRow } from "../stores/transcript";
 import DiffView, { parseDiff } from "./DiffView";
 import { MarkdownRenderer, parseMarkdown } from "./markdown";
-import { AgentIcon, IconChevronDown, IconChevronRight } from "./icons";
+import { AgentIcon, IconCheck, IconChevronDown, IconChevronRight } from "./icons";
 import type { TranscriptDetail } from "./controls/TranscriptDetailToggle";
 import AttachmentComposer from "./controls/AttachmentComposer";
 import ConversationContext from "./ConversationContext";
@@ -19,6 +19,9 @@ import { createInputHistory } from "../stores/inputHistory";
 import { markChatLatency } from "../ipc/chatLatency";
 import { composerDraftKey } from "../stores/composerDrafts";
 import { isForeground } from "../stores/visibilityPolling";
+import { agentStateIn, isUrgentState } from "../stores/fleet";
+import { attentionQueue } from "../stores/home";
+import { chordFor } from "../keymap";
 import { plural } from "../plural";
 import "./conversation.css";
 
@@ -74,6 +77,15 @@ interface PaneProblem { title: string; detail?: string }
 function problem(title: string, cause: unknown): PaneProblem {
   const detail = (cause instanceof Error ? cause.message : String(cause ?? "")).trim();
   return detail ? { title, detail } : { title };
+}
+// How long the line that follows an answer stays up, and how long it waits again when the
+// operator is still on it (pointer over it, or focus inside it) once that time is up.
+const ANSWERED_NOTE_MS = 8000;
+const ANSWERED_NOTE_GRACE_MS = 2000;
+// A long choice is quoted back in full only as far as it stays one glance long.
+function quoteAnswer(label: string): string {
+  const chars = [...label.trim()];
+  return chars.length > 48 ? `${chars.slice(0, 47).join("")}…` : chars.join("");
 }
 function PendingDecision(props: { dialog: PendingDialog; busy: boolean; onAnswer: (index: number) => void }) {
   const optionRefs: (HTMLButtonElement | undefined)[] = [];
@@ -603,6 +615,52 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     autoLoadArmed = false;
     void older();
   }
+  // What follows an answer: a few seconds that say it went through and offer the next lane that
+  // needs the operator, in the place the question just left.
+  const [answeredNote, setAnsweredNote] = createSignal<{ label: string } | null>(null);
+  let noteRef: HTMLDivElement | undefined;
+  let noteTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearNote = () => {
+    if (noteTimer !== undefined) clearTimeout(noteTimer);
+    noteTimer = undefined;
+    setAnsweredNote(null);
+  };
+  const armNoteTimer = (ms: number) => {
+    if (noteTimer !== undefined) clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => {
+      noteTimer = undefined;
+      // Never take a control out from under the pointer or the keyboard.
+      if (noteRef && (noteRef.matches(":hover") || noteRef.contains(document.activeElement))) { armNoteTimer(ANSWERED_NOTE_GRACE_MS); return; }
+      setAnsweredNote(null);
+    }, ms);
+  };
+  function showAnswered(label: string, moveFocus: boolean) {
+    setAnsweredNote({ label });
+    armNoteTimer(ANSWERED_NOTE_MS);
+    // The option that had focus is gone. Put the keyboard on the next step when there is one,
+    // otherwise back in the reply field.
+    if (!moveFocus) return;
+    const next = noteRef?.querySelector<HTMLButtonElement>("button[data-next-lane]");
+    (next ?? root?.querySelector<HTMLTextAreaElement>(".conversation-compose textarea"))?.focus();
+  }
+  onCleanup(() => { if (noteTimer !== undefined) clearTimeout(noteTimer); });
+  // A new question takes the line's place, and a pane that is no longer shown has nobody to tell.
+  createEffect(() => { if (dialog() || !displayed()) clearNote(); });
+  // Lanes other than this one that still need the operator. Read only while the line is up, and
+  // absent when no fleet has been shared with this pane.
+  const waitingElsewhere = createMemo(() => {
+    if (!answeredNote()) return null;
+    const queue = attentionQueue();
+    return queue ? { queue, rows: queue.rows().filter((row) => row.lane.id !== props.target.lane_id) } : null;
+  });
+  // Another agent in this same lane that is waiting on the operator. It is the nearest thing
+  // left to do, so it is offered before any other lane, and "nothing else" is never said over it.
+  const waitingBeside = createMemo(() => {
+    const lane = props.lane;
+    if (!answeredNote() || !lane) return undefined;
+    return lane.agent_sessions.find((session) => !!session.tmux_window && session.tmux_window !== props.target.window && isUrgentState(agentStateIn(lane, session)));
+  });
+  const nextChord = chordFor("fleet.jumpUrgent");
   function focusComposer() {
     root?.querySelector<HTMLTextAreaElement>(".conversation-compose textarea")?.focus();
   }
@@ -612,12 +670,17 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     setBusy(true); setError(null);
     // A poll already on its way describes the dialog being answered here.
     dialogEpoch += 1;
+    const hadFocus = !!root?.querySelector(".conversation-dialog")?.contains(document.activeElement);
+    let answered: string | null = null;
     try {
-      await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current) });
+      const result = await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current) });
       dialogEpoch += 1;
       setDialog(null);
+      const option = current.options[choice];
+      answered = result?.answered?.trim() || (option ? optionLabel(option) : "");
     } catch (cause) { setError(problem("Couldn't send your answer", cause)); await refreshPrompt?.(); }
     finally { setBusy(false); }
+    if (answered !== null) showAnswered(answered, hadFocus);
   }
   async function send(text: string): Promise<boolean> {
     if (!text.trim() || busy() || dialog()) return false;
@@ -733,6 +796,15 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     </Show>
     <footer class="conversation-footer" classList={{"is-pending": !!dialog()}}>
       <Show when={dialog()} fallback={<div class="conversation-terminal-line"><Show when={transcript.activity() && activityLabel(transcript.activity()!)}>{(label) => <span class="conversation-activity">{label()}</span>}</Show><Show when={props.lane}><span class="conversation-compact-context"><strong>{props.lane!.repo.label ?? props.lane!.repo.name}</strong><span>{props.lane!.worktree.branch ?? "Detached HEAD"}</span><Show when={props.lane!.state?.dirty}><span>{props.lane!.state.dirty.staged} staged · {props.lane!.state.dirty.unstaged} unstaged</span></Show></span></Show><Show when={props.onCommand}><button class="conversation-controls focus-ring" onClick={() => void controls()}>Agent controls</button></Show><button class="conversation-tail focus-ring" onClick={props.onTerminal}>Open live terminal <IconChevronRight size={12} /></button></div>}>{(pending) => <PendingDecision dialog={pending()} busy={busy()} onAnswer={(index) => void answer(index)} />}</Show>
+      <Show when={answeredNote()}>{(note) => <div class="conversation-answered" ref={noteRef}>
+        <span class="conversation-answered-mark"><IconCheck size={14} /></span>
+        <p role="status">{note().label ? `Answered ${quoteAnswer(note().label)}.` : "Answered."}<Show when={waitingBeside()} fallback={<Show when={waitingElsewhere()}>{(elsewhere) => <>{" "}{elsewhere().rows.length ? `${plural(elsewhere().rows.length, "more lane")} ${elsewhere().rows.length === 1 ? "needs" : "need"} you.` : "Nothing else needs you."}</>}</Show>}>{" "}Another agent in this lane needs you.</Show></p>
+        <Show when={waitingBeside()} fallback={<Show when={waitingElsewhere()}>{(elsewhere) => <Show when={elsewhere().rows[0]} fallback={<button type="button" class="conversation-answered-action focus-ring" onClick={() => elsewhere().queue.home()}>Back to Home</button>}>
+          {(next) => <button type="button" data-next-lane class="conversation-answered-action focus-ring" aria-label="Next lane that needs you" title={`Open ${next().lane.repo.label ?? next().lane.repo.name}: ${next().lane.worktree.branch ?? next().lane.worktree.name}`} onClick={() => elsewhere().queue.open(next().lane.id)}>Next<Show when={nextChord}><kbd aria-hidden="true">{nextChord}</kbd></Show></button>}
+        </Show>}</Show>}>
+          {(beside) => <Show when={props.onFocusAgent}><button type="button" data-next-lane class="conversation-answered-action focus-ring" onClick={() => props.onFocusAgent?.(beside().tmux_window!)}>Show it</button></Show>}
+        </Show>
+      </div>}</Show>
       <Show when={error()}>{(failed) => <div class="conversation-problem" role="alert"><p class="conversation-problem-title">{failed().title}</p><Show when={failed().detail}><p class="conversation-problem-detail">{failed().detail}</p></Show></div>}</Show>
       {/* The watch is being re-established after a timeout or a dropped connection. The loaded
           rows stay; say that they may be behind rather than presenting them as live. */}

@@ -12,6 +12,7 @@ import {
   formatStripAge,
   laneTitle,
   needsInputLanes,
+  provideAttentionQueue,
   recentLanes,
   stripStatus,
   uniqueBranchName,
@@ -110,6 +111,10 @@ function PrStrip(props: { pr: PullRequestSummary }) {
 
 export default function HomeScreen(props: { fleet: FleetStore }) {
   let inputRef: HTMLInputElement | undefined;
+
+  // The Chat view of a lane is not handed the fleet. This lets it offer the next lane that
+  // needs the operator once it has answered one.
+  provideAttentionQueue(props.fleet);
 
   const [choices, setChoices] = createSignal<AgentChoice[]>([]);
   const [text, setText] = createSignal("");
