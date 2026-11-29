@@ -860,7 +860,26 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
             .await
             {
                 Ok(Ok(c)) => c,
-                _ => continue,
+                _ => {
+                    // Record the attempt. Left out of the map, a failing window stays "always
+                    // due" and is captured again on every 30 ms tick: thirty forks a second,
+                    // exactly when forks are what is failing. Keep what was last shown and
+                    // come back on the doubled interval.
+                    let previous = state.remove(&window);
+                    state.insert(
+                        window,
+                        St {
+                            content: previous
+                                .as_ref()
+                                .map(|s| s.content.clone())
+                                .unwrap_or_default(),
+                            backoff: (interval * 2).min(cap),
+                            last_cap: now,
+                            cursor: previous.and_then(|s| s.cursor),
+                        },
+                    );
+                    continue;
+                }
             };
             // Only the focused pane carries a cursor (the TUI renders it where you're typing) - one
             // extra tmux fork on a single pane, never on background/Grid tiles.
@@ -992,7 +1011,12 @@ pub async fn stream_orchestrator(ctx: Arc<Ctx>) {
         .await
         {
             Ok(Ok(c)) => c,
-            _ => continue,
+            _ => {
+                // A failing capture backs off like an unchanged pane instead of retrying at the
+                // floor for as long as the failure lasts.
+                backoff = (interval * 2).min(cap);
+                continue;
+            }
         };
         // Carry repomind's real cursor so the mediated pane draws it where you're typing (mirrors
         // the focused-lane path in `stream_output`). One extra tmux fork on the single pane.
