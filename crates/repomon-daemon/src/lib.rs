@@ -657,7 +657,11 @@ impl Ctx {
         for sess in &sessions {
             let lanes = sess.viewport.lock().await.clone();
             let focus = sess.viewport_focus.lock().await.clone();
-            let byte_windows = sess.watched_bytes.lock().unwrap().clone();
+            let byte_windows = sess
+                .watched_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             // Byte subscribers already receive output without polling. Other connections
             // may still require captures of the same window.
             // One target per visible lane (its resolved window), deduped across sessions by window.
