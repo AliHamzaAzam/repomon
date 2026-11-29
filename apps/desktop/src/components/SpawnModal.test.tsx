@@ -64,7 +64,7 @@ describe("SpawnModal error rendering", () => {
     const onDone = vi.fn();
     render(() => <SpawnModal lane={dummyLane} onClose={onClose} onDone={onDone} />);
     await screen.findByText("claude-code");
-    fireEvent.click(screen.getByRole("button", { name: "Spawn Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Spawn agent" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(state.spawnWarnings[0]);
     expect(onClose).not.toHaveBeenCalled();
     expect(onDone).toHaveBeenCalledTimes(1);
@@ -83,7 +83,7 @@ describe("SpawnModal error rendering", () => {
     render(() => <SpawnModal lane={dummyLane} onClose={vi.fn()} onDone={vi.fn()} />);
     const claude = await screen.findByRole("radio", { name: "claude-code, default runtime" });
     const codex = screen.getByRole("radio", { name: "codex" });
-    expect(screen.getByRole("radiogroup", { name: "Select Runtime" })).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "Agent" })).toBeInTheDocument();
     expect(claude).toHaveAttribute("aria-checked", "true");
     expect(codex).toHaveAttribute("aria-checked", "false");
     // Roving tab index: one stop for the whole group, not one per tile.
@@ -101,7 +101,7 @@ describe("SpawnModal error rendering", () => {
     render(() => <SpawnModal lane={dummyLane} onClose={vi.fn()} onDone={vi.fn()} />);
 
     await screen.findByText("claude-code");
-    const spawnButton = screen.getByText("Spawn Agent");
+    const spawnButton = screen.getByRole("button", { name: "Spawn agent" });
     fireEvent.click(spawnButton);
 
     const friendlyMsg = await screen.findByText(
@@ -120,7 +120,7 @@ describe("SpawnModal error rendering", () => {
     render(() => <SpawnModal lane={dummyLane} onClose={vi.fn()} onDone={vi.fn()} />);
 
     await screen.findByText("custom-agent");
-    const spawnButton = screen.getByText("Spawn Agent");
+    const spawnButton = screen.getByRole("button", { name: "Spawn agent" });
     fireEvent.click(spawnButton);
 
     const friendlyMsg = await screen.findByText("'custom-agent' isn't installed or not on PATH");
@@ -216,6 +216,6 @@ describe("SpawnModal runtime detection: loading, error, retry, cache", () => {
     state.agents = [];
     render(() => <SpawnModal lane={dummyLane} onClose={vi.fn()} onDone={vi.fn()} />);
     expect(await screen.findByText("No agent runtimes detected on PATH.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Spawn Agent" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Spawn agent" })).toBeDisabled();
   });
 });

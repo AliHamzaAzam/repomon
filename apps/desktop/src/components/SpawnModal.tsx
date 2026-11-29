@@ -215,7 +215,7 @@ export default function SpawnModal(props: {
         : `${choice.name} is not installed, so it cannot be spawned.`;
     }
     const digits = Math.min(choices().length, MAX_DIGIT_SHORTCUTS);
-    const direct = digits > 1 ? `1 to ${digits} picks a runtime, ` : "";
+    const direct = digits > 1 ? `1 to ${digits} picks an agent, ` : "";
     // The mark answers which runtime Enter takes, so the hint is left with its real job: saying
     // that these keys exist at all.
     return `Arrows move, ${direct}Enter spawns.`;
@@ -241,14 +241,14 @@ export default function SpawnModal(props: {
             disabled={busy() || !agent() || spawned()}
             onClick={() => void spawn()}
           >
-            {spawned() ? "Agent started" : busy() ? "Spawning…" : "Spawn Agent"}
+            {spawned() ? "Agent started" : busy() ? "Spawning…" : "Spawn agent"}
           </button>
         </>
       }
     >
       <div class="space-y-4" ref={contentRoot} onKeyDown={onContentKeyDown}>
         <div>
-          <span class="section-label mb-2 block" id={groupLabelId}>Select Runtime</span>
+          <span class="section-label mb-2 block" id={groupLabelId}>Agent</span>
           <Show when={choicesLoading()}>
             <div class="grid gap-2 grid-cols-2" role="status" aria-label="Detecting agent runtimes">
               <For each={[0, 1, 2, 3]}>{() => <div class="h-[52px] animate-pulse rounded-xl border border-line bg-surface" />}</For>
@@ -344,7 +344,7 @@ export default function SpawnModal(props: {
           </Show>
         </div>
         <label class="block">
-          <span class="section-label">Initial Task Description (Optional)</span>
+          <span class="section-label">First task (optional)</span>
           <textarea
             class="focus-ring mt-1.5 min-h-[5rem] w-full resize-y rounded-xl border border-line bg-background p-3 text-xs text-foreground outline-none placeholder:text-muted/60"
             value={task()}
