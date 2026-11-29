@@ -24,6 +24,7 @@ import { reorderAround } from "./ordering";
 import LaneRowMenu from "./LaneRowMenu";
 import { openDaemonLog } from "../ipc/boot";
 import { plural } from "../plural";
+import { formatRelativeTime } from "./relativeTime";
 import RepoExtMenu from "./RepoExtMenu";
 import RepomindRow, { RepomindRowMenu, type RepomindMenuAction } from "./RepomindRow";
 import {
@@ -140,6 +141,16 @@ function LaneRow(props: {
   const branchName = () => props.lane.worktree.branch ?? "detached";
   const dirty = () => dirtyCount(props.lane);
   const sessionCount = () => props.lane.agent_sessions.length;
+  // The second line is the branch when that adds something. On most lanes the title already is
+  // the branch ("main" over "main"), so the line says who is in the lane and how recently it
+  // moved instead of repeating the first.
+  const repeatsTitle = () => branchName() === title();
+  const secondLine = () => {
+    if (!repeatsTitle()) return branchName();
+    const who = sessionCount() > 1 ? plural(sessionCount(), "agent") : primary()?.agent;
+    const when = props.lane.last_activity_at ? formatRelativeTime(props.lane.last_activity_at) : null;
+    return [who ?? "no agent", when].filter(Boolean).join(" · ");
+  };
   // The fleet store holds a lane or agent the latest daemon update left out, until the absence is
   // believable. Say so rather than presenting last-known state as current.
   const unconfirmed = () => isUnconfirmed(props.lane) || props.lane.agent_sessions.some(isUnconfirmed);
@@ -232,6 +243,15 @@ function LaneRow(props: {
               setIsHovered(false);
               props.onContextMenu?.(props.lane, event.clientX, event.clientY);
             }}
+            onKeyDown={(event) => {
+              // The keyboard's way to the same menu a right-click opens.
+              if (event.key !== "ContextMenu" && !(event.key === "F10" && event.shiftKey)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const box = event.currentTarget.getBoundingClientRect();
+              props.onContextMenu?.(props.lane, box.left + 24, box.bottom - 4);
+            }}
+            aria-haspopup="menu"
             aria-current={props.selected ? "true" : undefined}
           >
             {/* Keep status readable while the lane name absorbs truncation. */}
@@ -256,7 +276,7 @@ function LaneRow(props: {
                 >
                   <button
                     type="button"
-                    class="focus-ring flex size-3 items-center justify-center rounded text-muted/40 opacity-60 transition-opacity hover:text-foreground group-hover/lane-row:opacity-100"
+                    class="lane-fold focus-ring flex size-3 items-center justify-center rounded text-muted transition-colors hover:text-foreground"
                     onClick={(e) => {
                       e.stopPropagation();
                       props.toggleCollapse?.();
@@ -294,12 +314,12 @@ function LaneRow(props: {
             {/* Truncate the branch from the left to retain its identifying tail. */}
             <div class="flex min-w-0 items-center gap-1.5">
               <span class="size-3 shrink-0" aria-hidden="true" />
-              <span class="truncate-tail min-w-0 flex-1 font-mono text-[10px] text-muted/70" title={branchName()}>
-                {branchName()}
+              <span class={`${repeatsTitle() ? "truncate text-left" : "truncate-tail"} min-w-0 flex-1 font-mono text-[10px] text-muted`} title={branchName()}>
+                {secondLine()}
               </span>
               <Show when={props.lane.state.merged && !props.lane.worktree.is_main}>
                 <span
-                  class="shrink-0 font-mono text-[9px] uppercase tracking-normal text-muted/60"
+                  class="shrink-0 font-mono text-[10px] uppercase tracking-normal text-muted"
                   title="Every commit on this branch is already in the default branch. The worktree can be removed."
                 >
                   merged
@@ -312,7 +332,7 @@ function LaneRow(props: {
                     aria-label={`${sessionCount()} agents in this lane`}
                     title={`${sessionCount()} agents in this lane`}
                   >
-                    <IconLayers size={9} class="shrink-0 text-muted/70" />
+                    <IconLayers size={9} class="shrink-0 text-muted" />
                     {sessionCount()}
                   </span>
                 </Show>
@@ -321,7 +341,7 @@ function LaneRow(props: {
                     <AgentIcon
                       agent={agentSession().agent}
                       size={10}
-                      class="shrink-0 text-muted/70"
+                      class="shrink-0 text-muted"
                     />
                   )}
                 </Show>
@@ -377,7 +397,7 @@ function LaneRow(props: {
         <div class="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
-            class="focus-ring flex size-3 shrink-0 items-center justify-center rounded text-muted/50 hover:text-foreground"
+            class="lane-fold focus-ring flex size-3 shrink-0 items-center justify-center rounded text-muted hover:text-foreground"
             onClick={(e) => {
               e.stopPropagation();
               props.toggleCollapse?.();
@@ -387,7 +407,7 @@ function LaneRow(props: {
           >
             <IconChevronRight size={10} />
           </button>
-          <span class="truncate text-xs font-medium text-muted/80">{title()}</span>
+          <span class="truncate text-xs font-medium text-muted">{title()}</span>
           <Show when={props.lane.state.merged && !props.lane.worktree.is_main}>
             <span
               class="shrink-0 font-mono text-[9px] uppercase text-muted/60"
@@ -558,7 +578,7 @@ function RepoRenameModal(props: {
       <label class="block">
         <span class="section-label">Display Name</span>
         <input
-          class="focus-ring mt-1.5 h-9 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted/60"
+          class="focus-ring mt-1.5 h-9 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted"
           value={label()}
           placeholder={props.repo.name}
           onInput={(event) => setLabel(event.currentTarget.value)}
@@ -629,6 +649,14 @@ function FleetWaiting(props: { fleet: FleetStore; actions: ActionsStore }) {
 export default function FleetSidebar(props: FleetSidebarProps) {
   const [extMenu, setExtMenu] = createSignal<{ repoId: number; x: number; y: number } | null>(null);
   const [laneMenu, setLaneMenu] = createSignal<{ lane: Lane; x: number; y: number } | null>(null);
+  // Typing in the box and either chip narrow the list the same way, so they share one notion of
+  // "a filter is on": groups with nothing to show are dropped and the empty result offers a way out.
+  const filtering = () => Boolean(props.fleet.query()) || props.fleet.urgentOnly() || props.fleet.runningOnly();
+  const clearFilters = () => {
+    props.fleet.setQuery("");
+    props.fleet.setUrgentOnly(false);
+    props.fleet.setRunningOnly(false);
+  };
   const [repomindMenu, setRepomindMenu] = createSignal<{ x: number; y: number } | null>(null);
   const [renameRepoId, setRenameRepoId] = createSignal<number | null>(null);
   // Manual-mode drag state: which repo is being dragged, and which header is the current
@@ -858,9 +886,16 @@ export default function FleetSidebar(props: FleetSidebarProps) {
           <span class="sr-only">Filter fleet</span>
           <input
             ref={props.searchRef}
-            class="focus-ring h-8 w-full rounded-lg border border-line bg-background pl-8 pr-7 font-sans text-xs text-foreground outline-none placeholder:text-muted/60"
+            class="focus-ring h-8 w-full rounded-lg border border-line bg-background pl-8 pr-7 font-sans text-xs text-foreground outline-none placeholder:text-muted"
             value={props.fleet.query()}
             onInput={(event) => props.fleet.setQuery(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              // Escape empties the box first; the nav's own handler then gets the next one.
+              if (event.key === "Escape" && props.fleet.query()) {
+                event.stopPropagation();
+                props.fleet.setQuery("");
+              }
+            }}
             placeholder="Filter fleet"
           />
           <span class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted">
@@ -951,7 +986,7 @@ export default function FleetSidebar(props: FleetSidebarProps) {
               // The header answers "does anything in here want me?" without expanding the list.
               const repoUrgent = createMemo(() => fleetCounts(laneList()).urgent);
               return (
-                <Show when={laneList().length > 0 || !props.fleet.query()}>
+                <Show when={laneList().length > 0 || !filtering()}>
                   <section class="mb-2.5" aria-label={repoDisplayName(repo)}>
                     <div
                       class={`group/repo-header flex items-center justify-between rounded px-2 py-1 text-muted transition-colors hover:bg-raised/40 ${
@@ -1003,15 +1038,6 @@ export default function FleetSidebar(props: FleetSidebarProps) {
                         <div class="flex items-center gap-0.5 opacity-0 transition-opacity group-hover/repo-header:opacity-100 focus-within:opacity-100">
                           <button
                             type="button"
-                            class="focus-ring flex size-5 items-center justify-center rounded text-muted hover:bg-raised hover:text-signal"
-                            onClick={() => props.actions.newLane(repo.id)}
-                            title={`New lane in ${repoDisplayName(repo)}`}
-                            aria-label={`New lane in ${repoDisplayName(repo)}`}
-                          >
-                            <IconPlus size={12} />
-                          </button>
-                          <button
-                            type="button"
                             class="focus-ring flex size-5 items-center justify-center rounded text-muted hover:bg-raised hover:text-foreground"
                             onClick={() => void props.actions.setRepoHidden(repo, true)}
                             title={`Hide ${repoDisplayName(repo)} (stays registered)`}
@@ -1029,6 +1055,18 @@ export default function FleetSidebar(props: FleetSidebarProps) {
                             <IconClose size={12} />
                           </button>
                         </div>
+                        {/* Starting a lane is the header's main job, so its button is always in
+                            view. Hide and Remove are rare and one of them is destructive: they
+                            stay out of the way until the header is hovered or focused. */}
+                        <button
+                          type="button"
+                          class="focus-ring flex size-5 items-center justify-center rounded text-muted hover:bg-raised hover:text-signal"
+                          onClick={() => props.actions.newLane(repo.id)}
+                          title={`New lane in ${repoDisplayName(repo)}`}
+                          aria-label={`New lane in ${repoDisplayName(repo)}`}
+                        >
+                          <IconPlus size={12} />
+                        </button>
                         <span
                           class="ml-0.5 rounded bg-raised px-1.5 font-mono text-[10px] text-muted"
                           title={`${plural(laneList().length, "lane")} in ${repoDisplayName(repo)}`}
@@ -1112,7 +1150,7 @@ export default function FleetSidebar(props: FleetSidebarProps) {
           <Show when={!props.fleet.visibleLanes().length}>
             <div class="m-2 rounded-xl border border-line bg-surface/40 p-3.5 text-xs leading-relaxed text-muted">
               <Show
-                when={props.fleet.query() || props.fleet.urgentOnly()}
+                when={filtering()}
                 fallback={
                   <Show
                     when={!props.fleet.hiddenRepos().length}
@@ -1133,7 +1171,16 @@ export default function FleetSidebar(props: FleetSidebarProps) {
                   </Show>
                 }
               >
-                No lanes match this filter.
+                <div class="space-y-2 text-center">
+                  <p class="font-medium text-foreground">No lanes match</p>
+                  <button
+                    type="button"
+                    class="focus-ring h-6 rounded-md border border-line bg-surface px-2 text-[11px] font-medium text-foreground transition-colors hover:bg-raised"
+                    onClick={clearFilters}
+                  >
+                    Clear filter
+                  </button>
+                </div>
               </Show>
             </div>
           </Show>

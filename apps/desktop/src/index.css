@@ -974,21 +974,35 @@ summary:focus-visible,
   text-overflow: ellipsis;
 }
 
+/* The fold and unfold chevrons draw at 12px but answer across 20px: the hit area grows outward
+   so the row's layout does not. */
+.lane-fold {
+  position: relative;
+}
+
+.lane-fold::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+/* Tinted badges mix their tint into the surface colour rather than into whatever is behind
+   them, so the word keeps its contrast on a selected or hovered row. */
 .lane-status.is-signal {
   border-color: color-mix(in srgb, var(--signal) 30%, var(--line));
-  background: color-mix(in srgb, var(--signal) 10%, transparent);
+  background: color-mix(in srgb, var(--signal) 8%, var(--surface));
   color: var(--signal);
 }
 
 .lane-status.is-attention {
   border-color: color-mix(in srgb, var(--attention) 35%, var(--line));
-  background: color-mix(in srgb, var(--attention) 12%, transparent);
+  background: color-mix(in srgb, var(--attention) 8%, var(--surface));
   color: var(--attention);
 }
 
 .lane-status.is-fault {
   border-color: color-mix(in srgb, var(--fault) 35%, var(--line));
-  background: color-mix(in srgb, var(--fault) 12%, transparent);
+  background: color-mix(in srgb, var(--fault) 8%, var(--surface));
   color: var(--fault);
 }
 

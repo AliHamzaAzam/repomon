@@ -230,12 +230,13 @@ describe("fleet sidebar hiding", () => {
     // The row grammar is two lines: line 1 carries the name and the status pill, line 2 carries
     // the branch and the counts. A crowded single line was exactly the bug ("Upw... | ma... | 5 |
     // SUBAGENT RUNNING | 69") - the name and branch must never share a line with the pill again.
+    // A named session, so the name and the branch differ and the second line is the branch.
     const alpha = repo(1, "alpha");
-    const testLane = lane(10, alpha, [session({ worktree_id: 10 })]);
+    const testLane = lane(10, alpha, [session({ worktree_id: 10, custom_label: "Checkout flow" })]);
     const { fleet, actions } = stubs([alpha], [testLane]);
     render(() => <FleetSidebar fleet={fleet} actions={actions} />);
 
-    const name = screen.getByText("main", { selector: "span.truncate" });
+    const name = screen.getByText("Checkout flow", { selector: "span.truncate" });
     const pill = screen.getByText("running");
     const branch = screen.getByText("main", { selector: "span.truncate-tail" });
 
@@ -250,6 +251,41 @@ describe("fleet sidebar hiding", () => {
     const branchClasses = branch.className.split(/\s+/);
     expect(branchClasses).toContain("truncate-tail");
     expect(branchClasses).not.toContain("truncate");
+  });
+
+  it("does not repeat the name on the second line when the name is the branch", () => {
+    // "main" over "main" told the operator nothing. The line says who is in the lane instead,
+    // and the branch stays one hover away.
+    const alpha = repo(1, "alpha");
+    const testLane = lane(10, alpha, [session({ worktree_id: 10 })]);
+    const { fleet, actions } = stubs([alpha], [testLane]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getAllByText("main")).toHaveLength(1);
+    const second = screen.getByTitle("main");
+    expect(second.textContent).toMatch(/^claude-code( · .+)?$/);
+  });
+
+  it("opens the lane menu from the keyboard", () => {
+    const alpha = repo(1, "alpha");
+    const { fleet, actions } = stubs([alpha], [lane(10, alpha, [session({ worktree_id: 10 })])]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    const row = screen.getByText("main", { selector: "span.truncate" }).closest("button")!;
+    fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+  });
+
+  it("drops groups with no match under a chip filter and offers a way out", () => {
+    const alpha = repo(1, "alpha");
+    const { fleet, actions } = stubs([alpha], []);
+    const setUrgentOnly = vi.fn();
+    Object.assign(fleet, { urgentOnly: () => true, setUrgentOnly });
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.queryByRole("region", { name: "alpha" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(setUrgentOnly).toHaveBeenCalledWith(false);
   });
 
   it("shows the status pill in one short word, and only for a lane with agents", () => {
