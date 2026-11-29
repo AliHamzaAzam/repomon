@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonEvent } from "../ipc/rpc";
@@ -545,7 +545,10 @@ describe("selecting transcript text copies it, Claude TUI style", () => {
     selection.removeAllRanges();
     selection.addRange(range);
     fireEvent.mouseUp(result.container.querySelector(".conversation")!);
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not copy selection/);
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Couldn't copy the selection")).toHaveClass("conversation-problem-title");
+    // The browser's own words stay available, underneath and apart from the sentence.
+    expect(within(alert).getByText("NotAllowedError: Document is not focused.")).toHaveClass("conversation-problem-detail");
   });
 });
 
@@ -930,6 +933,45 @@ describe("chat-mode first-open latency breakdown (round 9)", () => {
     update([row("a2", "A second reply, not a second first")]);
     await screen.findByText("A second reply, not a second first");
     expect(vi.mocked(markChatLatency).mock.calls.filter(([label]) => label === "first_content_visible")).toHaveLength(1);
+  });
+});
+
+// The reply field as the pane names it for this file's agent kind.
+const replyField = `Reply to ${target.kind}`;
+
+describe("zero state", () => {
+  it("centres a block with the two ways forward when there is no conversation and nothing loading", async () => {
+    items = [];
+    const onTerminal = vi.fn();
+    const result = render(() => <ConversationPane target={target} kind={target.kind} visible onTerminal={onTerminal} />);
+    const title = await screen.findByText("No conversation yet");
+    const block = title.closest(".conversation-empty") as HTMLElement;
+    expect(block).toHaveClass("empty-block");
+    expect(result.container.querySelector(".conversation-ledger")).toHaveClass("is-empty");
+    fireEvent.click(within(block).getByRole("button", { name: "Write a message" }));
+    expect(screen.getByRole("textbox", { name: replyField })).toHaveFocus();
+    fireEvent.click(within(block).getByRole("button", { name: "Open live terminal" }));
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    // The first row replaces it.
+    update([row("a1", "The first real reply")]);
+    await screen.findByText("The first real reply");
+    expect(screen.queryByText("No conversation yet")).not.toBeInTheDocument();
+    expect(result.container.querySelector(".conversation-ledger")).not.toHaveClass("is-empty");
+  });
+
+  it("says the conversation could not be loaded, with the raw reason beneath, instead of calling it empty", async () => {
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      // An unresolved identity with no pane to fall back on: the one failure that is not retried.
+      if (method === "agent.transcript_watch" && (args[0] as { on: boolean }).on) return null as never;
+      if (method === "agent.capture") throw new Error("no such window: lane-7/1");
+      return null;
+    });
+    mount();
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Couldn't load this conversation")).toHaveClass("conversation-problem-title");
+    expect(alert.querySelector(".conversation-problem-detail")).not.toBeEmptyDOMElement();
+    expect(within(alert).getByRole("button", { name: "Open live terminal" })).toBeInTheDocument();
+    expect(screen.queryByText("No conversation yet")).not.toBeInTheDocument();
   });
 });
 

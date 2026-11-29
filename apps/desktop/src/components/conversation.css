@@ -55,7 +55,18 @@
 /* Receipt is unobservable for this agent, not overdue: a quieter note than the pinned queue's. */
 .conversation-delivered { display:inline-block; font:10px var(--font-mono); color:var(--muted); opacity:.7; margin-top:2px; }
 .conversation-source-note { margin:0 calc(var(--conversation-gutter) + var(--conversation-gap)) 24px; font-size:12px; color:var(--muted); }
-.conversation-empty { padding:20px calc(var(--conversation-gutter) + var(--conversation-gap)) 48px; }
+/* The zero state sits in the middle of the body track, at the height the eye rests rather than
+   pinned under the pane header. */
+.conversation-ledger.is-empty { min-height:100%; display:flex; flex-direction:column; justify-content:center; padding-block:28px; }
+/* A failed load or action: what did not happen in plain words, then the exact text it failed
+   with, selectable, in the metadata face. */
+.conversation-problem { max-width:var(--conversation-track); margin-inline:auto; padding:6px 0; }
+.conversation-problem-ledger { max-width:none; margin:0 calc(var(--conversation-gutter) + var(--conversation-gap)) 24px; padding:0; }
+.conversation-problem-title { margin:0; font-size:12px; color:var(--fault); }
+.conversation-problem-detail { margin:2px 0 0; font:10px/1.5 var(--font-mono); color:var(--muted); overflow-wrap:anywhere; user-select:text; }
+.conversation-problem-action { display:inline-flex; align-items:center; min-height:24px; margin-top:6px; padding:4px 8px; border:1px solid var(--line); border-radius:.375rem; background:var(--surface); font-size:11px; }
+.conversation-problem-action:hover { background:var(--raised); }
+.conversation-notice { max-width:var(--conversation-track); margin:0 auto; padding:6px 0; font-size:12px; color:var(--muted); }
 .conversation-older { font-size:11px; color:var(--muted); margin:0 calc(var(--conversation-gutter) + var(--conversation-gap)) 24px; }
 .conversation-history-boundary { font-size:11px; color:var(--muted); margin:0 calc(var(--conversation-gutter) + var(--conversation-gap)) 24px; }
 .conversation-footer { flex:none; width:100%; max-width:var(--conversation-width); margin-inline:auto; background:var(--background); padding:0 calc(var(--conversation-edge) + var(--conversation-gutter) + var(--conversation-gap)) 16px; }

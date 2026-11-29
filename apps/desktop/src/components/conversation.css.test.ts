@@ -66,4 +66,10 @@ describe("conversation.css footer boundary and targets", () => {
     expect(rule(".conversation-scroll-area")).toContain("border-bottom:1px solid transparent");
     expect(rule(".conversation-scroll-area.is-clipped")).toContain("border-bottom-color:var(--line)");
   });
+
+  it("centres the zero state in the ledger instead of pinning it under the header", () => {
+    const empty = rule(".conversation-ledger.is-empty");
+    expect(empty).toContain("min-height:100%");
+    expect(empty).toContain("justify-content:center");
+  });
 });

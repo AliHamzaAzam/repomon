@@ -1175,3 +1175,38 @@ summary:focus-visible,
   .home-lane-grid .home-repo { flex: auto; font-size: 13px; }
   .home-lane-grid .home-title { font-size: 12px; }
 }
+
+/* ---------------------------------------------------------------------------------------------
+   Shared empty and waiting block. Not a Home rule: Home and the Chat pane both use it, and it
+   is kept apart here so any other pane can. An icon tile, a title, one sentence, then at most
+   two actions; an exact error text, when there is one, goes in the detail line.
+   --------------------------------------------------------------------------------------------- */
+.empty-block { display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: 26rem; margin-inline: auto; text-align: center; }
+.empty-block-tile { display: grid; place-items: center; width: 32px; height: 32px; margin-bottom: 6px; border-radius: 0.5rem; background: var(--raised); color: var(--muted); }
+.empty-block-title { margin: 0; font-size: 13px; font-weight: 600; }
+.empty-block-text { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; text-wrap: balance; }
+.empty-block-detail { margin: 0; color: var(--muted); font: 10px/1.5 var(--font-mono); overflow-wrap: anywhere; user-select: text; }
+.empty-block-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 10px; }
+.block-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color var(--motion-tap) var(--ease-tap), border-color var(--motion-tap) var(--ease-tap);
+}
+.block-action:hover:not(:disabled) { background: var(--raised); }
+.block-action.is-primary {
+  border-color: color-mix(in srgb, var(--signal) 40%, transparent);
+  background: color-mix(in srgb, var(--signal) 10%, transparent);
+  color: var(--signal);
+}
+/* The tint stays put on hover: a stronger one drops the label under 4.5:1 in the light theme. */
+.block-action.is-primary:hover:not(:disabled) { border-color: var(--signal); background: color-mix(in srgb, var(--signal) 10%, transparent); }
+.block-action:disabled { cursor: not-allowed; opacity: 0.5; }
