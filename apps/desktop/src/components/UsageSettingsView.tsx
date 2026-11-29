@@ -393,7 +393,7 @@ export default function UsageSettingsView(props: UsageSettingsViewProps) {
           <div class="flex h-7 items-center gap-1.5 rounded-lg border border-line bg-background px-2">
             <IconSearch size={12} class="text-muted" />
             <input
-              class="focus-ring h-full w-40 rounded-xs bg-transparent text-xs text-foreground outline-none placeholder:text-muted/60"
+              class="focus-ring h-full w-40 rounded-xs bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
               placeholder="Filter models"
               value={filter()}
               onInput={(event) => setFilter(event.currentTarget.value)}
@@ -572,7 +572,7 @@ export default function UsageSettingsView(props: UsageSettingsViewProps) {
 
         <div class="flex items-center gap-1.5 border-t border-line pt-3">
           <input
-            class="focus-ring h-7 flex-1 rounded-lg border border-line bg-background px-2 text-xs text-foreground outline-none placeholder:text-muted/60"
+            class="focus-ring h-7 flex-1 rounded-lg border border-line bg-background px-2 text-xs text-foreground outline-none placeholder:text-muted"
             placeholder="Add a model id or family prefix for a future run"
             value={addModel()}
             onInput={(event) => setAddModel(event.currentTarget.value)}

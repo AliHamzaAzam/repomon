@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "generatedAt": "2026-09-10T12:52:47.784759+00:00",
+  "generatedAt": "2026-11-29T00:00:00+00:00",
   "title": "Design System: Repomon desktop",
   "extensions": {
     "shadows": [
@@ -13,13 +13,33 @@
         "name": "modal",
         "value": "0 24px 80px var(--shadow)",
         "purpose": "Existing shared Modal shell."
+      },
+      {
+        "name": "toast",
+        "value": "0 14px 40px var(--shadow)",
+        "purpose": "Toasts in the fleet column."
       }
     ],
     "motion": [
       {
-        "name": "settings-field-transition",
-        "value": "border-color 120ms ease, box-shadow 120ms ease",
-        "purpose": "Existing settings-input boundary transition."
+        "name": "motion-tap",
+        "value": "var(--motion-tap) var(--ease-tap)",
+        "purpose": "110ms hover and press feedback; not a spring."
+      },
+      {
+        "name": "motion-snap",
+        "value": "var(--motion-snap) var(--ease-snap)",
+        "purpose": "310ms spring for controls and for surfaces entering (strip, toasts, dialogs)."
+      },
+      {
+        "name": "motion-play",
+        "value": "var(--motion-play) var(--ease-play)",
+        "purpose": "640ms spring for the view toggle's follower blob."
+      },
+      {
+        "name": "surface-in",
+        "value": "surface-in-down | surface-in-up, 4px and opacity, on motion-snap",
+        "purpose": "Enter motion for the degraded strip, toasts and dialogs. Leaving is immediate."
       },
       {
         "name": "reduced-motion",
@@ -29,8 +49,20 @@
     ],
     "breakpoints": [
       {
+        "name": "phone",
+        "value": "480px"
+      },
+      {
+        "name": "chat-compact-container-max",
+        "value": "800px"
+      },
+      {
         "name": "compact",
         "value": "1100px"
+      },
+      {
+        "name": "toolbar-icons",
+        "value": "1280px"
       },
       {
         "name": "wide",
@@ -45,8 +77,8 @@
         "value": "1200px"
       },
       {
-        "name": "chat-compact-container-max",
-        "value": "800px"
+        "name": "connection-strip-container-max",
+        "value": "1100px"
       }
     ]
   },
@@ -79,9 +111,9 @@
       "name": "View toggle",
       "kind": "nav",
       "refersTo": "view-toggle",
-      "description": "Primary Terminal/Chat representation control; transcript detail uses the existing frameless Select.",
+      "description": "Primary Terminal/Chat representation control: a full pill whose selection is two spring-driven blobs merged by the #repomon-liquid SVG filter. Hidden panes drop the filtered layer. Transcript detail uses the existing frameless Select.",
       "html": "<div class=\"ds-toggle\" role=\"group\" aria-label=\"Agent view\"><button class=\"ds-segment\" aria-pressed=\"false\">Terminal</button><button class=\"ds-segment\" aria-pressed=\"true\">Chat</button></div>",
-      "css": ".ds-toggle{display:inline-flex;padding:0.125rem;border:1px solid var(--line);border-radius:0.25rem;background:var(--raised);}.ds-segment{border:0;border-radius:0.25rem;background:transparent;color:var(--muted);padding:0.25rem 0.625rem;font:12px/1.333333 var(--font-sans);cursor:pointer;transition:color 150ms,background-color 150ms;}.ds-segment[aria-pressed=\"true\"]{background:var(--surface);color:var(--foreground);}.ds-segment:hover{color:var(--foreground);}.ds-segment:focus-visible{outline:2px solid var(--signal);outline-offset:1px;}.ds-segment:disabled{cursor:not-allowed;opacity:0.5;}"
+      "css": ".ds-toggle{position:relative;display:inline-grid;grid-auto-flow:column;grid-auto-columns:1fr;padding:2px;border:1px solid var(--line);border-radius:999px;background:var(--raised);font:12px/1.333333 var(--font-sans);}.ds-segment{position:relative;border:0;border-radius:999px;background:transparent;color:var(--muted);padding:0.25rem 0.7rem;cursor:pointer;transition:color var(--motion-tap) var(--ease-tap);}.ds-segment[aria-pressed=\"true\"]{background:var(--surface);color:var(--foreground);}.ds-segment:hover{color:var(--foreground);}.ds-segment:focus-visible{outline:2px solid var(--signal);outline-offset:1px;}.ds-segment:disabled{cursor:not-allowed;opacity:0.5;}"
     },
     {
       "name": "Status chip",
@@ -105,7 +137,7 @@
       "refersTo": "settings-field",
       "description": "The compact text field used by SettingsModal.",
       "html": "<label class=\"ds-field-label\">Model<input class=\"ds-field\" type=\"text\" placeholder=\"Model name\"></label>",
-      "css": ".ds-field-label{display:block;color:var(--foreground);font:12px/1.45 var(--font-sans);}.ds-field{display:block;margin-top:0.375rem;height:2rem;width:100%;border-radius:0.5rem;border:1px solid var(--line);background:var(--surface);padding:0 0.75rem;color:var(--foreground);font:12px/1.333333 var(--font-sans);}.ds-field::placeholder{color:color-mix(in srgb,var(--muted) 60%,transparent);}.ds-field:focus-visible{outline:2px solid var(--signal);outline-offset:1px;}"
+      "css": ".ds-field-label{display:block;color:var(--foreground);font:12px/1.45 var(--font-sans);}.ds-field{display:block;margin-top:0.375rem;height:2rem;width:100%;border-radius:0.5rem;border:1px solid var(--line);background:var(--surface);padding:0 0.75rem;color:var(--foreground);font:12px/1.333333 var(--font-sans);}.ds-field::placeholder{color:var(--muted);}.ds-field:focus-visible{outline:2px solid var(--signal);outline-offset:1px;}"
     },
     {
       "name": "Turn work disclosure",
@@ -134,6 +166,27 @@
       "description": "Fallback output starts collapsed regardless of detail level. Live pane output is labeled Terminal excerpt; malformed entries are labeled Unformatted entry. Both preserve content in a 160px scrollable excerpt without Writing.",
       "html": "<details class=\"ds-excerpt\"><summary class=\"ds-excerpt-toggle\">Terminal excerpt <span>3 lines</span></summary><pre class=\"ds-excerpt-content\">Preserved terminal output\nSecond line\nThird line</pre></details>",
       "css": ".ds-excerpt{color:var(--muted);font-family:var(--font-sans);}.ds-excerpt-toggle{padding:5px 0;font-size:12px;cursor:pointer;}.ds-excerpt-toggle span{margin-left:8px;}.ds-excerpt-toggle:hover{color:var(--foreground);}.ds-excerpt-toggle:focus-visible{outline:2px solid var(--signal);outline-offset:1px;}.ds-excerpt-content{box-sizing:border-box;max-height:160px;overflow:auto;margin:8px 0 0;padding:10px 12px;background:var(--surface);border:1px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.6 var(--font-mono);}"
+    },
+    {
+      "name": "Degraded-daemon strip",
+      "kind": "custom",
+      "description": "A row of the app grid between the title bar and the workspace. One line: status light, what is happening, how old the fleet on screen is, one action. A second line only when a failure carries a message, a hint and recovery actions. Polite status; alert and fault color only when the daemon has stopped.",
+      "html": "<div class=\"ds-strip\" role=\"status\"><span class=\"ds-strip-lead\"><span class=\"ds-light\"></span><strong>Reconnecting to the daemon.</strong><span class=\"ds-strip-detail\">Showing the fleet as of 14:32. Agents keep running in tmux.</span></span><button class=\"ds-strip-action\" type=\"button\">System health</button></div>",
+      "css": ".ds-strip{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line);background:var(--raised);padding:6px 14px;color:var(--foreground);font:11px/1.45 var(--font-sans);}.ds-strip-lead{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;min-width:0;}.ds-strip-lead strong{font-weight:600;white-space:nowrap;}.ds-strip-detail{color:var(--muted);}.ds-light{align-self:center;width:0.45rem;height:0.45rem;border-radius:999px;background:var(--muted);box-shadow:0 0 0 2px color-mix(in srgb,var(--muted) 22%,transparent);}.ds-strip-action{flex:none;height:24px;border:1px solid var(--line);border-radius:0.375rem;background:var(--surface);padding:0 8px;color:var(--foreground);font:500 11px var(--font-sans);cursor:pointer;}.ds-strip-action:hover{background:var(--background);}.ds-strip-action:focus-visible{outline:2px solid var(--signal);outline-offset:1px;}"
+    },
+    {
+      "name": "Empty state",
+      "kind": "custom",
+      "description": "The one empty state for panels and empty layout cells: icon tile, title, one sentence, optional actions.",
+      "html": "<div class=\"ds-empty\"><span class=\"ds-empty-icon\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\"><path d=\"m4 17 6-6-6-6M12 19h8\"/></svg></span><p class=\"ds-empty-title\">No lane selected</p><p class=\"ds-empty-detail\">Select a lane in the fleet to see its branch and commit history.</p></div>",
+      "css": ".ds-empty{display:flex;flex-direction:column;align-items:center;max-width:17rem;text-align:center;font-family:var(--font-sans);}.ds-empty-icon{display:flex;align-items:center;justify-content:center;width:32px;height:32px;margin-bottom:10px;border:1px solid var(--line);border-radius:0.5rem;background:var(--raised);color:var(--muted);}.ds-empty-title{margin:0;color:var(--foreground);font-size:12px;font-weight:600;}.ds-empty-detail{margin:4px 0 0;color:var(--muted);font-size:11px;line-height:1.5;}"
+    },
+    {
+      "name": "Toast",
+      "kind": "custom",
+      "description": "Bottom left inside the fleet column. Plain title, message, raw text in mono when it differs, close. Leaves after eight seconds unless hovered or focused. Fleet load failures are not toasts.",
+      "html": "<div class=\"ds-toast\" role=\"alert\"><span class=\"ds-toast-body\"><span class=\"ds-toast-title\">That did not work</span><span>The repository could not be added.</span></span><button type=\"button\" aria-label=\"Dismiss error\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><path d=\"M18 6 6 18M6 6l12 12\"/></svg></button></div>",
+      "css": ".ds-toast{display:flex;align-items:flex-start;gap:12px;width:16.5rem;border:1px solid color-mix(in srgb,var(--fault) 30%,var(--line));border-radius:0.75rem;background:var(--surface);padding:12px;color:var(--foreground);font:12px/1.45 var(--font-sans);box-shadow:0 14px 40px var(--shadow);}.ds-toast-body{display:flex;flex:1;flex-direction:column;gap:2px;min-width:0;}.ds-toast-title{font-weight:600;color:var(--fault);}.ds-toast button{display:flex;align-items:center;justify-content:center;width:20px;height:20px;border:0;border-radius:0.25rem;background:transparent;color:var(--muted);cursor:pointer;}.ds-toast button:focus-visible{outline:2px solid var(--signal);outline-offset:1px;}"
     }
   ],
   "narrative": {
@@ -160,22 +213,29 @@
         "name": "The Context Width Rule",
         "body": "Spend wide pane space on compact lane columns and repository context while retaining a bounded transcript and composer.",
         "section": "layout"
+      },
+      {
+        "name": "The Degraded Daemon Rule",
+        "body": "Report a starting, slow, unreachable or stopped daemon in one strip that is a row of the layout. Mark the fleet on screen as a snapshot, never show an empty state before the first sync, and never move the selection to a lane the operator did not choose.",
+        "section": "degraded-states"
       }
     ],
     "dos": [
       "Do reuse the existing CSS custom properties, control components, and SVG icon library.",
       "Do keep state words visible alongside color and preserve focus, selected, and disabled states.",
       "Do retain the existing app tabs and mounted Terminal/Chat session when changing views.",
-      "Do check light and dark themes at 1040x680, 1440x900, and 2000x1000."
+      "Do check light and dark themes at 1040x680, 1440x900, and 2000x1000.",
+      "Do say what a degraded daemon is doing in the strip, mark old state as old, and keep the operator where they were."
     ],
     "donts": [
       "Don't introduce a new palette, font system, decorative assets, emoji, or glyph icons.",
       "Don't depend on a rich headline, model label, timestamp, or valid Markdown for readable identity and content.",
       "Don't replace useful wide-pane context with longer prose or a full-width reply action.",
       "Don't give routine turn notices separate transcript rows or duplicate the daemon's cost text.",
-      "Don't make an observed model label look editable.",
+      "Don't invent model choices; open the current agent's native model controls.",
       "Don't present a terminal excerpt as assistant prose or label fallback output Writing.",
-      "Don't expose full attachment paths as message content or replace a failed preview with an empty image frame."
+      "Don't expose full attachment paths as message content or replace a failed preview with an empty image frame.",
+      "Don't dim --muted with alpha, show an empty state before the first sync, cover controls with a status overlay, or move the selection to a lane the operator did not choose."
     ]
   }
 }

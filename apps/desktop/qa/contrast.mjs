@@ -2,7 +2,7 @@
 // Checks text contrast at 4.5:1 and chart/focus contrast at 3:1 against their theme grounds; an
 // optional selector limits the check to one theme.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -125,6 +125,99 @@ for (const [selector, vars] of blocks) {
   if (!focusOk) failures += 1;
   rows.push(`${focusOk ? "ok  " : "FAIL"} ${focus.toFixed(2).padStart(5)}  focus ring (--signal) on --background (3:1 floor)`);
   console.log(rows.map((row) => `  ${row}`).join("\n"));
+}
+
+// Alpha-dimmed text. A whole token can pass every pair above while `text-muted/70` in a component
+// fails: the class composites the token over whatever is behind it, and nothing above looks at
+// components. So: work out how far --muted can be dimmed before it drops under 4.5:1 on a ground
+// in any theme, then count every dimmed use in src/components that goes further. Files on the
+// cleared list must have none, and the list only grows; the rest are reported so the number is
+// visible and can be driven down one component at a time.
+const DIMMED_TEXT_FREE = [
+  "ConnectionTrouble.tsx",
+  "ControlCenter.tsx",
+  "ExtensionsView.tsx",
+  "FleetSidebar.tsx",
+  "GitExplorerPanel.tsx",
+  "LaneRowMenu.tsx",
+  "MailPanel.tsx",
+  "NewLaneModal.tsx",
+  "PanePicker.tsx",
+  "PolicySettings.tsx",
+  "RepomindPanel.tsx",
+  "SettingsModal.tsx",
+  "SpawnModal.tsx",
+  "SupervisionPanel.tsx",
+  "SystemHealthView.tsx",
+  "TerminalWorkspace.tsx",
+  "UsageSettingsView.tsx",
+  "UsageView.tsx",
+  "controls/ColorField.tsx",
+  "controls/EmptyState.tsx",
+  "controls/Select.tsx",
+  "controls/Switch.tsx",
+];
+
+function dimmedMutedFloor() {
+  // The weakest ratio muted reaches at a given alpha, over every ground of every theme.
+  const weakestAt = (alpha) => {
+    let weakest = Infinity;
+    for (const [selector, vars] of blocks) {
+      if (!vars["--background"]) continue;
+      const resolved = { ...root, ...vars };
+      const muted = parseColor(resolved["--muted"] ?? "");
+      if (!muted) continue;
+      for (const ground of GROUNDS) {
+        const base = parseColor(resolved[ground] ?? "");
+        if (!base) continue;
+        const mixed = muted.map((channel, i) => channel * alpha + base[i] * (1 - alpha));
+        weakest = Math.min(weakest, ratio(mixed, base));
+      }
+    }
+    return weakest;
+  };
+  let lowestPassing = 100;
+  for (let percent = 95; percent >= 5; percent -= 5) {
+    if (weakestAt(percent / 100) >= 4.5) lowestPassing = percent;
+    else break;
+  }
+  return { lowestPassing, weakestAt };
+}
+
+function listComponents(dir, prefix = "") {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) out.push(...listComponents(path.join(dir, entry.name), `${prefix}${entry.name}/`));
+    else if (/\.tsx$/.test(entry.name) && !/\.test\.tsx$/.test(entry.name)) out.push(`${prefix}${entry.name}`);
+  }
+  return out;
+}
+
+if (!only) {
+  const { lowestPassing, weakestAt } = dimmedMutedFloor();
+  const componentsDir = path.resolve(here, "../src/components");
+  const offenders = [];
+  let dimmedUses = 0;
+  for (const file of listComponents(componentsDir)) {
+    const source = readFileSync(path.join(componentsDir, file), "utf-8");
+    const uses = [...source.matchAll(/(?:placeholder:)?text-muted\/(\d+)/g)].filter((match) => Number(match[1]) < lowestPassing);
+    if (uses.length === 0) continue;
+    dimmedUses += uses.length;
+    offenders.push({ file, count: uses.length });
+  }
+  offenders.sort((a, b) => b.count - a.count);
+  console.log("\nalpha-dimmed --muted text");
+  console.log(lowestPassing >= 100
+    ? "  --muted has no headroom: any alpha puts it under 4.5:1 on some ground in some theme"
+    : `  --muted must stay at ${lowestPassing}% or more to hold 4.5:1 on every ground in every theme`);
+  console.log(`  (at 70% the weakest pair is ${weakestAt(0.7).toFixed(2)}:1)`);
+  console.log(`  ${dimmedUses} use(s) below that in ${offenders.length} component(s)`);
+  for (const { file, count } of offenders.slice(0, 12)) console.log(`    ${String(count).padStart(3)}  ${file}`);
+  for (const { file, count } of offenders) {
+    if (!DIMMED_TEXT_FREE.includes(file)) continue;
+    failures += 1;
+    console.log(`  FAIL  ${file} is on the cleared list but has ${count} dimmed use(s)`);
+  }
 }
 
 console.log(failures === 0 ? "\nAll required pairs pass." : `\n${failures} pair(s) below the floor.`);

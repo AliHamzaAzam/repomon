@@ -1,5 +1,5 @@
 import { setAgentStatusRows, setAgentViewDefaults } from "./stores/agentViews";
-import { Show, createEffect, createSignal, onCleanup, onMount } from "solid-js";
+import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 
 import ActionModals from "./components/ActionModals";
 import FleetSidebar from "./components/FleetSidebar";
@@ -31,6 +31,8 @@ import {
   type ConnectionSource,
 } from "./ipc/connection";
 import { daemonCall } from "./ipc/rpc";
+import { translateError } from "./ipc/errors";
+import { plural } from "./plural";
 import { chordFor, formatChord, isMac, matchChord, matchSidebarKey } from "./keymap";
 import BrandLockup from "./components/BrandLockup";
 import { setAgentIconOverrides } from "./components/icons";
@@ -66,16 +68,29 @@ interface AppProps {
 function phaseLabel(phase: ConnectionPhase): string {
   switch (phase) {
     case "starting":
-      return "Starting";
+      return "Starting daemon";
     case "connecting":
       return "Connecting";
     case "connected":
       return "Connected";
     case "retrying":
-      return "Retrying";
+      return "Reconnecting";
     case "stopped":
-      return "Stopped";
+      return "Daemon stopped";
   }
+}
+
+/// What the strip under the title bar is reporting, or null when there is nothing to report.
+/// `slow` is the one state the native phase does not carry: the connection is up but the fleet
+/// loads keep failing, so the screen is showing an old snapshot.
+type DegradedKind = "starting" | "reconnecting" | "stopped" | "slow";
+
+/// How long a toast stays before it leaves on its own. Hovering or focusing it holds it.
+const TOAST_MS = 8000;
+
+function clockTime(at: number | null): string | null {
+  if (at === null) return null;
+  return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
 function formatUptime(totalSeconds?: number): string {
@@ -119,6 +134,11 @@ function App(props: AppProps) {
   const [usageOpen, setUsageOpen] = createSignal(false);
   const [update, setUpdate] = createSignal<AvailableUpdate | null>(null);
   const [appVersion, setAppVersion] = createSignal("");
+  // "App 0.10.1 · daemon 0.10.1", with each half present only when it is known.
+  const versionLine = () =>
+    [appVersion() ? `App ${appVersion()}` : "", connection().daemon?.version ? `daemon ${connection().daemon?.version}` : ""]
+      .filter(Boolean)
+      .join(" · ");
   // Footer discoverability hint for the shortcuts guide, shown for a launch count decided once at
   // mount (see onMount below) rather than recomputed on every render, so it cannot flip mid-session.
   const [showShortcutsHint, setShowShortcutsHint] = createSignal(false);
@@ -504,8 +524,8 @@ function App(props: AppProps) {
     onCleanup(() => window.removeEventListener("keydown", onKey));
   });
 
-  // Delay the disconnect banner for five continuous seconds to suppress restart blips; hide it
-  // immediately on reconnect.
+  // A start or a first connect that takes under five seconds is not worth a line of its own; hide
+  // it immediately on reconnect.
   createEffect(() => {
     const phase = connection().phase;
     if (phase === "connected") {
@@ -513,6 +533,72 @@ function App(props: AppProps) {
       return;
     }
     const timer = setTimeout(() => setSustainedDisconnect(true), 5000);
+    onCleanup(() => clearTimeout(timer));
+  });
+
+  // The one place a degraded daemon is reported. `retrying` and `stopped` show at once: the
+  // native supervisor only reaches them after several failed probes, so they are never a blip,
+  // and they carry the recovery actions. Two failed fleet loads in a row on a live connection
+  // count as slow, because by then the screen is an old snapshot; before the first snapshot
+  // there is nothing on screen at all, so one failure is enough to say why.
+  const degraded = createMemo<DegradedKind | null>(() => {
+    const phase = connection().phase;
+    if (phase === "stopped") return "stopped";
+    if (phase === "retrying") return "reconnecting";
+    if (phase !== "connected") return sustainedDisconnect() ? (phase === "starting" ? "starting" : "reconnecting") : null;
+    return fleet.loadFailures() >= (fleet.synced() ? 2 : 1) ? "slow" : null;
+  });
+  const asOf = createMemo(() => clockTime(fleet.lastSyncedAt()));
+  // Say so once when the daemon comes back, then get out of the way.
+  const [recovered, setRecovered] = createSignal(false);
+  let wasDegraded = false;
+  createEffect(() => {
+    const now = degraded() !== null;
+    if (wasDegraded && !now) {
+      setRecovered(true);
+      const timer = setTimeout(() => setRecovered(false), 2000);
+      onCleanup(() => clearTimeout(timer));
+    } else if (now) {
+      setRecovered(false);
+    }
+    wasDegraded = now;
+  });
+  const stripTitle = (kind: DegradedKind): string => {
+    switch (kind) {
+      case "starting":
+        return "Starting the daemon…";
+      case "reconnecting":
+        return "Reconnecting to the daemon.";
+      case "stopped":
+        return "The daemon is stopped.";
+      case "slow":
+        return "The daemon is slow to answer.";
+    }
+  };
+  const stripDetail = (kind: DegradedKind): string => {
+    const time = asOf();
+    const shown = time ? `Showing the fleet as of ${time}.` : "";
+    if (kind === "starting") return "This can take a few seconds on a busy machine.";
+    if (kind === "slow") return shown || "Waiting for the first fleet snapshot.";
+    return [shown, "Agents keep running in tmux."].filter(Boolean).join(" ");
+  };
+
+  // Toasts: a failed action, and the one-line notice for a lane that stopped being reported.
+  // Fleet load failures are not toasts; the strip above owns them, so a struggling daemon does
+  // not raise a new alert on every poll.
+  const actionError = createMemo(() => {
+    const message = actions.error();
+    return message ? translateError(message) : null;
+  });
+  const [toastHeld, setToastHeld] = createSignal(false);
+  createEffect(() => {
+    if (!actions.error() || toastHeld()) return;
+    const timer = setTimeout(() => actions.dismissError(), TOAST_MS);
+    onCleanup(() => clearTimeout(timer));
+  });
+  createEffect(() => {
+    if (!fleet.laneNotice() || toastHeld()) return;
+    const timer = setTimeout(() => fleet.dismissLaneNotice(), TOAST_MS);
     onCleanup(() => clearTimeout(timer));
   });
 
@@ -545,7 +631,7 @@ function App(props: AppProps) {
   // unreachable the connection rail grows a second line of recovery actions, and a fixed row
   // clipped them at the bottom of the window.
   return (
-    <div class="grid h-screen min-h-[36rem] grid-rows-[35px_minmax(0,1fr)_auto] overflow-hidden bg-background text-foreground">
+    <div class="grid h-screen min-h-[36rem] grid-rows-[35px_auto_minmax(0,1fr)_auto] overflow-hidden bg-background text-foreground">
       <WindowChromeHeader>
         <BrandLockup
           heading
@@ -554,12 +640,15 @@ function App(props: AppProps) {
           activateLabel="About Repomon"
         />
 
-        <div class="header-toolbar flex min-w-0 items-center" role="group" aria-label="Panels">
+        {/* Nine destinations in chord order (mod+1 to mod+9), so position doubles as the
+            shortcut. One hairline sets Settings apart; the open ones carry a filled pill, at a
+            constant weight so opening a panel never nudges its neighbours. */}
+        <div class="header-toolbar flex min-w-0 items-center gap-0.5" role="group" aria-label="Panels">
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "git"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("git")}
@@ -570,13 +659,12 @@ function App(props: AppProps) {
             <IconGitBranch size={13} />
             <span class="toolbar-label">Git</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <div class="flex items-center">
             <button
               type="button"
-              class={`focus-ring flex h-7 items-center gap-1.5 rounded-l px-2 text-xs font-medium transition-colors ${
+              class={`focus-ring flex h-7 items-center gap-1.5 rounded-l-md px-2 text-xs font-medium transition-colors ${
                 isEditorActive()
-                  ? "text-signal font-semibold"
+                  ? "bg-raised text-signal"
                   : "text-muted hover:text-foreground"
               }`}
               onClick={toggleEditor}
@@ -589,9 +677,9 @@ function App(props: AppProps) {
             </button>
             <button
               type="button"
-              class={`focus-ring flex h-7 items-center rounded-r px-1 text-xs transition-colors ${
+              class={`focus-ring flex h-7 items-center rounded-r-md px-1 text-xs transition-colors ${
                 repomindOpen() && rightPanelTab() === "editor"
-                  ? "text-signal font-semibold"
+                  ? "bg-raised text-signal"
                   : "text-muted hover:text-foreground"
               }`}
               onClick={(e) => {
@@ -604,11 +692,10 @@ function App(props: AppProps) {
               <IconChevronDown size={10} />
             </button>
           </div>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
-              usageOpen() ? "text-signal font-semibold" : "text-muted hover:text-foreground"
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
+              usageOpen() ? "bg-raised text-signal" : "text-muted hover:text-foreground"
             }`}
             onClick={() => {
               workspace.setMultitasking(false);
@@ -622,7 +709,6 @@ function App(props: AppProps) {
             <IconMeter size={13} />
             <span class="toolbar-label">Usage</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <ControlCenter
             fleet={fleet}
             notifications={notifications}
@@ -630,12 +716,11 @@ function App(props: AppProps) {
             actions={actions}
             onPanelCommand={runPanelCommand}
           />
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               workspace.multitasking()
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={workspace.toggleMultitasking}
@@ -646,12 +731,11 @@ function App(props: AppProps) {
             <IconMultitask size={13} />
             <span class="toolbar-label">Multitasking</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               extensionsOpen()
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => {
@@ -665,12 +749,11 @@ function App(props: AppProps) {
             <IconExtensions size={13} />
             <span class="toolbar-label">Extensions</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "supervision"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("supervision")}
@@ -681,12 +764,11 @@ function App(props: AppProps) {
             <IconShield size={13} />
             <span class="toolbar-label">Supervision</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "mail"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("mail")}
@@ -700,12 +782,11 @@ function App(props: AppProps) {
               <span class="rounded-full bg-signal/15 px-1 font-mono text-[9px] text-signal">{messages.unread()}</span>
             </Show>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "repomind"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("repomind")}
@@ -730,28 +811,70 @@ function App(props: AppProps) {
         </div>
       </WindowChromeHeader>
 
-      {/* Delay the fixed disconnect overlay through brief blips so status changes do not shift layout. */}
-      <Show when={sustainedDisconnect()}>
-        <div
-          role="alert"
-          aria-live="assertive"
-          class="fixed inset-x-0 top-[35px] z-50 flex items-center justify-between gap-3 border-b border-attention/40 bg-attention/10 px-4 py-2 text-[11px] text-attention backdrop-blur-sm"
-        >
-          <span class="flex items-center gap-2 font-medium">
-            <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-attention" aria-hidden="true" />
-            Daemon unreachable, reconnecting
-          </span>
-          <button
-            type="button"
-            class="focus-ring rounded px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-attention hover:bg-attention/20 transition-colors"
-            onClick={() => actions.openSettingsTab("system")}
-          >
-            Open System settings
-          </button>
-        </div>
-      </Show>
+      {/* A row of the layout, never an overlay: it pushes the workspace down by its own height
+          and covers nothing. The wrapper is always present so the grid keeps its four rows. */}
+      <div class="connection-strip-row min-w-0">
+        <Show when={degraded()} fallback={
+          <Show when={recovered()}>
+            <div role="status" class="connection-strip is-recovered">
+              <span class="connection-strip__lead">
+                <span class="status-light is-connected" aria-hidden="true" />
+                <span class="connection-strip__title">Reconnected.</span>
+              </span>
+            </div>
+          </Show>
+        }>
+          {(kind) => (
+            <div
+              role={kind() === "stopped" ? "alert" : "status"}
+              aria-live={kind() === "stopped" ? "assertive" : "polite"}
+              class={`connection-strip is-${kind()}`}
+              data-testid="connection-strip"
+            >
+              <div class="connection-strip__main">
+                <span class="connection-strip__lead">
+                  <span class={`status-light is-${kind() === "stopped" ? "stopped" : "retrying"}`} aria-hidden="true" />
+                  <span class="connection-strip__title">{stripTitle(kind())}</span>
+                  <span class="connection-strip__detail">{stripDetail(kind())}</span>
+                </span>
+                <button
+                  type="button"
+                  class="connection-strip__action focus-ring"
+                  onClick={() => actions.openSettingsTab("system")}
+                >
+                  System health
+                </button>
+              </div>
+              {/* The daemon's own words for a failed load, kept in view so a load that never
+                  succeeds is not a silent one. */}
+              <Show when={kind() === "slow" && fleet.error()}>
+                {(cause) => (
+                  <div class="connection-strip__trouble">
+                    <span class="connection-strip__message" title={cause()}>{cause()}</span>
+                  </div>
+                )}
+              </Show>
+              <Show when={connection().phase === "retrying" || connection().phase === "stopped"}>
+                <div class="connection-strip__trouble">
+                  <Show when={connection().message}>
+                    {(msg) => <span class="connection-strip__message" title={msg()}>{msg()}</span>}
+                  </Show>
+                  <ConnectionTrouble
+                    snapshot={connection()}
+                    onShowLog={openDaemonLog}
+                    collectDiagnostics={daemonDiagnostics}
+                  />
+                </div>
+              </Show>
+            </div>
+          )}
+        </Show>
+      </div>
 
-      <div class={`mission-grid ${repomindOpen() ? "is-repomind-open" : ""} ${workspace.multitasking() ? "is-multitasking" : ""}`}>
+      <div
+        class={`mission-grid ${repomindOpen() ? "is-repomind-open" : ""} ${workspace.multitasking() ? "is-multitasking" : ""}`}
+        data-connection={degraded() ? "stale" : undefined}
+      >
         <Show when={!workspace.multitasking()}>
           <nav
           aria-label="Fleet"
@@ -762,7 +885,12 @@ function App(props: AppProps) {
           <div class="panel-header">
             <span class="section-label">Fleet</span>
             <span class="font-mono text-[10px] text-muted">
-              {fleet.visibleRepos().length} repos · {fleet.fleetLanes().length} lanes
+              {/* No counts before the first snapshot: "0 repos" would be a guess, not a fact. */}
+              {!fleet.synced()
+                ? ""
+                : degraded() && asOf()
+                  ? `${plural(fleet.fleetLanes().length, "lane")} · as of ${asOf()}`
+                  : `${plural(fleet.visibleRepos().length, "repo")} · ${plural(fleet.fleetLanes().length, "lane")}`}
             </span>
           </div>
           <FleetSidebar
@@ -911,30 +1039,17 @@ function App(props: AppProps) {
         aria-label="Daemon connection"
         class="connection-rail flex min-w-0 items-center justify-between border-t border-line bg-surface px-3.5 py-1.5 font-mono text-[11px] text-muted"
       >
-        <div class="connection-rail__leading flex flex-col gap-0.5 min-w-0">
-          <div class="flex items-center gap-2 min-w-0">
-            <button
-              type="button"
-              class="focus-ring flex items-center gap-1.5 rounded-md px-1.5 py-0.5 -mx-1.5 text-foreground font-medium hover:bg-line/40 transition-colors cursor-pointer text-left"
-              title={`Daemon socket: ${connection().endpoint} · App ${appVersion() || "--"} · daemon ${connection().daemon?.version ?? "--"} · Click to view System Health`}
-              aria-label="View system health and daemon connection"
-              onClick={() => actions.openSettingsTab("system")}
-            >
-              <span class={`status-light is-${connection().phase}`} aria-hidden="true" />
-              <span class="uppercase tracking-wider text-[10px]">{phaseLabel(connection().phase)}</span>
-            </button>
-            <Show when={connection().message}>
-              {(msg) => <span class="truncate min-w-0 text-fault ml-2 font-sans text-xs" title={msg()}>{msg()}</span>}
-            </Show>
-          </div>
-
-          <Show when={connection().phase === "retrying"}>
-            <ConnectionTrouble
-              snapshot={connection()}
-              onShowLog={openDaemonLog}
-              collectDiagnostics={daemonDiagnostics}
-            />
-          </Show>
+        <div class="connection-rail__leading flex min-w-0 items-center gap-2">
+          <button
+            type="button"
+            class="focus-ring flex items-center gap-1.5 rounded-md px-1.5 py-0.5 -mx-1.5 text-foreground font-medium hover:bg-line/40 transition-colors cursor-pointer text-left"
+            title={[`Daemon socket: ${connection().endpoint}`, versionLine(), "Click to view System Health"].filter(Boolean).join(" · ")}
+            aria-label="View system health and daemon connection"
+            onClick={() => actions.openSettingsTab("system")}
+          >
+            <span class={`status-light is-${connection().phase}`} aria-hidden="true" />
+            <span class="uppercase tracking-wider text-[10px]">{phaseLabel(connection().phase)}</span>
+          </button>
         </div>
 
         <div class="connection-rail__trailing flex shrink-0 items-center gap-4 text-muted">
@@ -947,11 +1062,19 @@ function App(props: AppProps) {
               {formatChord("mod+?")} for shortcuts
             </button>
           </Show>
-          <span>
-            {connection().daemon?.repos ?? 0} repos / {connection().daemon?.lanes ?? 0} lanes
-          </span>
-          <span>Uptime {formatUptime(connection().daemon?.uptime_secs)}</span>
-          <span class="connection-rail__version">App {appVersion() || "--"} · daemon {connection().daemon?.version ?? "--"}</span>
+          {/* Only what the daemon actually reported: an unreachable daemon has no counts and no
+              uptime, and printing zeros beside a sidebar full of lanes contradicts the screen. */}
+          <Show when={connection().daemon}>
+            {(daemon) => (
+              <>
+                <span>{`${plural(daemon().repos, "repo")} / ${plural(daemon().lanes, "lane")}`}</span>
+                <span>Uptime {formatUptime(daemon().uptime_secs)}</span>
+              </>
+            )}
+          </Show>
+          <Show when={versionLine()}>
+            {(line) => <span class="connection-rail__version">{line()}</span>}
+          </Show>
         </div>
       </footer>
 
@@ -994,24 +1117,53 @@ function App(props: AppProps) {
         }}
       />
       <ShortcutsOverlay actions={actions} />
-      <Show when={actions.error() ?? fleet.error()}>
-        {(message) => (
-          <div role="alert" class="fixed right-4 top-14 z-[70] flex max-w-md items-start gap-3 rounded-xl border border-fault/30 bg-surface p-3 text-xs text-fault shadow-[0_14px_40px_var(--shadow)]">
-            <span class="flex-1 font-medium">{message()}</span>
-            <button
-              type="button"
-              class="focus-ring -mr-1 -mt-1 flex size-5 items-center justify-center rounded text-muted hover:text-foreground"
-              aria-label="Dismiss error"
-              onClick={() => {
-                actions.dismissError();
-                fleet.dismissError();
-              }}
-            >
-              <IconClose size={12} />
-            </button>
-          </div>
-        )}
-      </Show>
+      <div
+        class="toast-stack"
+        onMouseEnter={() => setToastHeld(true)}
+        onMouseLeave={() => setToastHeld(false)}
+        onFocusIn={() => setToastHeld(true)}
+        onFocusOut={() => setToastHeld(false)}
+      >
+        <Show when={fleet.laneNotice()}>
+          {(notice) => (
+            <div role="status" class="toast">
+              <span class="toast__body">
+                <span class="toast__title">Back on Home</span>
+                <span class="toast__text">{notice()}</span>
+              </span>
+              <button
+                type="button"
+                class="toast__close focus-ring"
+                aria-label="Dismiss notice"
+                onClick={() => fleet.dismissLaneNotice()}
+              >
+                <IconClose size={12} />
+              </button>
+            </div>
+          )}
+        </Show>
+        <Show when={actionError()}>
+          {(failure) => (
+            <div role="alert" class="toast is-fault">
+              <span class="toast__body">
+                <span class="toast__title">That did not work</span>
+                <span class="toast__text">{failure().friendly}</span>
+                <Show when={failure().raw && failure().raw !== failure().friendly}>
+                  <span class="toast__raw">{failure().raw}</span>
+                </Show>
+              </span>
+              <button
+                type="button"
+                class="toast__close focus-ring"
+                aria-label="Dismiss error"
+                onClick={() => actions.dismissError()}
+              >
+                <IconClose size={12} />
+              </button>
+            </div>
+          )}
+        </Show>
+      </div>
       <Show when={update()}>
         {(available) => <UpdateBanner update={available()} onDismiss={() => setUpdate(null)} />}
       </Show>

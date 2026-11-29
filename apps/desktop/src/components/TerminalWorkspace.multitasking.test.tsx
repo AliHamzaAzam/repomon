@@ -250,6 +250,34 @@ describe("TerminalWorkspace multitasking: every selected pane is actually mounte
   });
 });
 
+describe("TerminalWorkspace: empty layout cells", () => {
+  it("fills the cell a three-pane grid leaves over, and leaves a full grid alone", async () => {
+    const three = mkLane(10, [
+      session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" }),
+      session({ id: 2, agent: "claude-code", tmux_window: "lane-10-2", session_id: "s2" }),
+      session({ id: 3, agent: "opencode", tmux_window: "lane-10-3", session_id: "s3" }),
+    ]);
+    const { dispose } = await mountFleet([three]);
+    await settle(() => expect(visiblePaneWrapperDivs().length).toBe(3));
+    const slot = document.querySelector("[data-testid='workspace-empty-slot']");
+    expect(slot).not.toBeNull();
+    expect(slot?.textContent).toContain("Nothing in this pane");
+    expect(slot?.querySelectorAll("button")).toHaveLength(2);
+    dispose();
+  });
+
+  it("shows no filler when the layout has no empty cell", async () => {
+    const two = mkLane(10, [
+      session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" }),
+      session({ id: 2, agent: "claude-code", tmux_window: "lane-10-2", session_id: "s2" }),
+    ]);
+    const { dispose } = await mountFleet([two]);
+    await settle(() => expect(visiblePaneWrapperDivs().length).toBe(2));
+    expect(document.querySelector("[data-testid='workspace-empty-slot']")).toBeNull();
+    dispose();
+  });
+});
+
 describe("TerminalWorkspace: active pane highlight (bug 4)", () => {
   it("rings the active pane in lane-scoped grid view and no other", async () => {
     const laneA = mkLane(10, [

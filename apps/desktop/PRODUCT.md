@@ -24,11 +24,13 @@ The operator's actual desktop window can be 2000px wide. Required visual checks 
 - Pending prompts are answerable through the daemon's existing dialog protocol. Compose sends input to the agent's existing window.
 - A lane override wins over its agent-kind default, with Terminal as the final fallback. Unsupported kinds have disabled default-view controls and a Terminal only explanation.
 
+- A busy machine makes a slow or unreachable daemon ordinary. The desktop reports it in one place, keeps the last known fleet and panes on screen marked as a snapshot, and holds the operator's selection. A lane, agent or shell missing from one snapshot is held by the client before it is dropped.
+
 ## Brand commitments
 
 The existing index.css tokens, controls, icons, and fonts are authoritative. No new palette, typography system, ornamental assets, or visual world is introduced by conversation work.
 
-The approved visual contracts are `design/mocks/codex/home-refined.html` and `design/mocks/codex/conversation-refined.html` in the repository's design material. During this task they are available at `/Users/azaleas/Developer/Claude/repomon/design/mocks/codex/`.
+The approved visual contracts are `design/mocks/codex/home-refined.html` and `design/mocks/codex/conversation-refined.html` in the operator's design material at `/Users/azaleas/Developer/Claude/repomon/design/mocks/codex/`. They are not part of this repository, so a checkout elsewhere cannot open them; DESIGN.md and the built components are the record to work from there.
 
 The operator approved these home adaptations to the idealized comp: repo-leading rows, a bounded reading column, compact strips, explicit state words, and a quiet zero-urgency anchor. Preserve them when adding headline data.
 
@@ -43,3 +45,4 @@ The operator approved these home adaptations to the idealized comp: repo-leading
 - Broken or missing source data remains readable.
 - Controls preserve the session and expose their current state.
 - Validate the operator's actual window width as well as compact layouts.
+- A struggling daemon never looks like an empty fleet, and the app never moves the operator somewhere they did not choose.

@@ -301,7 +301,7 @@ export default function PolicySettings(props: PolicySettingsProps) {
                   <input
                     type="text"
                     placeholder="Repomon: checking in on this lane."
-                    class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground outline-none placeholder:text-muted/60"
+                    class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground outline-none placeholder:text-muted"
                     value={sup().nudge_text}
                     onInput={(e) => patchSupervision({ nudge_text: e.currentTarget.value }, true)}
                   />
