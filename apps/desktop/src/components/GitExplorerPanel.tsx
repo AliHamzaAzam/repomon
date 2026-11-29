@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import EmptyState from "./controls/EmptyState";
 import { isImeConfirmation } from "./imeComposition";
 
 import type { Commit, CommitShow, Lane } from "../bindings";
@@ -468,10 +469,11 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
         when={lane()}
         fallback={
           <div class="flex flex-1 items-center justify-center p-4">
-            <div class="max-w-[220px] space-y-2 rounded-xl border border-line bg-surface/40 p-3.5 text-center">
-              <p class="text-xs font-medium text-foreground">No lane selected</p>
-              <p class="text-xs text-muted">Select a lane in the fleet to see its branch and commit history.</p>
-            </div>
+            <EmptyState
+              icon={<IconGitBranch size={15} />}
+              title="No lane selected"
+              detail="Select a lane in the fleet to see its branch and commit history."
+            />
           </div>
         }
       >

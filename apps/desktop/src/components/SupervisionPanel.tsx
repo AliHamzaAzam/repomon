@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 
+import EmptyState from "./controls/EmptyState";
 import type {
   DialogClass,
   Lane,
@@ -402,10 +403,11 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
         when={lane()}
         fallback={
           <div class="flex flex-1 items-center justify-center p-4">
-            <div class="max-w-[220px] space-y-2 rounded-xl border border-line bg-surface/40 p-3.5 text-center">
-              <p class="text-xs font-medium text-foreground">No lane selected</p>
-              <p class="text-xs text-muted">Select a lane in the fleet to view and edit its supervision policies.</p>
-            </div>
+            <EmptyState
+              icon={<IconShield size={15} />}
+              title="No lane selected"
+              detail="Select a lane in the fleet to view and edit its supervision policies."
+            />
           </div>
         }
       >

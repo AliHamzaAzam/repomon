@@ -8,6 +8,7 @@ import type { MessageStore } from "../stores/messages";
 import { formatTime } from "./automation";
 import Select from "./controls/Select";
 import { IconChevronRight, IconMail, IconRefresh, IconTrash, IconZap } from "./icons";
+import EmptyState from "./controls/EmptyState";
 
 export interface MailPanelProps {
   fleet?: FleetStore;
@@ -204,16 +205,13 @@ export default function MailPanel(props: MailPanelProps): JSX.Element {
           when={threads().length > 0}
           fallback={(
             <div class="flex min-h-48 items-center justify-center">
-              <div class="max-w-[230px] text-center">
-                <p class="text-xs font-medium text-foreground">
-                  {(props.messages?.items().length ?? 0) > 0 ? "No messages match these filters" : "No repomail yet"}
-                </p>
-                <p class="mt-1 text-[11px] leading-relaxed text-muted">
-                  {(props.messages?.items().length ?? 0) > 0
-                    ? "Try another lane or include messages already read."
-                    : "Fleet messages will appear here as soon as they are stored."}
-                </p>
-              </div>
+              <EmptyState
+                icon={<IconMail size={15} />}
+                title={(props.messages?.items().length ?? 0) > 0 ? "No messages match these filters" : "No repomail yet"}
+                detail={(props.messages?.items().length ?? 0) > 0
+                  ? "Try another lane or include messages already read."
+                  : "Fleet messages will appear here as soon as they are stored."}
+              />
             </div>
           )}
         >

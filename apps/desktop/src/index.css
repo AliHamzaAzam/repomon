@@ -963,7 +963,7 @@ summary:focus-visible,
   background: var(--raised);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 500;
   line-height: 1.35;
   letter-spacing: 0.01em;
@@ -1234,6 +1234,50 @@ summary:focus-visible,
   color: var(--muted);
 }
 
+/* The shared empty state (controls/EmptyState.tsx): a quiet icon tile, a title, one sentence,
+   and room for an action. Centred by whoever places it. */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 17rem;
+  text-align: center;
+}
+
+.empty-state__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--raised);
+  color: var(--muted);
+}
+
+.empty-state__title {
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.empty-state__detail {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.empty-state__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
 /* Placeholder rows for the fleet list before the first snapshot. Same height as a stacked lane
    row, so the list does not jump when the real rows arrive. */
 .fleet-skeleton {
@@ -1338,6 +1382,10 @@ summary:focus-visible,
 /* Enter motion shared by surfaces that appear on their own: the strip drops in from the edge it
    hangs off, toasts and dialogs rise into place. Leaving is immediate, so nothing lingers over
    the work it covered. The global reduced-motion rule below collapses both. */
+.modal-card {
+  animation: surface-in-up var(--motion-snap) var(--ease-snap);
+}
+
 @keyframes surface-in-down {
   from {
     opacity: 0;
