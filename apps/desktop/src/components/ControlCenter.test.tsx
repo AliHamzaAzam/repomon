@@ -277,12 +277,12 @@ describe("ControlCenter component UI", () => {
     ));
 
     const trigger = screen.getByRole("button", { name: /Command Palette/i });
-    expect(screen.queryByRole("dialog", { name: "Command Palette" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Control" })).not.toBeInTheDocument();
 
     fireEvent.click(trigger);
     expect(actions.controlOpen()).toBe(true);
 
-    const dialog = await screen.findByRole("dialog", { name: "Command Palette" });
+    const dialog = await screen.findByRole("dialog", { name: "Control" });
     expect(dialog).toBeInTheDocument();
 
     const searchInput = screen.getByPlaceholderText(/Type a command or search repos, lanes…/i);
@@ -307,7 +307,7 @@ describe("ControlCenter component UI", () => {
     ));
 
     actions.openControl();
-    await screen.findByRole("dialog", { name: "Command Palette" });
+    await screen.findByRole("dialog", { name: "Control" });
 
     const searchInput = screen.getByPlaceholderText(/Type a command or search repos, lanes…/i);
     fireEvent.input(searchInput, { target: { value: "feature" } });
@@ -329,7 +329,7 @@ describe("ControlCenter component UI", () => {
     ));
 
     actions.openControl();
-    await screen.findByRole("dialog", { name: "Command Palette" });
+    await screen.findByRole("dialog", { name: "Control" });
 
     const row = screen.getByText("Keyboard Shortcuts").closest('[role="option"]');
     expect(row).not.toBeNull();
@@ -379,11 +379,11 @@ describe("ControlCenter component UI", () => {
     ));
 
     actions.openControl();
-    await screen.findByRole("dialog", { name: "Command Palette" });
+    await screen.findByRole("dialog", { name: "Control" });
 
     fireEvent.keyDown(window, { key: "Escape" });
     await waitFor(() => {
-      expect(screen.queryByRole("dialog", { name: "Command Palette" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Control" })).not.toBeInTheDocument();
       expect(actions.controlOpen()).toBe(false);
     });
   });

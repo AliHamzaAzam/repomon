@@ -640,12 +640,15 @@ function App(props: AppProps) {
           activateLabel="About Repomon"
         />
 
-        <div class="header-toolbar flex min-w-0 items-center" role="group" aria-label="Panels">
+        {/* Nine destinations in chord order (mod+1 to mod+9), so position doubles as the
+            shortcut. One hairline sets Settings apart; the open ones carry a filled pill, at a
+            constant weight so opening a panel never nudges its neighbours. */}
+        <div class="header-toolbar flex min-w-0 items-center gap-0.5" role="group" aria-label="Panels">
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "git"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("git")}
@@ -656,13 +659,12 @@ function App(props: AppProps) {
             <IconGitBranch size={13} />
             <span class="toolbar-label">Git</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <div class="flex items-center">
             <button
               type="button"
-              class={`focus-ring flex h-7 items-center gap-1.5 rounded-l px-2 text-xs font-medium transition-colors ${
+              class={`focus-ring flex h-7 items-center gap-1.5 rounded-l-md px-2 text-xs font-medium transition-colors ${
                 isEditorActive()
-                  ? "text-signal font-semibold"
+                  ? "bg-raised text-signal"
                   : "text-muted hover:text-foreground"
               }`}
               onClick={toggleEditor}
@@ -675,9 +677,9 @@ function App(props: AppProps) {
             </button>
             <button
               type="button"
-              class={`focus-ring flex h-7 items-center rounded-r px-1 text-xs transition-colors ${
+              class={`focus-ring flex h-7 items-center rounded-r-md px-1 text-xs transition-colors ${
                 repomindOpen() && rightPanelTab() === "editor"
-                  ? "text-signal font-semibold"
+                  ? "bg-raised text-signal"
                   : "text-muted hover:text-foreground"
               }`}
               onClick={(e) => {
@@ -690,11 +692,10 @@ function App(props: AppProps) {
               <IconChevronDown size={10} />
             </button>
           </div>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
-              usageOpen() ? "text-signal font-semibold" : "text-muted hover:text-foreground"
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
+              usageOpen() ? "bg-raised text-signal" : "text-muted hover:text-foreground"
             }`}
             onClick={() => {
               workspace.setMultitasking(false);
@@ -708,7 +709,6 @@ function App(props: AppProps) {
             <IconMeter size={13} />
             <span class="toolbar-label">Usage</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <ControlCenter
             fleet={fleet}
             notifications={notifications}
@@ -716,12 +716,11 @@ function App(props: AppProps) {
             actions={actions}
             onPanelCommand={runPanelCommand}
           />
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               workspace.multitasking()
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={workspace.toggleMultitasking}
@@ -732,12 +731,11 @@ function App(props: AppProps) {
             <IconMultitask size={13} />
             <span class="toolbar-label">Multitasking</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               extensionsOpen()
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => {
@@ -751,12 +749,11 @@ function App(props: AppProps) {
             <IconExtensions size={13} />
             <span class="toolbar-label">Extensions</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "supervision"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("supervision")}
@@ -767,12 +764,11 @@ function App(props: AppProps) {
             <IconShield size={13} />
             <span class="toolbar-label">Supervision</span>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "mail"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("mail")}
@@ -786,12 +782,11 @@ function App(props: AppProps) {
               <span class="rounded-full bg-signal/15 px-1 font-mono text-[9px] text-signal">{messages.unread()}</span>
             </Show>
           </button>
-          <span class="toolbar-divider mx-1 h-3.5 w-px bg-line/60" aria-hidden="true" />
           <button
             type="button"
-            class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+            class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               repomindOpen() && rightPanelTab() === "repomind"
-                ? "text-signal font-semibold"
+                ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
             onClick={() => openPanelTab("repomind")}

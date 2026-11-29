@@ -414,13 +414,13 @@ export default function ControlCenter(props: ControlCenterProps) {
       <button
         ref={triggerRef}
         type="button"
-        class={`focus-ring flex h-7 items-center gap-1.5 px-2 text-xs font-medium transition-colors ${
+        class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
           isOpen()
-            ? "text-signal font-semibold"
+            ? "bg-raised text-signal"
             : "text-muted hover:text-foreground"
         }`}
         onClick={() => (isOpen() ? closePalette() : openPalette())}
-        aria-label="Command Palette"
+        aria-label="Control, command palette"
         title={`Control (${chordFor("panel.control")})`}
       >
         <IconCommand size={13} />
@@ -440,7 +440,7 @@ export default function ControlCenter(props: ControlCenterProps) {
               class="focus-ring flex w-full max-w-xl flex-col rounded-2xl border border-line bg-surface shadow-2xl overflow-hidden transition-all animate-in fade-in zoom-in-95 duration-150"
               role="dialog"
               aria-modal="true"
-              aria-label="Command Palette"
+              aria-label="Control"
             >
 
               <div class="flex items-center gap-3 border-b border-line bg-surface px-4 py-3.5">
@@ -577,7 +577,7 @@ export default function ControlCenter(props: ControlCenterProps) {
                   </span>
                 </div>
                 <div class="flex items-center gap-1">
-                  <span>Repomon Fleet Command</span>
+                  <span>Control</span>
                 </div>
               </div>
             </div>
