@@ -18,7 +18,7 @@ jobs:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup show                              # installs the rust-toolchain.toml version
       - run: rustup target add ${{ matrix.target }}  # add the cross std for this toolchain
       # Limit builds to release binaries because the full workspace requires desktop UI
@@ -33,7 +33,7 @@ jobs:
              "target/${{ matrix.target }}/release/repomond" "$DIST/"
           tar -czf "${DIST}.tar.gz" -C "$DIST" repomon repomond
           shasum -a 256 "${DIST}.tar.gz" | awk '{print $1}' > "${DIST}.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}
           path: |
@@ -52,7 +52,7 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup show
       - run: rustup target add ${{ matrix.target }}
       # Exclude the desktop crate, whose Linux UI dependencies are not installed here.
@@ -66,7 +66,7 @@ jobs:
              "target/${{ matrix.target }}/release/repomond" "$DIST/"
           tar -czf "${DIST}.tar.gz" -C "$DIST" repomon repomond
           sha256sum "${DIST}.tar.gz" | awk '{print $1}' > "${DIST}.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}
           path: |
@@ -86,7 +86,7 @@ jobs:
     continue-on-error: ${{ matrix.experimental }}
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: rustup show
       - run: rustup target add ${{ matrix.target }}
       # Exclude the desktop app from CLI and daemon packaging.
@@ -109,7 +109,7 @@ jobs:
           Compress-Archive -Path "$dist/*" -DestinationPath "$dist.zip"
           (Get-FileHash "$dist.zip" -Algorithm SHA256).Hash.ToLower() |
             Set-Content "$dist.zip.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.target }}
           path: |
@@ -122,7 +122,7 @@ jobs:
     needs: build
     runs-on: macos-14
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -137,7 +137,7 @@ jobs:
           DIST="repomon-${VERSION}-universal-apple-darwin"
           tar -czf "${DIST}.tar.gz" -C uni repomon repomond
           shasum -a 256 "${DIST}.tar.gz" | awk '{print $1}' > "${DIST}.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: universal-apple-darwin
           path: |
@@ -151,8 +151,8 @@ jobs:
     env:
       HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@v4        # for install.sh / install.ps1
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0; for install.sh / install.ps1
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -163,7 +163,7 @@ jobs:
           # Allow absent optional zip artifacts without passing unmatched globs to the release
           # command.
           shopt -s nullglob
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/*.zip.sha256 \
+          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.tar.gz.sha256 dist/*.zip dist/*.zip.sha256 \
             install.sh install.ps1 \
             --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
       - name: Bump tap formula
