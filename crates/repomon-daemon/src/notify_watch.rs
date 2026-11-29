@@ -13,7 +13,7 @@ use repomon_core::agent::supervision::{DialogClass, PolicySource};
 use repomon_core::model::{AgentSession, AgentStatus, Lane, LaneId};
 use repomon_core::notify::{
     NotifKind, SessKey, SessState, activity_allows_refire, compose, diff_session_transitions,
-    session_by_key, session_statuses, slot_by_key,
+    hold_unconfirmed_absences, session_by_key, session_statuses, slot_by_key,
 };
 use serde_json::json;
 
@@ -32,12 +32,19 @@ const LATCH_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
 /// and let the daemon fire desktop popups itself. The TUI refreshes ~1s, so a few seconds of
 /// silence means it isn't watching.
 const LOCAL_TTL: Duration = Duration::from_secs(3);
+/// How many ticks in a row a session must be missing before its disappearance is treated as the
+/// agent finishing. One listing that leaves a live window out is what a busy machine produces,
+/// and the alert for it ("agent finished", plus a push) cannot be taken back. Ten seconds late
+/// for a real exit is the price.
+const VANISH_CONFIRM_TICKS: u8 = 5;
 
 pub async fn notify_watch(ctx: Arc<Ctx>) {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut prev: HashMap<(LaneId, SessKey), SessState> = HashMap::new();
+    // Consecutive ticks each tracked session has been missing (see `VANISH_CONFIRM_TICKS`).
+    let mut missing: HashMap<(LaneId, SessKey), u8> = HashMap::new();
     let mut seeded = false;
     let mut debounce: HashMap<(LaneId, SessKey, NotifKind), Instant> = HashMap::new();
     // Keys repeat suppression by message timestamp, which is stable across transcript metadata
@@ -90,24 +97,29 @@ pub async fn notify_watch(ctx: Arc<Ctx>) {
         if !cfg.notify_enabled {
             // Drop state while disabled so re-enabling re-seeds instead of firing a backlog.
             prev.clear();
+            missing.clear();
             seeded = false;
             debounce.clear();
             latch.clear();
             continue;
         }
         let subagents = cfg.notify_subagents;
-        let now: HashMap<(LaneId, SessKey), SessState> = lanes
+        let mut now: HashMap<(LaneId, SessKey), SessState> = lanes
             .iter()
             .flat_map(|l| session_statuses(l.id, &l.agent_sessions, subagents))
             .collect();
         if !seeded || subagents != prev_subagents {
             prev = now;
+            missing.clear();
             seeded = true;
             prev_subagents = subagents;
             continue;
         }
 
         let live: HashSet<LaneId> = lanes.iter().map(|l| l.id).collect();
+        // A session missing from this one snapshot stays in it, at its last state, until the
+        // absence has lasted: only then does the diff below see it leave.
+        hold_unconfirmed_absences(&prev, &mut now, &mut missing, &live, VANISH_CONFIRM_TICKS);
         let managed: HashSet<LaneId> = lanes
             .iter()
             .filter(|l| l.agent_sessions.iter().any(|s| !s.external && !s.inferred))

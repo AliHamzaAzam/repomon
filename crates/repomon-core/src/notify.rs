@@ -157,6 +157,37 @@ pub fn diff_session_transitions(
     out
 }
 
+/// Keep a session that has just gone missing in `now`, at its last known state, until it has been
+/// missing from `confirm` snapshots in a row.
+///
+/// A session vanishing is what fires the "agent finished" alert, and one snapshot without it is
+/// also exactly what a busy backend produces: a window left out of a single listing, a transcript
+/// that could not be read for one tick. Only an absence that persists is an exit. A session whose
+/// lane is itself gone is not held, since that disappearance is already known to be deliberate.
+///
+/// `missing` carries the per-session miss counts between calls. Returns nothing; `now` is the
+/// snapshot to diff and then to keep as the next `prev`.
+pub fn hold_unconfirmed_absences(
+    prev: &HashMap<(LaneId, SessKey), SessState>,
+    now: &mut HashMap<(LaneId, SessKey), SessState>,
+    missing: &mut HashMap<(LaneId, SessKey), u8>,
+    live_lanes: &HashSet<LaneId>,
+    confirm: u8,
+) {
+    // A session that is back, or that was let go, starts from zero the next time it vanishes.
+    missing.retain(|key, _| prev.contains_key(key) && !now.contains_key(key));
+    for (key, state) in prev {
+        if now.contains_key(key) || !live_lanes.contains(&key.0) {
+            continue;
+        }
+        let count = missing.entry(key.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count < confirm {
+            now.insert(key.clone(), *state);
+        }
+    }
+}
+
 /// Resolve a session key back to the lane's session, for composing the notification text.
 /// `None` when the session vanished (i.e. its disappearance was the trigger). `include_subagents`
 /// must match the value passed to [`session_statuses`] so an inferred-subagent key resolves.
@@ -795,6 +826,86 @@ mod tests {
             diff_session_transitions(&now, &now2, &live, &managed),
             vec![(k("b"), NotifKind::Resumed)]
         );
+    }
+
+    #[test]
+    fn one_missing_snapshot_is_not_an_exit_but_a_persistent_absence_is() {
+        let key = (7, SessKey::Transcript("abc".into()));
+        let live: HashSet<LaneId> = [7].into_iter().collect();
+        let managed = HashSet::new();
+        let mut prev: HashMap<(LaneId, SessKey), SessState> =
+            [(key.clone(), (AgentStatus::Running, false))]
+                .into_iter()
+                .collect();
+        let mut missing = HashMap::new();
+
+        // Two snapshots without the session: held at its last state, nothing fires.
+        for _ in 0..2 {
+            let mut now = HashMap::new();
+            hold_unconfirmed_absences(&prev, &mut now, &mut missing, &live, 3);
+            assert_eq!(now.get(&key), Some(&(AgentStatus::Running, false)));
+            assert!(diff_session_transitions(&prev, &now, &live, &managed).is_empty());
+            prev = now;
+        }
+        // The third in a row is believed, and the alert fires exactly once.
+        let mut now = HashMap::new();
+        hold_unconfirmed_absences(&prev, &mut now, &mut missing, &live, 3);
+        assert!(now.is_empty());
+        assert_eq!(
+            diff_session_transitions(&prev, &now, &live, &managed),
+            vec![(key.clone(), NotifKind::Idle)]
+        );
+        prev = now;
+        let mut now = HashMap::new();
+        hold_unconfirmed_absences(&prev, &mut now, &mut missing, &live, 3);
+        assert!(diff_session_transitions(&prev, &now, &live, &managed).is_empty());
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn a_session_that_comes_back_never_fired_and_starts_counting_afresh() {
+        let key = (7, SessKey::Fallback);
+        let live: HashSet<LaneId> = [7].into_iter().collect();
+        let managed = HashSet::new();
+        let present: HashMap<(LaneId, SessKey), SessState> =
+            [(key.clone(), (AgentStatus::Waiting, false))]
+                .into_iter()
+                .collect();
+        let mut prev = present.clone();
+        let mut missing = HashMap::new();
+
+        for round in 0..4 {
+            // Missing from two listings, then listed again: the shape of a busy backend.
+            for _ in 0..2 {
+                let mut now = HashMap::new();
+                hold_unconfirmed_absences(&prev, &mut now, &mut missing, &live, 3);
+                assert!(
+                    diff_session_transitions(&prev, &now, &live, &managed).is_empty(),
+                    "round {round}"
+                );
+                prev = now;
+            }
+            let mut now = present.clone();
+            hold_unconfirmed_absences(&prev, &mut now, &mut missing, &live, 3);
+            // Back at the state it was held at: no alert for the absence, none for the return.
+            assert!(diff_session_transitions(&prev, &now, &live, &managed).is_empty());
+            assert!(missing.is_empty());
+            prev = now;
+        }
+    }
+
+    #[test]
+    fn a_session_in_a_deleted_lane_is_not_held() {
+        let key = (7, SessKey::Fallback);
+        let prev: HashMap<(LaneId, SessKey), SessState> =
+            [(key.clone(), (AgentStatus::Running, false))]
+                .into_iter()
+                .collect();
+        let mut now = HashMap::new();
+        let mut missing = HashMap::new();
+        hold_unconfirmed_absences(&prev, &mut now, &mut missing, &HashSet::new(), 3);
+        assert!(now.is_empty());
+        assert!(missing.is_empty());
     }
 
     #[test]
