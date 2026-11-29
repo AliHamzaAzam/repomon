@@ -161,7 +161,7 @@ export default function ExtensionsView(props: ExtensionsViewProps) {
         <div class="flex flex-wrap items-center gap-2">
           <div class="relative min-w-48 flex-1">
             <input
-              class="focus-ring h-8 w-full rounded-lg border border-line bg-surface pl-8 pr-3 text-xs text-foreground outline-none placeholder:text-muted/60"
+              class="focus-ring h-8 w-full rounded-lg border border-line bg-surface pl-8 pr-3 text-xs text-foreground outline-none placeholder:text-muted"
               aria-label="Search extensions and skills"
               placeholder="Search extensions & skills…"
               value={props.store.query()}
@@ -214,7 +214,7 @@ export default function ExtensionsView(props: ExtensionsViewProps) {
         <Show when={installOpen()}>
           <form class="flex items-center gap-2 rounded-xl border border-line bg-surface p-2" onSubmit={submitInstall}>
             <input
-              class="focus-ring h-8 min-w-0 flex-1 rounded-lg border border-line bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted/60"
+              class="focus-ring h-8 min-w-0 flex-1 rounded-lg border border-line bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted"
               aria-label="Plugin reference"
               placeholder={installPlaceholder()}
               value={installRef()}
@@ -232,14 +232,14 @@ export default function ExtensionsView(props: ExtensionsViewProps) {
           <form class="flex flex-col gap-2 rounded-xl border border-line bg-surface p-3" onSubmit={submitNewSkill}>
             <div class="flex items-center gap-2">
               <input
-                class="focus-ring h-8 min-w-0 flex-1 rounded-lg border border-line bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted/60"
+                class="focus-ring h-8 min-w-0 flex-1 rounded-lg border border-line bg-background px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted"
                 aria-label="Skill name"
                 placeholder="skill-name"
                 value={newSkillName()}
                 onInput={(event) => setNewSkillName(event.currentTarget.value)}
               />
               <input
-                class="focus-ring h-8 min-w-0 flex-[2] rounded-lg border border-line bg-background px-3 text-xs text-foreground outline-none placeholder:text-muted/60"
+                class="focus-ring h-8 min-w-0 flex-[2] rounded-lg border border-line bg-background px-3 text-xs text-foreground outline-none placeholder:text-muted"
                 aria-label="Skill description (optional)"
                 placeholder="Description (optional)"
                 value={newSkillDescription()}
@@ -295,7 +295,7 @@ export default function ExtensionsView(props: ExtensionsViewProps) {
                 </ul>
                 <form class="flex items-center gap-2" onSubmit={submitMarketplaceAdd}>
                   <input
-                    class="focus-ring h-8 min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted/60"
+                    class="focus-ring h-8 min-w-0 flex-1 rounded-lg border border-line bg-surface px-3 font-mono text-xs text-foreground outline-none placeholder:text-muted"
                     aria-label="Marketplace source"
                     placeholder="owner/repo or https://..."
                     value={marketplaceSource()}

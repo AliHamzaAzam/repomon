@@ -162,7 +162,7 @@ function TextField(props: {
     <label class="block">
       <span class="section-label">{props.label}</span>
       <input
-        class="focus-ring mt-1.5 h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted/60"
+        class="focus-ring mt-1.5 h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted"
         // A config written by an older daemon can lack a field; an input given `undefined`
         // prints the word.
         value={props.value ?? ""}
@@ -1086,7 +1086,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                         <span class="text-[11px] font-medium text-muted block mb-1">Agent Name / Kind</span>
                         <input
                           type="text"
-                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted/60"
+                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted"
                           placeholder="e.g. 'devin', 'gemini-cli', 'deepseek'"
                           value={customAgentName()}
                           onInput={(e) => {
@@ -1100,7 +1100,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                         <span class="text-[11px] font-medium text-muted block mb-1">Launch Command</span>
                         <input
                           type="text"
-                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs font-mono text-foreground outline-none placeholder:text-muted/60"
+                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs font-mono text-foreground outline-none placeholder:text-muted"
                           placeholder="e.g. 'gemini --repomon', 'python run.py'"
                           value={customAgentCommand()}
                           onInput={(e) => {
@@ -1612,7 +1612,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                         <span class="flex items-center justify-between text-xs text-muted">
                           <span>Tint Intensity</span>
                           <span
-                            class={`font-mono ${terminalApp().tintEnabled ? "text-foreground" : "text-muted/50"}`}
+                            class={`font-mono ${terminalApp().tintEnabled ? "text-foreground" : "text-muted"}`}
                           >
                             {Math.round(terminalApp().tintOpacity * 100)}%
                           </span>
@@ -1894,7 +1894,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                     <input
                       type="text"
                       placeholder="Search 26 geometric icons…"
-                      class="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted/60"
+                      class="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
                       value={iconFilter()}
                       onInput={(e) => setIconFilter(e.currentTarget.value)}
                     />

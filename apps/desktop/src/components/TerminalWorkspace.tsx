@@ -451,7 +451,7 @@ export default function TerminalWorkspace(props: TerminalWorkspaceProps) {
                 <div
                   class={`group/tab relative flex h-7 shrink-0 items-center rounded-lg border text-xs font-medium transition-all duration-200 ${
                     isTargetClosing(target)
-                      ? "pointer-events-none opacity-40 scale-95 border-line/40 bg-raised/30 text-muted/60"
+                      ? "pointer-events-none opacity-40 scale-95 border-line/40 bg-raised/30 text-muted"
                       : activeWindow() === target.window
                         ? "border-line bg-background text-foreground shadow-sm ring-1 ring-line/60"
                         : "border-transparent bg-transparent text-muted hover:bg-raised/60 hover:text-foreground"

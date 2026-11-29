@@ -341,7 +341,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
               <>
                 <span class="h-3 w-px shrink-0 bg-line/60" aria-hidden="true" />
                 <span class="flex min-w-0 items-center gap-1 font-mono text-[11px] text-muted">
-                  <IconGitBranch size={10} class="shrink-0 text-muted/60" />
+                  <IconGitBranch size={10} class="shrink-0 text-muted" />
                   <span class="min-w-0 truncate">{l.worktree.branch ?? "detached"}</span>
                 </span>
                 <span
@@ -513,7 +513,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
                 <input
                   type="text"
                   placeholder="Repomon: checking in on this lane."
-                  class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground placeholder:text-muted/60 disabled:opacity-50"
+                  class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground placeholder:text-muted disabled:opacity-50"
                   value={nudgeDraft()}
                   disabled={isMasterOff() || loading()}
                   onInput={(e) => setNudgeDraft(e.currentTarget.value)}
@@ -593,7 +593,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
                             >
                               {entry.decision}
                             </span>
-                            <span class="font-mono text-[10px] font-semibold uppercase text-muted/70">{entry.outcome}</span>
+                            <span class="font-mono text-[10px] font-semibold uppercase text-muted">{entry.outcome}</span>
                           </div>
                         </div>
 
@@ -622,7 +622,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
                             <div class="mt-2 space-y-1.5 border-t border-line/50 pt-2">
                               <Show when={entry.keys && entry.keys.length > 0}>
                                 <div class="flex items-center gap-1.5 font-mono text-[10px] text-muted">
-                                  <span class="text-muted/60">Keys:</span>
+                                  <span class="text-muted">Keys:</span>
                                   <span class="rounded bg-surface px-1.5 py-0.5 text-foreground">
                                     {entry.keys!.join(", ")}
                                   </span>

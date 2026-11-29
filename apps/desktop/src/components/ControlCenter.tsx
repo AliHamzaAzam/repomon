@@ -448,7 +448,7 @@ export default function ControlCenter(props: ControlCenterProps) {
                 <input
                   ref={inputRef}
                   type="text"
-                  class="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted/60"
+                  class="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted"
                   placeholder="Type a command or search repos, lanes…"
                   value={query()}
                   onInput={(e) => setQuery(e.currentTarget.value)}

@@ -410,7 +410,7 @@ function LaneRow(props: {
           <span class="truncate text-xs font-medium text-muted">{title()}</span>
           <Show when={props.lane.state.merged && !props.lane.worktree.is_main}>
             <span
-              class="shrink-0 font-mono text-[9px] uppercase text-muted/60"
+              class="shrink-0 font-mono text-[10px] uppercase text-muted"
               title="Every commit on this branch is already in the default branch. The worktree can be removed."
             >
               merged
@@ -491,7 +491,7 @@ function FilterChip(props: {
       </Show>
       <span
         class={`shrink-0 font-mono text-[11px] tabular-nums ${
-          props.pressed ? "font-bold" : props.count > 0 ? countTone[props.tone] : "text-muted/70 font-medium"
+          props.pressed ? "font-bold" : props.count > 0 ? countTone[props.tone] : "text-muted font-medium"
         }`}
       >
         {props.count}
@@ -1133,7 +1133,7 @@ export default function FleetSidebar(props: FleetSidebarProps) {
                         </span>
                         <button
                           type="button"
-                          class="focus-ring flex size-4 shrink-0 items-center justify-center rounded text-muted/50 opacity-0 transition-opacity hover:text-signal group-hover/hidden-row:opacity-100 focus-visible:opacity-100"
+                          class="focus-ring flex size-4 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-opacity hover:text-signal group-hover/hidden-row:opacity-100 focus-visible:opacity-100"
                           onClick={() => void props.actions.setRepoHidden(repo, false)}
                           title={`Show ${repo.name} again`}
                           aria-label={`Show ${repo.name} again`}
@@ -1247,19 +1247,19 @@ export default function FleetSidebar(props: FleetSidebarProps) {
         {(usage) => (
           <div class="border-t border-line bg-surface/50 px-2.5 py-2">
             <div class="mb-1 flex items-center justify-between gap-2 font-mono text-[10px] text-muted">
-              <span class="min-w-0 truncate font-semibold uppercase tracking-wider text-muted/90">
+              <span class="min-w-0 truncate font-semibold uppercase tracking-wider text-muted">
                 Rate Limits ({usage().label})
               </span>
 
               <span class="flex shrink-0 items-center gap-1">
                 {/* Short next to a refresh control, because "ago" is the only thing it could
                     mean; the full sentence stays in the tooltip. */}
-                <span class="text-muted/60" title={`Updated ${usage().age_secs} seconds ago`}>
+                <span class="text-muted" title={`Updated ${usage().age_secs} seconds ago`}>
                   {usage().age_secs < 60 ? "now" : `${Math.floor(usage().age_secs / 60)}m`}
                 </span>
                 <button
                   type="button"
-                  class="focus-ring flex items-center justify-center rounded p-0.5 text-muted/50 hover:bg-raised hover:text-muted transition-colors disabled:opacity-40"
+                  class="focus-ring flex items-center justify-center rounded p-0.5 text-muted hover:bg-raised hover:text-muted transition-colors disabled:opacity-40"
                   title="Refresh usage data"
                   aria-label="Refresh rate limit data"
                   disabled={usageRefreshing()}
@@ -1275,14 +1275,14 @@ export default function FleetSidebar(props: FleetSidebarProps) {
               {/* The cost keeps the quota rows' right-hand number column, so the strip reads as
                   one list of values rather than two blocks. */}
               <div class="flex items-center gap-2 py-0.5 font-mono text-[10px]">
-                <span class="min-w-0 flex-1 truncate text-muted/80">Today</span>
+                <span class="min-w-0 flex-1 truncate text-muted">Today</span>
                 <span class="w-[3.1rem] shrink-0 text-right tabular-nums text-foreground" title="What today's tokens would cost at published API rates">
                   {formatUsd(props.fleet.costToday?.() ?? 0)}
                 </span>
               </div>
             </Show>
             <Show when={usage().report.windows.length === 0}>
-              <p class="py-0.5 font-mono text-[10px] text-muted/70">No quota windows reported.</p>
+              <p class="py-0.5 font-mono text-[10px] text-muted">No quota windows reported.</p>
             </Show>
             <For each={usage().report.windows}>
               {(window) => {

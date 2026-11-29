@@ -41,7 +41,7 @@ export default function ColorField(props: {
           onClick={() => props.onChange("mono")}
         />
         <input
-          class="focus-ring h-8 w-28 rounded-lg border border-line bg-surface px-2.5 font-mono text-xs text-foreground placeholder:text-muted/60"
+          class="focus-ring h-8 w-28 rounded-lg border border-line bg-surface px-2.5 font-mono text-xs text-foreground placeholder:text-muted"
           value={props.value}
           placeholder="#rrggbb"
           aria-label="Custom accent"
