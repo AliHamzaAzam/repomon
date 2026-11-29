@@ -353,7 +353,12 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [following, setFollowing] = createSignal(true);
+  // Whether the ledger is taller than its viewport. Read from the element, never assumed: the
+  // Latest output pill is a statement about what is off screen, and has no place on a ledger
+  // that fits.
+  const [overflowing, setOverflowing] = createSignal(false);
   let scroll!: HTMLDivElement;
+  let ledger!: HTMLDivElement;
   let pendingScroll = 0;
   let refreshPrompt: (() => Promise<void>) | undefined;
   // The daemon already folds a synthesized "dialog" item into this same transcript watch (see
@@ -435,8 +440,36 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
       if (scroll && displayed() && following()) scroll.scrollTop = scroll.scrollHeight;
     });
   };
-  createEffect(() => { transcript.revision(); followLatest(); });
-  onCleanup(() => cancelAnimationFrame(pendingScroll));
+  const measure = () => {
+    if (!scroll) return;
+    const hidden = scroll.scrollHeight - scroll.clientHeight;
+    const overflows = hidden > 8;
+    setOverflowing(overflows);
+    // A ledger that fits has no bottom to scroll away from. Paging in older rows parks
+    // `following` at false to hold the reading position; left there on a ledger that still fits,
+    // the next reply long enough to overflow would arrive unfollowed, behind a pill.
+    if (!overflows && !loadingOlder) setFollowing(true);
+  };
+  let pendingMeasure = 0;
+  // The rows are in the DOM by the time an effect runs, but an image or a disclosure can still
+  // change their height afterwards: measure now, and once more when the frame has settled.
+  // A pane that is not on screen has no layout to measure, and asks for no frame.
+  const measureSoon = () => {
+    if (!displayed()) return;
+    measure();
+    cancelAnimationFrame(pendingMeasure);
+    pendingMeasure = requestAnimationFrame(measure);
+  };
+  // Runs again when the pane is shown, which is also the first moment it can be measured.
+  createEffect(() => { transcript.revision(); followLatest(); measureSoon(); });
+  onMount(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroll);
+    observer.observe(ledger);
+    onCleanup(() => observer.disconnect());
+  });
+  onCleanup(() => { cancelAnimationFrame(pendingScroll); cancelAnimationFrame(pendingMeasure); });
   // A short, freshly opened ledger can never become scrollable, so the near-top scroll gesture in
   // onLedgerScroll below can never fire - "loading messages" then requires a manual click every
   // time instead of the same auto-load a longer conversation gets for free. Back it in eagerly
@@ -527,6 +560,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     // - a real, visible one-frame jump to unrelated content, confirmed with a real browser (this
     // sequence is invisible in jsdom, which never paints).
     scroll.scrollTop = top + scroll.scrollHeight - height;
+    measure();
   }
   // Re-armed only by leaving the near-top zone (older()'s own anchor-preserving scroll jump does
   // this on a successful load, since the newly prepended content pushes scrollTop back down) - so
@@ -552,6 +586,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     else setFollowing(scroll.scrollHeight - top - scroll.clientHeight < 48);
     const scrollable = scroll.scrollHeight > scroll.clientHeight;
     const nearTop = scrollable && top < NEAR_TOP_PX;
+    measure();
     if (!nearTop) { autoLoadArmed = true; return; }
     if (!autoLoadArmed || transcript.loading() || !hasOlder()) return;
     autoLoadArmed = false;
@@ -629,7 +664,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     <div class="conversation-main">
     <div class="conversation-scroll-area">
     <div class="conversation-scroll" ref={scroll} onScroll={onLedgerScroll}>
-      <div class="conversation-ledger">
+      <div class="conversation-ledger" ref={ledger}>
         <Show when={sourceNote()}>{(note) => <p class="conversation-source-note">{note()}</p>}</Show>
         <Show when={hasOlder()} fallback={<Show when={transcript.pagedOnce() && !sourceNote()}><p class="conversation-history-boundary">Beginning of conversation</p></Show>}>
           <button class="focus-ring conversation-older" disabled={transcript.loading()} onClick={() => void older()}>{olderLabel()}</button>
@@ -647,7 +682,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
         </For>
       </div>
     </div>
-    <Show when={!following()}>
+    <Show when={!following() && overflowing()}>
       <div class="conversation-latest-anchor">
         <button class="conversation-latest focus-ring" onClick={() => { setFollowing(true); scroll.scrollTop = scroll.scrollHeight; }}>
           <IconChevronDown size={12} />

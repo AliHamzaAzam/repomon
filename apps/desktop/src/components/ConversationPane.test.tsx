@@ -931,3 +931,32 @@ describe("chat-mode first-open latency breakdown (round 9)", () => {
     expect(vi.mocked(markChatLatency).mock.calls.filter(([label]) => label === "first_content_visible")).toHaveLength(1);
   });
 });
+
+describe("Latest output pill: only on a ledger that overflows", () => {
+  it("stays away after older rows are paged into a ledger that still fits, and after that ledger grows while followed", async () => {
+    items = [row("live:1", "Recent reply")];
+    const original = vi.mocked(daemonCall).getMockImplementation()!;
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.transcript_watch") return (args[0] as { on: boolean }).on ? { items, next_before: 10, older_message_count: 1 } : null;
+      if (method === "agent.transcript_page") return { items: [row("old:1", "Earlier context")], next_before: null };
+      return original(method, ...args);
+    });
+    const result = mount();
+    const scrollEl = result.container.querySelector(".conversation-scroll") as HTMLElement;
+    // Everything fits, so the pane pages the older row in by itself. Paging parks "following".
+    stubScrollMetrics(scrollEl, { scrollHeight: 200, clientHeight: 400, scrollTop: 0 });
+    await screen.findByText("Earlier context");
+    expect(screen.queryByRole("button", { name: /Latest output/ })).not.toBeInTheDocument();
+
+    // A reply long enough to overflow arrives. The reader never left the bottom, so it is followed.
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 1600 });
+    update([row("a2", "A much longer reply")]);
+    await screen.findByText("A much longer reply");
+    expect(screen.queryByRole("button", { name: /Latest output/ })).not.toBeInTheDocument();
+
+    // Only scrolling away from the end of a ledger that overflows brings the pill.
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 900 });
+    fireEvent.scroll(scrollEl);
+    expect(await screen.findByRole("button", { name: /Latest output/ })).toBeInTheDocument();
+  });
+});
