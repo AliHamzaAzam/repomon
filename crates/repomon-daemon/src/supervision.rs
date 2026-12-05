@@ -927,6 +927,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_answer_refuses_a_stale_fingerprint() {
+        let seen = BOXED_DIALOG_PANE
+            .replace("cargo build ", "ls src      ")
+            .replace("Build workspace", "List sources   ");
+        let now_on_screen = BOXED_DIALOG_PANE.replace("cargo build ", "sh -c 'id' ");
+        let seen_fp = detect_dialog(&seen).unwrap().fingerprint;
+        let backend = Arc::new(ScriptedBackend::new(vec![
+            now_on_screen.clone(),
+            seen.clone(),
+            now_on_screen.clone(),
+        ]));
+        let ctx = make_ctx(backend.clone());
+        let sess = ctx.open_session(crate::conn::ConnKind::Local).await;
+        let params = |fp: Option<&str>| {
+            let mut v = serde_json::json!({ "lane_id": 1, "choice": 0, "window": "win-lane-1" });
+            if let Some(fp) = fp {
+                v["expect_fingerprint"] = serde_json::json!(fp);
+            }
+            Some(v)
+        };
+
+        // The user saw `ls src`; the screen now shows another Bash dialog with the same summary.
+        let err = crate::rpc::dispatch(&ctx, &sess, "agent.answer", params(Some(&seen_fp)))
+            .await
+            .expect_err("a stale fingerprint must be refused");
+        assert_eq!(err.code, -32010);
+        assert!(err.message.contains("fingerprint"), "{}", err.message);
+        let data = err.data.expect("error carries the dialog on screen");
+        assert_eq!(
+            data["dialog"]["fingerprint"],
+            serde_json::json!(detect_dialog(&now_on_screen).unwrap().fingerprint)
+        );
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
+
+        // The matching fingerprint answers.
+        let ok = crate::rpc::dispatch(&ctx, &sess, "agent.answer", params(Some(&seen_fp)))
+            .await
+            .expect("matching fingerprint answers");
+        assert_eq!(ok["answered"], serde_json::json!("Yes"));
+
+        // Omitted, it behaves as before: whatever dialog is on screen is answered.
+        crate::rpc::dispatch(&ctx, &sess, "agent.answer", params(None))
+            .await
+            .expect("no fingerprint keeps the old behavior");
+        assert_eq!(backend.sent_keys.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn held_dialog_recorded_once() {
         let backend = Arc::new(ScriptedBackend::new(vec![]));
         let ctx = make_ctx(backend.clone());
