@@ -723,6 +723,7 @@ pub fn socket_path(cfg: &Config) -> PathBuf {
     default_socket_path()
 }
 
+#[cfg(windows)]
 fn current_user() -> String {
     current_user_from(
         std::env::var("USER").ok(),
@@ -733,6 +734,7 @@ fn current_user() -> String {
 
 /// `USER`/`LOGNAME` are the unix conventions; `USERNAME` is the Windows one. Factored pure so
 /// the fallback order is unit-testable without mutating the process environment.
+#[cfg(any(windows, test))]
 fn current_user_from(
     user: Option<String>,
     logname: Option<String>,
@@ -760,16 +762,6 @@ fn runtime_dir_from(os: &str, home: &std::path::Path, xdg: Option<&std::ffi::OsS
         home.join("Library/Application Support/repomon/run")
     } else {
         home.join(".local/share/repomon/run")
-    }
-}
-
-/// The pre-runtime-directory endpoint, supported by clients for one migration release.
-#[cfg(unix)]
-pub fn legacy_socket_path() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from(format!("/tmp/repomon-{}.sock", current_user()))
-    } else {
-        std::env::temp_dir().join(format!("repomon-{}.sock", current_user()))
     }
 }
 

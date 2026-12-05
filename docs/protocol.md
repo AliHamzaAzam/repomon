@@ -22,9 +22,18 @@ JSON-RPC 2.0 over a Unix domain socket on macOS/Linux or a named pipe on Windows
 Test it by hand on macOS: `nc -U "${XDG_RUNTIME_DIR:-$HOME/Library/Application Support/repomon/run}/repomon.sock"`
 and send framed JSON, or use the `repomon` CLI which speaks this protocol.
 
-For one migration release, clients targeting the default endpoint try the old `/tmp/repomon-$USER.sock`
-listener if the new endpoint is absent or refuses a connection, and log a deprecation warning. New daemons
-always bind the resolved runtime endpoint; `--socket` and `socket_path` still override it.
+Clients connect to the resolved endpoint and nowhere else. An earlier release also tried
+`/tmp/repomon-$USER.sock` when the endpoint was absent or refused a connection; that fallback is gone, because
+any local user can bind a name in a shared temporary directory and would then be spoken to as the daemon.
+Daemons always bind the resolved runtime endpoint; `--socket` and `socket_path` still override it, for the
+daemon and its clients alike.
+
+The socket is created with mode `0600`, and the daemon refuses to bind in a directory owned by another user or
+one that others can write to without the sticky bit. Each accepted connection's peer credentials are checked:
+only the daemon's own user and root are served. Frames are read as they arrive, so a length prefix alone
+cannot make the daemon reserve the 64 MiB maximum. The config file, the database (with its `-wal` and `-shm`
+files) and the logs are created owner only, and the daemon tightens copies left readable by an older release
+when it starts.
 
 Every ten minutes, the daemon checks its listener pathname against the device and inode captured when it
 bound. If the pathname is removed, the still-running daemon binds a replacement listener at the same path,

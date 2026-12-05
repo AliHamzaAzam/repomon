@@ -131,12 +131,36 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
     match endpoint {
         #[cfg(unix)]
         Endpoint::Unix(path) => {
-            if let Some(parent) = path.parent() {
-                use std::os::unix::fs::DirBuilderExt;
+            {
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+                // A bare file name binds in the working directory, which is checked like any
+                // other.
+                let parent = match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
                 std::fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(parent)?;
+                // The directory may have been there already, and then nothing above says who
+                // owns it. Follow a symlinked parent (`/tmp` on macOS): what matters is the
+                // directory the socket really lands in.
+                let metadata = std::fs::metadata(parent)?;
+                if let Err(reason) = socket_parent_is_safe(
+                    metadata.is_dir(),
+                    metadata.uid(),
+                    metadata.mode(),
+                    own_uid(),
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to bind the daemon socket in {}: {reason}",
+                            parent.display()
+                        ),
+                    ));
+                }
             }
             if let Ok(metadata) = std::fs::symlink_metadata(path) {
                 use std::os::unix::fs::FileTypeExt;
@@ -164,8 +188,12 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
                 }
                 let _ = std::fs::remove_file(path);
             }
-            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let listener = tokio::net::UnixListener::bind(path)?;
+            // Bind creates the socket with whatever the umask leaves, and connecting needs write
+            // permission on it. Owner only, whatever directory the path is in. A client that
+            // slips in before this line is still turned away by the peer check in `accept`.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
             let metadata = std::fs::symlink_metadata(path)?;
             Ok(IpcListener {
                 inner: ListenerInner::Unix(listener),
@@ -188,6 +216,48 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
             })
         }
     }
+}
+
+/// The user this process acts as, which is who owns the files and sockets it creates.
+#[cfg(unix)]
+fn own_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// Whether a directory is a safe place for the daemon socket, given what `stat` says about it.
+///
+/// Whoever can rename or unlink entries in the directory can swap the socket for their own, and
+/// clients would then talk to them. That is the directory's owner, and anyone with write access
+/// to it unless the sticky bit is set. So the owner must be this user or root, and a directory
+/// others can write to must be sticky, as the shared temporary directory is. A directory others
+/// can merely read is fine: the socket itself is owner only.
+#[cfg(unix)]
+fn socket_parent_is_safe(
+    is_dir: bool,
+    owner: u32,
+    mode: u32,
+    own: u32,
+) -> Result<(), &'static str> {
+    const STICKY: u32 = 0o1000;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    if !is_dir {
+        return Err("it is not a directory");
+    }
+    if owner != own && owner != 0 {
+        return Err("it belongs to another user");
+    }
+    if mode & GROUP_OR_OTHER_WRITE != 0 && mode & STICKY == 0 {
+        return Err("other users can replace files in it");
+    }
+    Ok(())
+}
+
+/// Whether the process on the other end of an accepted connection may talk to this daemon: the
+/// same user, or root, who needs no socket to do anything this daemon can do. The same rule
+/// `ssh-agent` applies to its own socket.
+#[cfg(unix)]
+fn peer_may_connect(peer: u32, own: u32) -> bool {
+    peer == own || peer == 0
 }
 
 /// Bring `parked` up to [`PARKED_INSTANCES`]. A creation failure is tolerated here: the caller
@@ -217,10 +287,25 @@ impl IpcListener {
     pub async fn accept(&mut self) -> io::Result<IpcStream> {
         match &mut self.inner {
             #[cfg(unix)]
-            ListenerInner::Unix(listener) => {
+            ListenerInner::Unix(listener) => loop {
                 let (stream, _addr) = listener.accept().await?;
-                Ok(IpcStream::Unix(stream))
-            }
+                // File permissions are the first gate and this is the second: the kernel's own
+                // record of who is on the other end. Nothing is awaited after the accept, so an
+                // abandoned call still cannot strand a connection.
+                match stream.peer_cred() {
+                    Ok(peer) if peer_may_connect(peer.uid(), own_uid()) => {
+                        return Ok(IpcStream::Unix(stream));
+                    }
+                    Ok(peer) => tracing::warn!(
+                        peer_uid = peer.uid(),
+                        "refused a daemon connection from another user"
+                    ),
+                    Err(error) => tracing::warn!(
+                        %error,
+                        "refused a daemon connection whose peer could not be identified"
+                    ),
+                }
+            },
             #[cfg(windows)]
             ListenerInner::Pipe {
                 name,
@@ -276,14 +361,13 @@ impl IpcListener {
 /// returned as is, so callers can tell it from an absent endpoint with [`endpoint_is_busy`].
 pub async fn connect(endpoint: &Endpoint) -> io::Result<IpcStream> {
     match endpoint {
+        // Only ever the endpoint that was asked for. An older client also tried a second,
+        // well-known path under the shared temporary directory when this one was absent; any
+        // local user can bind that name, and whoever does is then spoken to as the daemon.
         #[cfg(unix)]
-        Endpoint::Unix(path) => {
-            let legacy = (*path == crate::config::socket_path(&crate::Config::default()))
-                .then(crate::config::legacy_socket_path);
-            connect_unix(path, legacy.as_deref())
-                .await
-                .map(IpcStream::Unix)
-        }
+        Endpoint::Unix(path) => tokio::net::UnixStream::connect(path)
+            .await
+            .map(IpcStream::Unix),
         #[cfg(windows)]
         Endpoint::Pipe(name) => {
             use tokio::net::windows::named_pipe::ClientOptions;
@@ -300,27 +384,6 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<IpcStream> {
                     Err(e) => return Err(e),
                 }
             }
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn connect_unix(path: &Path, legacy: Option<&Path>) -> io::Result<tokio::net::UnixStream> {
-    match tokio::net::UnixStream::connect(path).await {
-        Ok(stream) => Ok(stream),
-        Err(error) => {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) {
-                if let Some(legacy) = legacy {
-                    if let Ok(stream) = tokio::net::UnixStream::connect(legacy).await {
-                        tracing::warn!(path = %legacy.display(), "deprecated temporary daemon socket; restart repomond to migrate to the runtime directory");
-                        return Ok(stream);
-                    }
-                }
-            }
-            Err(error)
         }
     }
 }
@@ -506,6 +569,93 @@ mod tests {
         assert_eq!(seen, b"abc");
     }
 
+    /// Connecting to a Unix socket needs write permission on it, so the mode is the first thing
+    /// keeping other users out when the socket sits in a directory they can reach.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_bound_socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A directory other users can enter, as `--socket /tmp/x.sock` would be.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("d.sock");
+        let _listener = listen(&Endpoint::Unix(path.clone())).await.unwrap();
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "socket mode is {:o}", mode & 0o777);
+    }
+
+    /// A directory the daemon creates for its socket is private from the start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_directory_created_by_listen_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run").join("d.sock");
+        let _listener = listen(&Endpoint::Unix(path.clone())).await.unwrap();
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// Anyone who can write to the directory can replace the socket, unless the directory is
+    /// sticky. Binding there would hand the daemon's clients to them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_a_directory_where_others_can_replace_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = shared.join("d.sock");
+        match listen(&Endpoint::Unix(path.clone())).await {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+            Ok(_) => panic!("bound a socket in a world-writable directory"),
+        }
+        assert!(!path.exists(), "nothing may be created before the refusal");
+
+        // The same directory with the sticky bit is how a shared temporary directory works:
+        // others can add their own files there and cannot touch this one.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        listen(&Endpoint::Unix(path)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_directory_rule() {
+        let me = 1000;
+        // Private, or readable by others: both fine.
+        assert!(socket_parent_is_safe(true, me, 0o700, me).is_ok());
+        assert!(socket_parent_is_safe(true, me, 0o755, me).is_ok());
+        // Root-owned system directories, sticky ones included.
+        assert!(socket_parent_is_safe(true, 0, 0o755, me).is_ok());
+        assert!(socket_parent_is_safe(true, 0, 0o1777, me).is_ok());
+        // Another user's directory, however tight its mode.
+        assert!(socket_parent_is_safe(true, 1001, 0o700, me).is_err());
+        assert!(socket_parent_is_safe(true, 1001, 0o1777, me).is_err());
+        // Writable by group or by everyone, without the sticky bit.
+        assert!(socket_parent_is_safe(true, me, 0o775, me).is_err());
+        assert!(socket_parent_is_safe(true, me, 0o777, me).is_err());
+        assert!(socket_parent_is_safe(true, 0, 0o777, me).is_err());
+        // Not a directory at all.
+        assert!(socket_parent_is_safe(false, me, 0o700, me).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_this_user_and_root_may_connect() {
+        assert!(peer_may_connect(1000, 1000));
+        assert!(peer_may_connect(0, 1000));
+        assert!(!peer_may_connect(1001, 1000));
+        assert!(!peer_may_connect(65534, 1000));
+        assert!(peer_may_connect(0, 0));
+    }
+
     #[test]
     fn only_a_busy_endpoint_reads_as_busy() {
         assert!(!endpoint_is_busy(&io::Error::from(io::ErrorKind::NotFound)));
@@ -534,19 +684,60 @@ mod tests {
         assert_eq!(got, b"hello");
     }
 
+    /// A missing daemon is an error. Nothing listening at any other path, however plausible its
+    /// name, may answer in the daemon's place.
     #[cfg(unix)]
     #[tokio::test]
-    async fn migration_prefers_new_listener_and_only_falls_back_when_enabled() {
+    async fn an_absent_endpoint_is_never_answered_by_another_socket() {
         let dir = tempfile::tempdir().unwrap();
-        let new = dir.path().join("new.sock");
-        let old = dir.path().join("old.sock");
-        let legacy = tokio::net::UnixListener::bind(&old).unwrap();
-        assert!(connect_unix(&new, None).await.is_err());
-        let _old_client = connect_unix(&new, Some(&old)).await.unwrap();
-        legacy.accept().await.unwrap();
-        let current = tokio::net::UnixListener::bind(&new).unwrap();
-        let _new_client = connect_unix(&new, Some(&old)).await.unwrap();
-        current.accept().await.unwrap();
+        let wanted = dir.path().join("repomon.sock");
+        // A stranger's listener beside the real endpoint, where a fallback would look.
+        let _stranger = tokio::net::UnixListener::bind(dir.path().join("other.sock")).unwrap();
+
+        let error = match connect(&Endpoint::Unix(wanted)).await {
+            Err(error) => error,
+            Ok(_) => panic!("an absent endpoint must not connect"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// The default endpoint gets no special treatment: with no daemon bound there, the connect
+    /// fails even when a socket is listening at the temporary-directory path an older client
+    /// fell back to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_default_endpoint_has_no_temporary_directory_fallback() {
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let default = crate::config::socket_path(&crate::Config::default());
+        if tokio::net::UnixStream::connect(&default).await.is_ok() {
+            return; // a real daemon is running on this machine; nothing to prove here
+        }
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "user".into());
+        let old = if cfg!(target_os = "macos") {
+            std::path::PathBuf::from(format!("/tmp/repomon-{user}.sock"))
+        } else {
+            std::env::temp_dir().join(format!("repomon-{user}.sock"))
+        };
+        if std::fs::symlink_metadata(&old).is_ok() {
+            return; // never disturb a file that is already there
+        }
+        let Ok(_impostor) = tokio::net::UnixListener::bind(&old) else {
+            return; // the shared directory is not writable here
+        };
+        let _remove = Remove(old);
+        assert!(
+            connect(&Endpoint::Unix(default)).await.is_err(),
+            "connected to a socket nobody asked for"
+        );
     }
 
     /// Pipe-name mapping is pure string logic, verified on every OS.
