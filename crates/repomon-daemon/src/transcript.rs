@@ -960,6 +960,16 @@ async fn capture_page(ctx: &Arc<Ctx>, p: &Params) -> Result<Value, String> {
 /// oldest pending ticket's floor, and a healthy window never performs one at all.
 const CATCH_UP_EVERY: Duration = Duration::from_secs(5);
 
+/// How often an open chat looks at its pane and transcript while something is happening.
+const CHAT_TICK: Duration = Duration::from_millis(150);
+/// How often it looks once quiet. Pane output restores [`CHAT_TICK`] at once, so this bounds only
+/// how late a transcript write with no pane output at all is noticed.
+const CHAT_IDLE_TICK: Duration = Duration::from_secs(1);
+/// Consecutive ticks with nothing dirty, active or in flight before a chat counts as quiet.
+const CHAT_QUIET_TICKS: u32 = 14;
+/// How often a chat whose source is resolved and whose pane is quiet re-resolves its source.
+const CHAT_SETTLED_REDISCOVERY: Duration = Duration::from_secs(10);
+
 /// Look for a stuck ticket's evidence behind the display page and retire it if the row is there.
 ///
 /// The page is the last [`PAGE_BYTES`], which is a display bound. A session writing faster than
@@ -1163,10 +1173,16 @@ pub async fn watch(
     let task = tokio::spawn(async move {
         let mut state = ConversationStream::default();
         state.update(initial_rows, Vec::new(), false);
-        let mut ticker = tokio::time::interval(Duration::from_millis(150));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // 150 ms while anything is happening, 1 s once the chat has been quiet for a while.
+        // Pane output (the byte stream) snaps it back at once.
+        let mut period = CHAT_TICK;
+        let mut quiet_ticks = 0u32;
+        let tick = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(tick);
         let mut dirty = true;
         let mut activity = None;
+        let mut cached_items: Vec<TranscriptItem> =
+            serde_json::from_value(initial["items"].clone()).unwrap_or_default();
         let mut cached = initial;
         let mut signature = Some(initial_signature);
         let mut cost_revision = initial_cost_revision;
@@ -1195,6 +1211,8 @@ pub async fn watch(
                                 note.text=format!("{}: the saved conversation could not be read: {error}. The live terminal remains available.",src.kind);
                                 json!({"items":[note],"next_before":null,"older_message_count":null})
                             });
+                            // Parsed once per page read, not once per tick.
+                            cached_items = serde_json::from_value(cached["items"].clone()).unwrap_or_default();
                             signature = Some(stamp);
                             cost_revision = revision;
                             ledger_dirty = task_ctx.transcript_cache.cost_revision(&initial_source) != cost_revision;
@@ -1213,6 +1231,7 @@ pub async fn watch(
                             if src.path.is_some() { identity_removed.push(format!("source:{task_window}")); }
                             initial_source = src;
                             cached = json!({"items":[], "next_before":null, "older_message_count":null});
+                            cached_items.clear();
                             source_cache = task_ctx.transcript_cache.entry(&initial_source);
                             signature = None;
                             dirty = true;
@@ -1225,6 +1244,11 @@ pub async fn watch(
                             dirty = true;
                             stream_ended = false;
                             activity = Some(std::time::Instant::now());
+                            quiet_ticks = 0;
+                            if period != CHAT_TICK {
+                                period = CHAT_TICK;
+                                tick.as_mut().reset(tokio::time::Instant::now() + CHAT_TICK);
+                            }
                         }
                         Ok(v) if v["method"] == inputs::INPUT_SENT && v["params"]["window"] == task_window => { dirty = true; },
                         Ok(v) if v["method"] == crate::pubsub::topic::USAGE_CHANGED => {
@@ -1236,8 +1260,24 @@ pub async fn watch(
                         _ => {}
                     }
                 }
-                _ = ticker.tick() => {
-                    if discovery.elapsed() >= Duration::from_secs(2) && discoveries.is_empty() {
+                _ = &mut tick => {
+                    // A quiet chat backs off; anything in flight or pending keeps the fast pace.
+                    if dirty || activity.is_some() || !reads.is_empty() || !discoveries.is_empty() {
+                        quiet_ticks = 0;
+                    } else {
+                        quiet_ticks = quiet_ticks.saturating_add(1);
+                    }
+                    period = if quiet_ticks >= CHAT_QUIET_TICKS { CHAT_IDLE_TICK } else { CHAT_TICK };
+                    tick.as_mut().reset(tokio::time::Instant::now() + period);
+                    // Rediscovery forks tmux and queries the store, so it runs every 2 s only
+                    // while the source is unresolved or the pane is producing output (a new
+                    // session announces itself there), and every 10 s otherwise.
+                    let rediscover_every = if initial_source.path.is_none() || activity.is_some() {
+                        Duration::from_secs(2)
+                    } else {
+                        CHAT_SETTLED_REDISCOVERY
+                    };
+                    if discovery.elapsed() >= rediscover_every && discoveries.is_empty() {
                         let ctx = task_ctx.clone();
                         let params = p.clone();
                         discoveries.spawn(async move { source(&ctx, &params).await });
@@ -1270,7 +1310,7 @@ pub async fn watch(
                         // No `partial` here either: the stream stamps it from the turn state.
                         live.push(TranscriptItem::new("terminal_block", pane_content(&kind, &pane), None));
                     }
-                    let mut finals = serde_json::from_value(cached["items"].clone()).unwrap_or_default();
+                    let mut finals = cached_items.clone();
                     if initial_source.path.is_none() {
                         finals = fallback_items(
                             &kind,
