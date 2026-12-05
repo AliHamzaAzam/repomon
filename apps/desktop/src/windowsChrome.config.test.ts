@@ -21,6 +21,9 @@ describe("Windows single title bar configuration", () => {
       expect(window.width).toBe(base.width);
       expect(window.height).toBe(base.height);
       expect(window.dragDropEnabled).toBe(base.dragDropEnabled);
+      // Built by the host's setup with its new-window guard, never by Tauri's own startup.
+      expect(window.create).toBe(false);
+      expect(base.create).toBe(false);
     });
   }
 

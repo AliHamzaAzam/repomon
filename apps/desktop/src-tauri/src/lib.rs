@@ -69,6 +69,26 @@ fn navigation_guard<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// Builds the windows the configuration describes. The configuration marks each one
+/// `"create": false` so that this is the only place they are made: Tauri's own startup would
+/// build them without a new-window handler, and then `window.open` or a link with a target
+/// would get a platform default (a bare browser popup on Windows) instead of nothing.
+fn open_windows(app: &tauri::App) -> tauri::Result<()> {
+    for window in &app.config().app.windows {
+        tauri::WebviewWindowBuilder::from_config(app.handle(), window)?
+            .on_new_window(|url, _features| {
+                eprintln!(
+                    "refused a new window for {}://{}",
+                    url.scheme(),
+                    url.host_str().unwrap_or("")
+                );
+                tauri::webview::NewWindowResponse::Deny
+            })
+            .build()?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn connection_status(state: tauri::State<'_, AppState>) -> ConnectionSnapshot {
     state.connection.read().unwrap().clone()
@@ -95,6 +115,7 @@ pub fn run() {
         .plugin(navigation_guard())
         .manage(AppState::new(endpoint))
         .setup(move |app| {
+            open_windows(app)?;
             let handle = app.handle().clone();
             let config = config.clone();
             tauri::async_runtime::spawn(async move {
@@ -277,6 +298,48 @@ mod tests {
             .map(|command| format!("allow-{}", command.replace('_', "-")))
             .collect();
         assert_eq!(granted, expected);
+    }
+
+    #[test]
+    fn every_configured_window_is_left_for_setup_to_build_with_the_new_window_guard() {
+        // Arrays are replaced, not merged, by a variant file, so each one that lists windows
+        // has to say it too.
+        for (file, text) in [
+            ("tauri.conf.json", include_str!("../tauri.conf.json")),
+            (
+                "tauri.preview.win.conf.json",
+                include_str!("../tauri.preview.win.conf.json"),
+            ),
+            (
+                "tauri.release.win.conf.json",
+                include_str!("../tauri.release.win.conf.json"),
+            ),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(text).unwrap();
+            let windows = config["app"]["windows"].as_array().unwrap();
+            assert!(!windows.is_empty(), "{file}");
+            for window in windows {
+                assert_eq!(window["create"], serde_json::json!(false), "{file}");
+                // The label the capability names; `main` is Tauri's default.
+                assert!(
+                    window.get("label").is_none_or(|label| label == "main"),
+                    "{file}"
+                );
+            }
+        }
+        for (file, text) in [
+            (
+                "tauri.preview.conf.json",
+                include_str!("../tauri.preview.conf.json"),
+            ),
+            (
+                "tauri.release.conf.json",
+                include_str!("../tauri.release.conf.json"),
+            ),
+        ] {
+            let config: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert!(config["app"].get("windows").is_none(), "{file}");
+        }
     }
 
     #[test]
