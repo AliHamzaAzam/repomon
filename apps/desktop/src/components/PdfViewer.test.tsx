@@ -6,14 +6,12 @@ const invokeMock = vi.hoisted(() => vi.fn());
 const convertFileSrcMock = vi.hoisted(() =>
   vi.fn((path: string) => `asset://localhost/${encodeURIComponent(path)}`),
 );
-const openPathMock = vi.hoisted(() => vi.fn());
 const getDocumentMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
   convertFileSrc: convertFileSrcMock,
 }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openPath: openPathMock }));
 vi.mock("pdfjs-dist", () => ({
   getDocument: getDocumentMock,
   GlobalWorkerOptions: { workerSrc: "" },
@@ -150,7 +148,6 @@ async function makeAllPagesVisible() {
 beforeEach(() => {
   invokeMock.mockReset().mockResolvedValue(undefined);
   convertFileSrcMock.mockClear();
-  openPathMock.mockReset().mockResolvedValue(undefined);
   resetWorktreeAssetsAllowedCacheForTests();
   getDocumentMock.mockReset();
   getDocumentMock.mockImplementation(() => ({
@@ -287,7 +284,9 @@ describe("PdfViewer", () => {
     expect(button.className).toContain("bg-signal");
 
     fireEvent.click(button);
-    await waitFor(() => expect(openPathMock).toHaveBeenCalledWith("/repo/lane/docs/report.pdf"));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("open_worktree_file", { path: "/repo/lane/docs/report.pdf" }),
+    );
   });
 
   it("shows the password state without a prompt", async () => {

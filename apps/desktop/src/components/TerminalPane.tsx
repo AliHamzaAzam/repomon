@@ -1,9 +1,8 @@
-import { ClipboardAddon } from "@xterm/addon-clipboard";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal, type ILink } from "@xterm/xterm";
+import { Terminal, type IBufferRange, type ILink } from "@xterm/xterm";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 
@@ -46,6 +45,8 @@ import { IconArrowDown, IconArrowUp, IconClose, IconSearch } from "./icons";
 import { multitaskRowFloor } from "./terminalMetrics";
 import { findPathRefs, isMacPlatform } from "./terminalPathLinks";
 import { markChatLatency } from "../ipc/chatLatency";
+import { createTerminalClipboardAddon } from "./terminalClipboard";
+import { createHyperlinkGate, hyperlinkDestination } from "./terminalHyperlinks";
 
 interface TerminalPaneProps extends TerminalTarget {
   label: string;
@@ -216,6 +217,24 @@ export default function TerminalPane(props: TerminalPaneProps) {
   const [watchError, setWatchError] = createSignal<string | null>(null);
   // Something the user asked for did not happen. Stays until dismissed.
   const [actionError, setActionError] = createSignal<string | null>(null);
+  const hyperlinks = createHyperlinkGate();
+  // The notice last shown for a hyperlink, so opening that link can take it down again.
+  let hyperlinkNotice: string | undefined;
+  /** The text a hyperlink shows on screen, read from the cells it covers. */
+  function hyperlinkText(range: IBufferRange): string {
+    try {
+      const buffer = terminal?.buffer.active;
+      let text = "";
+      for (let y = range.start.y; y <= range.end.y; y += 1) {
+        const line = buffer?.getLine(y - 1);
+        if (!line) continue;
+        text += line.translateToString(true, y === range.start.y ? range.start.x - 1 : 0, y === range.end.y ? range.end.x : undefined);
+      }
+      return text;
+    } catch {
+      return "";
+    }
+  }
   const [streamState, setStreamState] = createSignal<TerminalStreamState>("live");
   const [inputState, setInputState] = createSignal<"ok" | "delayed" | "unconfirmed">("ok");
   const [retrying, setRetrying] = createSignal(false);
@@ -574,10 +593,27 @@ export default function TerminalPane(props: TerminalPaneProps) {
         // Send hyperlinks to the system browser. xterm's default opens them with `window.open`,
         // which the webview treats as a navigation request: it prompts, and then goes nowhere
         // because the app's own window cannot navigate off to an external site.
+        // The pane chooses both the text and the address of a hyperlink, so the address is
+        // checked (web links only) and, when the text names a different site, shown first.
         linkHandler: {
-          activate: (_event, uri) => {
-            void openUrl(uri).catch((error: unknown) => setActionError(`Could not open link: ${errorMessage(error)}`));
+          activate: (_event, uri, range) => {
+            const decision = hyperlinks.decide(uri, hyperlinkText(range));
+            if (decision.action !== "open") {
+              hyperlinkNotice = decision.message;
+              setActionError(decision.message);
+              return;
+            }
+            // The link is opening: a notice about it has done its job.
+            if (hyperlinkNotice && actionError() === hyperlinkNotice) setActionError(null);
+            hyperlinkNotice = undefined;
+            void openUrl(decision.href).catch((error: unknown) => setActionError(`Could not open link: ${errorMessage(error)}`));
           },
+          // The destination as a tooltip while the pointer rests on the link.
+          hover: (_event, uri) => {
+            const destination = hyperlinkDestination(uri);
+            if (destination) container?.setAttribute("title", destination);
+          },
+          leave: () => container?.removeAttribute("title"),
         },
         fontFamily: terminalFontFamily(initialApp.fontFamily),
         fontSize: initialApp.fontSize,
@@ -590,7 +626,8 @@ export default function TerminalPane(props: TerminalPaneProps) {
       search = new SearchAddon();
       terminal.loadAddon(fit);
       terminal.loadAddon(search);
-      terminal.loadAddon(new ClipboardAddon());
+      // OSC 52 from pane output: never reads the clipboard, writes only if the user opted in.
+      terminal.loadAddon(createTerminalClipboardAddon());
       terminal.loadAddon(new Unicode11Addon());
       terminal.unicode.activeVersion = "11";
 

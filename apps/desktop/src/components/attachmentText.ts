@@ -1,9 +1,25 @@
 import { attachmentFromPath, type ChatAttachment } from "./controls/AttachmentChip";
 
 export type AttachmentTextPart = { text: string } | { attachment: ChatAttachment };
+/// Who wrote a transcript row, as far as attachments are concerned: a plain yes or no, or the row
+/// itself (its `role`, and `mail` when it is fleet mail from another agent).
+export type AttachmentAuthor = boolean | { role: string; mail?: unknown };
+/// Whether a row is the operator's own message. Only those rows were written by the composer, so
+/// only they can carry its "Attached file:" lines. An assistant reply or a mail from another
+/// agent that prints the same words is text, however well it imitates the format.
+export function isOperatorRow(row: { role: string; mail?: unknown }): boolean {
+  return row.role === "user" && !row.mail;
+}
 // Decode only the exact standalone delivery lines written by our composer. Fenced
 // examples and malformed lines stay text; no transcript content is stripped here.
-export function attachmentTextParts(text: string): AttachmentTextPart[] {
+//
+// `author` says whose text this is. Pass the transcript row (or `false`) for anything the
+// operator did not write and no line becomes an attachment: the marker names a path on this
+// machine, and honoring it from agent output would let the agent choose which local file the app
+// previews. Left out, the text is taken to be the operator's, as every caller once assumed.
+export function attachmentTextParts(text: string, author: AttachmentAuthor = true): AttachmentTextPart[] {
+  // The same shape marker-free text gets below: one text part, whatever it holds.
+  if (!(typeof author === "boolean" ? author : isOperatorRow(author))) return [{ text }];
   const parts: AttachmentTextPart[] = [];
   let prose: string[] = [];
   let fence = "";

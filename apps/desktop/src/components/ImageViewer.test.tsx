@@ -6,14 +6,12 @@ const invokeMock = vi.hoisted(() => vi.fn());
 const convertFileSrcMock = vi.hoisted(() =>
   vi.fn((path: string) => `asset://localhost/${encodeURIComponent(path)}`),
 );
-const openPathMock = vi.hoisted(() => vi.fn());
 const daemonCallMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
   convertFileSrc: convertFileSrcMock,
 }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openPath: openPathMock }));
 vi.mock("../ipc/rpc", () => ({
   daemonCall: (method: string, params?: unknown) => daemonCallMock(method, params),
 }));
@@ -55,7 +53,6 @@ class ResizeObserverMock {
 beforeEach(() => {
   invokeMock.mockReset().mockResolvedValue(undefined);
   convertFileSrcMock.mockClear();
-  openPathMock.mockReset().mockResolvedValue(undefined);
   daemonCallMock.mockReset();
   resetWorktreeAssetsAllowedCacheForTests();
   ResizeObserverMock.instances = [];
@@ -167,7 +164,9 @@ describe("ImageViewer", () => {
     expect(button.className).toContain("bg-signal");
 
     fireEvent.click(button);
-    await waitFor(() => expect(openPathMock).toHaveBeenCalledWith("/repo/lane/assets/broken.png"));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("open_worktree_file", { path: "/repo/lane/assets/broken.png" }),
+    );
   });
 
   it("shows the too-large guard above the 50 MiB decode threshold without attempting a load", async () => {

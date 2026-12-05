@@ -11,8 +11,7 @@ import {
   type KeymapScope,
   type KeymapSection,
 } from "../keymap";
-import { shortcutsHtmlDataUrl } from "../shortcutsPrint";
-import { IconAlertTriangle, IconPrinter } from "./icons";
+import { IconAlertTriangle } from "./icons";
 
 const SECTIONS: KeymapSection[] = ["Panels", "Layout", "Fleet", "Lane", "Agents", "Terminal", "Editor", "Help"];
 
@@ -26,20 +25,14 @@ const SCOPE_LABELS: Record<KeymapScope, string> = {
 
 export interface KeyboardHelpProps {
   /// "full" (default) is the Settings > Keyboard tab: search, every section, the conflict check,
-  /// the Windows/Linux Ctrl caveat, and Print. "compact" is the cheat sheet overlay: just search
-  /// and the grouped list, kept light since it is meant to be glanced at and dismissed.
+  /// and the Windows/Linux Ctrl caveat. "compact" is the cheat sheet overlay: just search and the
+  /// grouped list, kept light since it is meant to be glanced at and dismissed.
   variant?: "full" | "compact";
   /// The scope matching whatever has focus right now (editor, terminal, or none). Rows in this
   /// scope are highlighted so the reader can answer "what does this key do right now" instead of
   /// having to guess from context.
   activeScope?: KeymapScope;
   autofocus?: boolean;
-}
-
-function openPrintout() {
-  void import("@tauri-apps/plugin-opener")
-    .then(({ openUrl }) => openUrl(shortcutsHtmlDataUrl(BINDINGS, isMac() ? "mac" : "other")))
-    .catch((error: unknown) => console.warn("Failed to open the shortcuts printout:", error));
 }
 
 export default function KeyboardHelp(props: KeyboardHelpProps) {
@@ -115,17 +108,6 @@ export default function KeyboardHelp(props: KeyboardHelpProps) {
           );
         }}
       </For>
-
-      <Show when={full()}>
-        <button
-          type="button"
-          class="focus-ring flex w-full items-center justify-center gap-1.5 rounded border border-line px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-raised"
-          onClick={openPrintout}
-        >
-          <IconPrinter size={13} />
-          Print cheat sheet
-        </button>
-      </Show>
     </div>
   );
 }

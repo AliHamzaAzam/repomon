@@ -9,6 +9,7 @@ use tokio::sync::OnceCell;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::connection::ConnectionSnapshot;
+use crate::lanes::SharedLaneRoots;
 use crate::terminal::RouteFrame;
 
 /// Per-window byte routes fed by the demux task.
@@ -37,6 +38,9 @@ pub struct AppState {
     /// Spawns the demux task exactly once per app run (both `daemon_subscribe` and
     /// `term_watch` race to be first).
     pub demux_started: OnceCell<()>,
+    /// Worktree roots from the daemon's lane list, kept briefly so path checks do not each cost a
+    /// daemon call.
+    pub lane_roots: SharedLaneRoots,
     endpoint: String,
 }
 
@@ -52,6 +56,7 @@ impl AppState {
             ui_events: broadcast::channel(UI_EVENT_CAPACITY).0,
             ui_forwarders: Mutex::new(HashMap::new()),
             demux_started: OnceCell::new(),
+            lane_roots: SharedLaneRoots::default(),
             endpoint,
         }
     }
