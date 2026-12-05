@@ -233,27 +233,43 @@ pub fn newest_transcript_in(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, p)| p)
 }
 
-/// The mtime and byte length jointly detect same-timestamp appends; the sequence stamp bounds the
-/// cache through approximate LRU eviction.
+/// One transcript's memoised summary, and the fold state needed to extend it.
+///
+/// Invalidation, in the order [`parse_transcript`] applies it:
+///
+/// 1. Served with no read at all only when `key` (mtime and length) and `identity` are unchanged
+///    and the stamp had settled when the entry was built (`servable`).
+/// 2. Otherwise extended from `offset`, reading the appended bytes only, when the file is still
+///    the same file (`identity`), has not shrunk, and its first and last [`EDGE_BYTES`] before
+///    `offset` still hash to `edges`.
+/// 3. The whole folded prefix is re-read and compared against `folded` before extending when
+///    metadata says this was not an ordinary append (the stamp moved backwards, or moved without
+///    the file growing), and otherwise once per [`FULL_PROOF_EVERY`].
+/// 4. Anything else (truncated, replaced, an edge or the prefix no longer matching) discards the
+///    entry and folds the file from byte zero.
 #[derive(Clone)]
 struct CacheEntry {
     key: (SystemTime, u64),
     /// Whether `key`'s stamp had settled when this entry was built. An entry built while the stamp
     /// could still absorb a same-length rewrite is never served as a finished summary. It may still
-    /// seed an incremental parse, but only against [`CacheEntry::prefix_hash`], which is what
-    /// actually establishes that resuming is sound.
+    /// seed an incremental parse, but only after its edges have been re-read.
     servable: bool,
-    /// Hash of the `offset` bytes already folded into `state`, or `None` if they could not be read.
-    /// Resuming asserts those bytes are unchanged, and no combination of mtime, length and identity
-    /// can establish that: a rewrite of the folded bytes followed by an append is byte-for-byte
-    /// indistinguishable in metadata from a plain append. Re-reading them is the only proof.
-    prefix_hash: Option<u64>,
-    seq: u64,
     summary: TranscriptSummary,
     state: SummaryState,
+    /// End of the last complete record folded into `state`.
     offset: u64,
     identity: FileIdentity,
+    /// [`edge_hash`] of the `offset` folded bytes, or `None` if they could not be read back, in
+    /// which case the entry never seeds a resume.
+    edges: Option<u64>,
+    /// Running hash of every folded byte, carried forward so a full proof costs one read of the
+    /// prefix and extending never costs any.
+    folded: PrefixHasher,
+    /// When the whole prefix must next be re-read and compared against `folded`.
+    proof_due: std::time::Instant,
 }
+
+type PrefixHasher = std::collections::hash_map::DefaultHasher;
 
 #[cfg(unix)]
 type FileIdentity = (u64, u64);
@@ -272,9 +288,18 @@ fn file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
     }
 }
 
-/// Process-global memo for [`parse_transcript`], keyed by path and invalidated by file mtime+len.
-fn cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
+/// One path's cache cell. The entry has its own lock so a long parse of one transcript never
+/// makes another lane's transcript wait; the map lock is held only to find or evict a cell.
+struct Slot {
+    /// Access stamp for LRU eviction, readable without taking `entry`.
+    seq: std::sync::atomic::AtomicU64,
+    entry: Mutex<Option<CacheEntry>>,
+}
+
+/// Process-global memo for [`parse_transcript`], keyed by path. See [`CacheEntry`] for when an
+/// entry is served, extended or discarded.
+fn cache() -> &'static Mutex<HashMap<PathBuf, std::sync::Arc<Slot>>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, std::sync::Arc<Slot>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -290,19 +315,90 @@ fn cache_seq() -> u64 {
 /// re-parse the whole set on every refresh.
 const CACHE_CAP: usize = 1024;
 
-/// Hash the first `upto` bytes of `path`, or `None` if they cannot all be read.
-///
-/// This is what an incremental resume pays for, and it is deliberately not a heuristic over part of
-/// the file: the question "are the bytes I already folded still the same bytes" has no metadata
-/// answer, so the bytes are read. At 2.7 GB/s this is about 4x cheaper than re-parsing them.
-fn prefix_hash(path: &Path, upto: u64) -> Option<u64> {
-    use std::hash::Hasher;
-    use std::io::Read;
-    if upto == 0 {
-        return Some(0);
+/// The cell for `path`, created on first use. A cell evicted while a parse still holds it is
+/// simply rebuilt by the next caller. Neither lock here can stay poisoned: a panic mid-parse
+/// leaves the previous entry in place, which is still a consistent one.
+fn slot_for(path: &Path) -> std::sync::Arc<Slot> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = map.get(path) {
+        slot.seq.store(cache_seq(), Ordering::Relaxed);
+        return slot.clone();
     }
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if map.len() >= CACHE_CAP {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, slot)| slot.seq.load(Ordering::Relaxed))
+            .map(|(p, _)| p.clone())
+        {
+            map.remove(&oldest);
+        }
+    }
+    let slot = std::sync::Arc::new(Slot {
+        seq: AtomicU64::new(cache_seq()),
+        entry: Mutex::new(None),
+    });
+    map.insert(path.into(), slot.clone());
+    slot
+}
+
+/// How much of each end of the folded prefix is re-read before every resume. Small enough that
+/// an unchanged or appended-to transcript costs two short reads however large it has grown, and
+/// larger than the records at either end usually are, so a file whose head or tail was replaced
+/// is caught at once.
+const EDGE_BYTES: u64 = 8 * 1024;
+
+/// How often an entry that keeps being extended re-reads its whole folded prefix. The edges prove
+/// that a transcript was not truncated, replaced or shifted; they cannot see bytes rewritten in
+/// place strictly between them. Nothing that writes transcripts does that, so this is a backstop
+/// that bounds how long such a rewrite could go unnoticed, at an amortised cost of the file size
+/// once per interval instead of twice per parse.
+const FULL_PROOF_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes this thread asked the filesystem for, so tests can assert what a parse cost.
+    static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count `n` bytes read on behalf of [`parse_transcript`]. Compiled out outside tests.
+fn note_read(n: usize) {
+    #[cfg(test)]
+    BYTES_READ.with(|total| total.set(total.get() + n as u64));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+fn read_exact_at(file: &mut std::fs::File, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(buf)?;
+    note_read(buf.len());
+    Ok(())
+}
+
+/// Hash of the first and the last [`EDGE_BYTES`] of the `upto`-byte prefix (the whole prefix when
+/// it is shorter than that), or `None` if they cannot all be read.
+fn edge_hash(file: &mut std::fs::File, upto: u64) -> Option<u64> {
+    use std::hash::Hasher;
+    let mut hasher = PrefixHasher::new();
+    let mut buf = vec![0u8; upto.min(EDGE_BYTES) as usize];
+    read_exact_at(file, 0, &mut buf).ok()?;
+    hasher.write(&buf);
+    if upto > EDGE_BYTES {
+        read_exact_at(file, upto - EDGE_BYTES, &mut buf).ok()?;
+        hasher.write(&buf);
+    }
+    Some(hasher.finish())
+}
+
+/// Hash the first `upto` bytes of `file`, or `None` if they cannot all be read. This is the full
+/// proof that the folded prefix is unchanged; see [`FULL_PROOF_EVERY`] for when it is paid.
+fn prefix_hash(file: &mut std::fs::File, upto: u64) -> Option<u64> {
+    use std::hash::Hasher;
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut hasher = PrefixHasher::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut remaining = upto;
     while remaining > 0 {
@@ -311,6 +407,7 @@ fn prefix_hash(path: &Path, upto: u64) -> Option<u64> {
             // A file that ended early is shorter than what we folded, so it is not an extension.
             Ok(0) => return None,
             Ok(read) => {
+                note_read(read);
                 hasher.write(&buf[..read]);
                 remaining -= read as u64;
             }
@@ -320,21 +417,91 @@ fn prefix_hash(path: &Path, upto: u64) -> Option<u64> {
     Some(hasher.finish())
 }
 
-/// Summarize complete JSONL records once, then fold appends from the saved offset.
-/// Replacement, truncation, and same-length rewrites reset the aggregate.
+/// Fold the complete records in `[from, end)` into `state` and `folded`, returning the offset just
+/// past the last one. A trailing record with no newline yet is left for the next call, and a line
+/// that is not JSON is skipped, as the ledger scanner does.
+fn fold_records(
+    file: &mut std::fs::File,
+    from: u64,
+    end: u64,
+    state: &mut SummaryState,
+    folded: &mut PrefixHasher,
+) -> std::io::Result<u64> {
+    use std::hash::Hasher;
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let from = from.min(end);
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file.by_ref().take(end - from));
+    let mut line = Vec::new();
+    let mut consumed = from;
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line)?;
+        note_read(read);
+        if read == 0 || line.last() != Some(&b'\n') {
+            break;
+        }
+        folded.write(&line);
+        if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+            state.observe(&v);
+        }
+        consumed += read as u64;
+    }
+    Ok(consumed)
+}
+
+/// Fold state to continue from, with the offset it covers and when its next full proof is due.
+type Resume = (SummaryState, PrefixHasher, u64, std::time::Instant);
+
+impl CacheEntry {
+    /// The state to extend, if `file` is provably this entry's file with more on the end. A longer
+    /// file is not necessarily that, and no combination of mtime, length and identity can say so:
+    /// the answer comes from re-reading bytes, the edges always and the whole prefix when the
+    /// metadata looks unlike an append or the last full proof is old. See [`CacheEntry`].
+    fn resume(
+        &self,
+        file: &mut std::fs::File,
+        key: (SystemTime, u64),
+        identity: FileIdentity,
+    ) -> Option<Resume> {
+        use std::hash::Hasher;
+        if self.identity != identity || key.1 < self.key.1 {
+            return None;
+        }
+        if edge_hash(file, self.offset)? != self.edges? {
+            return None;
+        }
+        let mut proof_due = self.proof_due;
+        // An append moves the stamp forwards and the length up. A stamp that went backwards (the
+        // clock was stepped, or the file was restored) or moved with no growth is something else.
+        let unlike_an_append = key.0 < self.key.0 || (key.1 == self.key.1 && key.0 != self.key.0);
+        if unlike_an_append || std::time::Instant::now() >= proof_due {
+            if prefix_hash(file, self.offset)? != self.folded.clone().finish() {
+                return None;
+            }
+            proof_due = std::time::Instant::now() + FULL_PROOF_EVERY;
+        }
+        Some((
+            self.state.clone(),
+            self.folded.clone(),
+            self.offset,
+            proof_due,
+        ))
+    }
+}
+
+/// Summarize complete JSONL records once, then fold appends from the saved offset, so a parse
+/// costs the appended bytes plus two short edge reads rather than the size of the transcript.
+/// Replacement, truncation, and rewrites reset the aggregate; [`CacheEntry`] states the rule.
 pub fn parse_transcript(path: &Path) -> Option<TranscriptSummary> {
     let metadata = std::fs::metadata(path).ok()?;
-    let key = (metadata.modified().ok()?, metadata.len());
-    // Read before the scan below, never after: a rewrite landing during the scan would otherwise be
-    // excused by an instant that has already made its stamp look settled.
-    let observed_at = SystemTime::now();
-    let identity = file_identity(&metadata);
-    // Serialize updates so concurrent overlays cannot both reread the same append. The cache
-    // holds only summary state, never the transcript body.
-    let mut c = cache().lock().ok()?;
-    if let Some(entry) = c.get_mut(path) {
-        if entry.servable && entry.key == key && entry.identity == identity {
-            entry.seq = cache_seq();
+    let slot = slot_for(path);
+    let mut cached = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = cached.as_ref() {
+        if entry.servable
+            && entry.key == (metadata.modified().ok()?, metadata.len())
+            && entry.identity == file_identity(&metadata)
+        {
             let mut summary = entry.summary.clone();
             if Utc::now() - summary.last_activity > IDLE_AFTER {
                 summary.status = AgentStatus::Idle;
@@ -342,46 +509,53 @@ pub fn parse_transcript(path: &Path) -> Option<TranscriptSummary> {
             return Some(summary);
         }
     }
-    let prior = c
-        .get(path)
-        .filter(|e| e.identity == identity && key.1 > e.key.1);
-    // A longer file is not necessarily the same file with more on the end. Resume only against
-    // bytes that still hash to what was folded; anything else rebuilds the aggregate from zero.
-    let (mut state, offset) = prior
-        .filter(|e| e.prefix_hash.is_some() && prefix_hash(path, e.offset) == e.prefix_hash)
-        .map(|e| (e.state.clone(), e.offset))
-        .unwrap_or_default();
-    let offset =
-        crate::usage_ledger::scan::for_each_line_until(path, offset, Some(key.1), |v, _| {
-            state.observe(v);
-        })
-        .ok()?;
+    // Read before the scan below, never after: a rewrite landing during the scan would otherwise be
+    // excused by an instant that has already made its stamp look settled.
+    let observed_at = SystemTime::now();
+    // Everything from here describes the opened file, so a path swapped mid-parse cannot pair one
+    // file's stamp with another's bytes.
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let key = (metadata.modified().ok()?, metadata.len());
+    let identity = file_identity(&metadata);
+    let (mut state, mut folded, offset, proof_due) = cached
+        .as_ref()
+        .and_then(|entry| entry.resume(&mut file, key, identity))
+        // Folding from zero reads every byte, which is itself the full proof.
+        .unwrap_or_else(|| {
+            (
+                SummaryState::default(),
+                PrefixHasher::new(),
+                0,
+                std::time::Instant::now() + FULL_PROOF_EVERY,
+            )
+        });
+    let offset = fold_records(&mut file, offset, key.1, &mut state, &mut folded).ok()?;
     let summary = state.summary(path, key.0.into());
-    if c.len() >= CACHE_CAP && !c.contains_key(path) {
-        if let Some(oldest) = c.iter().min_by_key(|(_, e)| e.seq).map(|(p, _)| p.clone()) {
-            c.remove(&oldest);
-        }
-    }
-    c.insert(
-        path.into(),
-        CacheEntry {
-            key,
-            servable: crate::fs_stamp::is_settled(key.0, observed_at),
-            prefix_hash: prefix_hash(path, offset),
-            seq: cache_seq(),
-            summary: summary.clone(),
-            state,
-            offset,
-            identity,
-        },
-    );
+    *cached = Some(CacheEntry {
+        key,
+        servable: crate::fs_stamp::is_settled(key.0, observed_at),
+        summary: summary.clone(),
+        state,
+        offset,
+        identity,
+        edges: edge_hash(&mut file, offset),
+        folded,
+        proof_due,
+    });
     Some(summary)
 }
 
 /// Last timestamped conversation activity, excluding filesystem-only edits and trailers.
 pub fn transcript_activity(path: &Path) -> Option<DateTime<Utc>> {
     parse_transcript(path)?;
-    cache().lock().ok()?.get(path)?.state.last_msg_activity
+    let slot = cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)?
+        .clone();
+    let entry = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+    entry.as_ref()?.state.last_msg_activity
 }
 
 #[derive(Clone, Default)]
@@ -945,6 +1119,20 @@ pub fn transcript_page(path: &Path, before: Option<u64>) -> TranscriptPage {
     transcript_page_with_bytes(path, before, TRANSCRIPT_PAGE_BYTES)
 }
 
+/// Run `f` on `path`'s cached entry, which must exist.
+#[cfg(test)]
+fn with_entry<R>(path: &Path, f: impl FnOnce(&mut CacheEntry) -> R) -> R {
+    let slot = cache().lock().unwrap().get(path).unwrap().clone();
+    let mut entry = slot.entry.lock().unwrap_or_else(|e| e.into_inner());
+    f(entry.as_mut().unwrap())
+}
+
+/// Bytes [`parse_transcript`] has read on this thread so far.
+#[cfg(test)]
+fn bytes_read() -> u64 {
+    BYTES_READ.with(|total| total.get())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,12 +1212,10 @@ mod tests {
         // return the poisoned value (proving it did not re-read the file). The entry is marked
         // servable because the transcript here was written microseconds ago; a real transcript
         // reaches that state on its own once its stamp settles.
-        {
-            let mut c = cache().lock().unwrap();
-            let entry = c.get_mut(&path).unwrap();
+        with_entry(&path, |entry| {
             entry.summary.title = Some("SENTINEL".into());
             entry.servable = true;
-        }
+        });
         let s2 = parse_transcript(&path).expect("parses");
         assert_eq!(
             s2.title.as_deref(),
@@ -1038,10 +1224,7 @@ mod tests {
         );
 
         // Staling the stored mtime forces a miss: the real content (not the sentinel) comes back.
-        {
-            let mut c = cache().lock().unwrap();
-            c.get_mut(&path).unwrap().key.0 = SystemTime::UNIX_EPOCH;
-        }
+        with_entry(&path, |entry| entry.key.0 = SystemTime::UNIX_EPOCH);
         let s3 = parse_transcript(&path).expect("parses");
         assert_ne!(
             s3.title.as_deref(),
@@ -1065,12 +1248,10 @@ mod tests {
         // Backdate the cached summary's last_activity past IDLE_AFTER *without* touching the file
         // (so its mtime - our cache key - is unchanged). The next call is a cache hit that must
         // still report Idle: status decays by the clock, not by a file change.
-        {
-            let mut c = cache().lock().unwrap();
-            let entry = c.get_mut(&path).unwrap();
+        with_entry(&path, |entry| {
             entry.summary.last_activity = Utc::now() - Duration::minutes(20);
             entry.servable = true;
-        }
+        });
         assert_eq!(
             parse_transcript(&path).unwrap().status,
             AgentStatus::Idle,
@@ -1115,7 +1296,8 @@ mod tests {
 
     /// Length catches appends and truncations, but a rewrite to the same length inside one
     /// timestamp tick moves neither length nor stamp. Until the stamp settles the summary is
-    /// rebuilt rather than served, so such a rewrite can never be masked.
+    /// checked against the file's edges rather than served, so such a rewrite of a short
+    /// transcript, or of either end of a long one, can never be masked.
     #[test]
     fn a_transcript_written_this_instant_is_not_served_from_cache() {
         let root = tempfile::tempdir().unwrap();
@@ -1128,24 +1310,308 @@ mod tests {
             !crate::fs_stamp::is_settled(stamp, SystemTime::now()),
             "a transcript written microseconds ago cannot be settled"
         );
-        {
-            let c = cache().lock().unwrap();
-            assert!(
-                !c.get(&path).unwrap().servable,
-                "an entry built while the stamp is unsettled must never be served"
-            );
-        }
+        assert!(
+            !with_entry(&path, |entry| entry.servable),
+            "an entry built while the stamp is unsettled must never be served"
+        );
 
-        // Poisoning the cached summary now changes nothing: the file is re-read.
-        {
-            let mut c = cache().lock().unwrap();
-            c.get_mut(&path).unwrap().summary.title = Some("SENTINEL".into());
-        }
+        // Poisoning the cached summary now changes nothing: the summary is rebuilt from the fold
+        // state once the file's edges, which here are the whole file, have been re-read.
+        with_entry(&path, |entry| entry.summary.title = Some("SENTINEL".into()));
+        let before = bytes_read();
         assert_ne!(
             parse_transcript(&path).expect("parses").title.as_deref(),
             Some("SENTINEL"),
             "an unsettled stamp must force a re-read"
         );
+        assert!(
+            bytes_read() > before,
+            "an unsettled entry is checked against the file, not trusted"
+        );
+
+        // And the re-read is what decides: a rewrite to the same length inside the same tick,
+        // which moves neither stamp nor length, is seen.
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let rewritten = r#"{"type":"user","cwd":"/code/y","message":{"content":"hello"}}"#;
+        assert_eq!(rewritten.len(), line.len());
+        std::fs::write(&path, format!("{rewritten}\n")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert_eq!(
+            parse_transcript(&path).expect("parses").cwd,
+            Some(PathBuf::from("/code/y")),
+            "a same-length rewrite under an unsettled stamp must not be masked"
+        );
+    }
+
+    /// A record of about 1 KiB with one tool call, unique per `i` like a real transcript line.
+    fn tool_record(i: usize) -> String {
+        format!(
+            r#"{{"type":"assistant","uuid":"u-{i:08}","cwd":"/code/x","message":{{"content":[{{"type":"tool_use","name":"Bash"}},{{"type":"text","text":"{}"}}]}}}}"#,
+            "x".repeat(900)
+        ) + "\n"
+    }
+
+    fn write_records(path: &Path, range: std::ops::Range<usize>) {
+        let body: String = range.map(tool_record).collect();
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn append_record(path: &Path, i: usize) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(tool_record(i).as_bytes())
+            .unwrap();
+    }
+
+    /// Overwrite record `i` in place with one of the same length that carries no tool call, so
+    /// every byte offset, the length and both edges of a large file stay exactly as they were.
+    fn rewrite_record_in_place(path: &Path, i: usize) {
+        use std::io::{Seek, SeekFrom, Write};
+        let len = tool_record(0).len();
+        let replacement = tool_record(i).replace("tool_use", "tool_usx");
+        assert_eq!(replacement.len(), len);
+        let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.seek(SeekFrom::Start((i * len) as u64)).unwrap();
+        file.write_all(replacement.as_bytes()).unwrap();
+    }
+
+    fn set_mtime(path: &Path, to: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(to)
+            .unwrap();
+    }
+
+    /// The steady state while an agent works: each refresh pays for what was appended plus the two
+    /// edge checks, never for the transcript's size, and an unchanged transcript pays less still.
+    #[test]
+    fn an_append_costs_the_appended_bytes_not_the_size_of_the_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("big.jsonl");
+        write_records(&path, 0..2000);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let record = tool_record(0).len() as u64;
+        assert!(size > 100 * EDGE_BYTES, "the fixture must dwarf the edges");
+
+        let start = bytes_read();
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 2000);
+        let cold = bytes_read() - start;
+        assert!(cold >= size, "the first parse reads everything: {cold}");
+
+        append_record(&path, 2000);
+        let start = bytes_read();
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 2001);
+        let appended = bytes_read() - start;
+        assert!(
+            appended <= record + 4 * EDGE_BYTES,
+            "an append read {appended} bytes of a {size} byte transcript"
+        );
+
+        // Unchanged but too freshly written to trust the stamp: the edges are re-read, no more.
+        let start = bytes_read();
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 2001);
+        let unsettled = bytes_read() - start;
+        assert!(
+            unsettled > 0 && unsettled <= 4 * EDGE_BYTES,
+            "an unsettled, unchanged transcript read {unsettled} bytes"
+        );
+
+        // Unchanged with a settled stamp: served without touching the file.
+        with_entry(&path, |entry| entry.servable = true);
+        let start = bytes_read();
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 2001);
+        assert_eq!(bytes_read() - start, 0);
+    }
+
+    /// The carried hash is compared against a single read of the prefix, so the two must agree
+    /// however the bytes were fed. If they ever did not, every full proof would fail and force a
+    /// rebuild, which is safe but would silently bring the old cost back.
+    #[test]
+    fn the_carried_hash_matches_one_read_of_the_folded_prefix() {
+        use std::hash::Hasher;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hash.jsonl");
+        write_records(&path, 0..300);
+        parse_transcript(&path).unwrap();
+        append_record(&path, 300);
+        parse_transcript(&path).unwrap();
+        let (offset, carried) =
+            with_entry(&path, |entry| (entry.offset, entry.folded.clone().finish()));
+        assert_eq!(offset, std::fs::metadata(&path).unwrap().len());
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(prefix_hash(&mut file, offset), Some(carried));
+    }
+
+    #[test]
+    fn a_truncated_transcript_is_rebuilt_from_zero() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("truncated.jsonl");
+        write_records(&path, 0..40);
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 40);
+        // A resume would keep this; only a rebuild restores the real count.
+        with_entry(&path, |entry| entry.state.tool_call_count = 1000);
+
+        let keep = (tool_record(0).len() * 25) as u64;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(keep)
+            .unwrap();
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 25);
+
+        // Truncated and then grown past its old length before anyone looked: longer than what
+        // was folded, on the same inode, and still not an extension of it.
+        with_entry(&path, |entry| entry.state.tool_call_count = 1000);
+        write_records(&path, 500..560);
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 60);
+    }
+
+    /// A new file at the same path is never extended, even when it starts with the very bytes
+    /// that were folded and so passes every content check.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_transcript_is_rebuilt_even_when_it_extends_the_old_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("replaced.jsonl");
+        write_records(&path, 0..40);
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 40);
+        with_entry(&path, |entry| entry.state.tool_call_count = 1000);
+
+        let replacement = root.path().join("replacement");
+        write_records(&replacement, 0..41);
+        std::fs::rename(&replacement, &path).unwrap();
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 41);
+    }
+
+    /// The one change the edges cannot see: bytes rewritten in place strictly between them, with
+    /// an append afterwards. It is bounded by the periodic full proof rather than caught at once.
+    #[test]
+    fn a_rewrite_between_the_edges_is_caught_when_the_full_proof_falls_due() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("middle.jsonl");
+        write_records(&path, 0..200);
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 200);
+
+        rewrite_record_in_place(&path, 100);
+        append_record(&path, 200);
+        assert_eq!(
+            parse_transcript(&path).unwrap().tool_call_count,
+            201,
+            "between proofs the rewritten record is still counted as it was first read"
+        );
+
+        with_entry(&path, |entry| entry.proof_due = std::time::Instant::now());
+        assert_eq!(
+            parse_transcript(&path).unwrap().tool_call_count,
+            200,
+            "the full proof must notice the rewritten record and rebuild"
+        );
+    }
+
+    /// A stamp that moves without the file growing, or moves backwards (a stepped clock, a
+    /// restored file), is not what an append looks like, so the whole prefix is proved first.
+    #[test]
+    fn a_stamp_unlike_an_append_forces_the_full_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+
+        // Rewritten in place with no growth: same length, new stamp.
+        let touched = root.path().join("touched.jsonl");
+        write_records(&touched, 0..200);
+        let written = std::fs::metadata(&touched).unwrap().modified().unwrap();
+        assert_eq!(parse_transcript(&touched).unwrap().tool_call_count, 200);
+        rewrite_record_in_place(&touched, 100);
+        set_mtime(&touched, written + std::time::Duration::from_secs(5));
+        assert_eq!(parse_transcript(&touched).unwrap().tool_call_count, 199);
+
+        // Rewritten, appended to, and stamped earlier than before: the clock went backwards.
+        let backwards = root.path().join("backwards.jsonl");
+        write_records(&backwards, 0..200);
+        let written = std::fs::metadata(&backwards).unwrap().modified().unwrap();
+        assert_eq!(parse_transcript(&backwards).unwrap().tool_call_count, 200);
+        rewrite_record_in_place(&backwards, 100);
+        append_record(&backwards, 200);
+        set_mtime(&backwards, written - hour);
+        assert_eq!(parse_transcript(&backwards).unwrap().tool_call_count, 200);
+    }
+
+    /// When the clock is stepped back after a write, the stamp sits in the future and never
+    /// settles. Such a transcript is never served blind, yet still costs only its edges.
+    #[test]
+    fn a_stamp_from_the_future_is_rechecked_cheaply_and_never_served_blind() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("future.jsonl");
+        write_records(&path, 0..2000);
+        set_mtime(
+            &path,
+            SystemTime::now() + std::time::Duration::from_secs(3600),
+        );
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 2000);
+        assert!(!with_entry(&path, |entry| entry.servable));
+
+        let start = bytes_read();
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 2000);
+        let read = bytes_read() - start;
+        assert!(read > 0 && read <= 4 * EDGE_BYTES, "read {read} bytes");
+        assert!(!with_entry(&path, |entry| entry.servable));
+    }
+
+    /// Each transcript has its own lock: one being parsed, however slowly, holds up no other.
+    #[test]
+    fn a_parse_in_progress_does_not_block_another_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let slow = root.path().join("slow.jsonl");
+        let other = root.path().join("other.jsonl");
+        write_records(&slow, 0..3);
+        write_records(&other, 0..5);
+        parse_transcript(&slow).unwrap();
+
+        let slot = cache().lock().unwrap().get(&slow).unwrap().clone();
+        let held = slot.entry.lock().unwrap();
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(parse_transcript(&other).map(|s| s.tool_call_count));
+        });
+        assert_eq!(
+            result.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(Some(5)),
+            "a second transcript waited on the first one's lock"
+        );
+        drop(held);
+    }
+
+    /// A panic while one transcript's lock is held must not make that transcript unreadable for
+    /// the rest of the process.
+    #[test]
+    fn a_transcript_survives_a_panic_under_its_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("poisoned.jsonl");
+        write_records(&path, 0..4);
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 4);
+
+        let slot = cache().lock().unwrap().get(&path).unwrap().clone();
+        let poisoner = slot.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.entry.lock().unwrap();
+            panic!("poison the transcript cell");
+        })
+        .join();
+        assert!(slot.entry.is_poisoned());
+
+        append_record(&path, 4);
+        assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 5);
+        assert_eq!(with_entry(&path, |entry| entry.state.tool_call_count), 5);
     }
 
     #[test]
@@ -1499,13 +1965,7 @@ mod incremental_tests {
         std::fs::write(&path, first).unwrap();
         assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 1);
         // Poison the aggregate rather than modifying the file: a full reread would restore 1.
-        cache()
-            .lock()
-            .unwrap()
-            .get_mut(&path)
-            .unwrap()
-            .state
-            .tool_call_count = 100;
+        with_entry(&path, |entry| entry.state.tool_call_count = 100);
         let partial =
             "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\"}]}}";
         let mut file = std::fs::OpenOptions::new()
@@ -1514,10 +1974,7 @@ mod incremental_tests {
             .unwrap();
         file.write_all(partial.as_bytes()).unwrap();
         assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 100);
-        assert_eq!(
-            cache().lock().unwrap().get(&path).unwrap().offset,
-            first.len() as u64
-        );
+        assert_eq!(with_entry(&path, |entry| entry.offset), first.len() as u64);
         file.write_all(b"\n").unwrap();
         assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 101);
         assert_eq!(
