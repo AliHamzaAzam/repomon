@@ -845,6 +845,10 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
         rr = (rr + 1) % n;
 
         let mut budget = MAX_PER_TICK;
+        // When the next window falls due, so the loop sleeps until then instead of waking every
+        // 30 ms for nothing. Input and viewport changes still wake it at once (`capture_wake`).
+        let mut soonest: Option<Instant> = None;
+        let mut due_at = |at: Instant| soonest = Some(soonest.map_or(at, |s| s.min(at)));
         for (lane, window) in order {
             let is_focused = focused.contains(&window);
             // Cadence regime: a lane typed into within TYPING_WINDOW captures at frame-rate;
@@ -871,28 +875,38 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
             // shows immediately.
             if let Some(s) = state.get(&window) {
                 if now < s.last_cap + interval {
+                    due_at(s.last_cap + interval);
                     continue;
                 }
             }
             // Cap captures per tick; a due pane skipped here is picked up next tick (rr rotates).
             if budget == 0 {
+                due_at(now);
                 break;
             }
             budget -= 1;
             let tmux = ctx.backend.clone();
             let w = window.clone();
-            let content = match tokio::task::spawn_blocking(move || {
-                tmux.capture_named(&w, CaptureOpts::visible())
+            // Only the focused pane carries a cursor (the TUI renders it where you're typing).
+            // It comes from the same tmux process as the capture, never a second one.
+            let captured = tokio::task::spawn_blocking(move || {
+                if is_focused {
+                    tmux.capture_with_cursor_named(&w, CaptureOpts::visible())
+                } else {
+                    tmux.capture_named(&w, CaptureOpts::visible())
+                        .map(|content| (content, None))
+                }
             })
-            .await
-            {
-                Ok(Ok(c)) => c,
+            .await;
+            let (content, cursor) = match captured {
+                Ok(Ok((content, cursor))) => (content, cursor.map(|c| (c.col, c.row))),
                 _ => {
                     // Record the attempt. Left out of the map, a failing window stays "always
                     // due" and is captured again on every 30 ms tick: thirty forks a second,
                     // exactly when forks are what is failing. Keep what was last shown and
                     // come back on the doubled interval.
                     let previous = state.remove(&window);
+                    due_at(now + (interval * 2).min(cap));
                     state.insert(
                         window,
                         St {
@@ -907,19 +921,6 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                     );
                     continue;
                 }
-            };
-            // Only the focused pane carries a cursor (the TUI renders it where you're typing) - one
-            // extra tmux fork on a single pane, never on background/Grid tiles.
-            let cursor = if is_focused {
-                let tmux = ctx.backend.clone();
-                let cw = window.clone();
-                tokio::task::spawn_blocking(move || tmux.cursor_named(&cw))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|c| (c.col, c.row))
-            } else {
-                None
             };
             let content_changed = state
                 .get(&window)
@@ -950,6 +951,7 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                     }),
                 );
             }
+            due_at(now + backoff);
             state.insert(
                 window,
                 St {
@@ -960,6 +962,10 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                 },
             );
         }
+        let wait = soonest
+            .map_or(BG_CAP, |at| at.saturating_duration_since(Instant::now()))
+            .clamp(TYPING_FLOOR, BG_CAP);
+        tick.reset_after(wait);
     }
 }
 

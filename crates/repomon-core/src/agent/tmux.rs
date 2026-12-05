@@ -868,6 +868,49 @@ impl TmuxRuntime {
         visible.then_some((x, y))
     }
 
+    /// [`Self::capture_named`] (visible pane) and [`Self::cursor_named`] from one tmux process
+    /// instead of two: `capture-pane` then `display-message`, chained with `;`. The cursor line
+    /// is the last line of the output and is checked against the window's name exactly as
+    /// [`Self::display_for_window`] checks it, so a fallback answer about another pane is
+    /// discarded. A vanished window reads as empty output and no cursor, as each half would.
+    pub fn capture_with_cursor_named(&self, window: &str) -> Result<(String, Option<(u16, u16)>)> {
+        let target = self.exact_target(window);
+        let asked = format!(
+            "#{{window_name}}{DISPLAY_FIELD_SEP}#{{cursor_x}} #{{cursor_y}} #{{cursor_flag}}"
+        );
+        let out = self.run_allow_absent(&[
+            "capture-pane",
+            "-e",
+            "-p",
+            "-t",
+            &target,
+            ";",
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            &asked,
+        ])?;
+        Ok(Self::split_capture_and_cursor(&out, window))
+    }
+
+    /// Split a [`Self::capture_with_cursor_named`] reply into the capture, byte for byte as
+    /// `capture-pane` printed it, and the cursor parsed from the final line.
+    fn split_capture_and_cursor(out: &str, window: &str) -> (String, Option<(u16, u16)>) {
+        let body = out.strip_suffix('\n').unwrap_or(out);
+        let (capture, last) = match body.rsplit_once('\n') {
+            Some((capture, last)) => (format!("{capture}\n"), last),
+            None => (String::new(), body),
+        };
+        let cursor = Self::answer_for_window(last, window).and_then(|answer| {
+            let mut it = answer.split_whitespace();
+            let x: u16 = it.next()?.parse().ok()?;
+            let y: u16 = it.next()?.parse().ok()?;
+            (it.next() == Some("1")).then_some((x, y))
+        });
+        (capture, cursor)
+    }
+
     /// The pane's current grid `(cols, rows)`, or `None` when the window is gone. Remote
     /// clients render their emulator at exactly this grid instead of resizing the real pane
     /// (which would squeeze a simultaneously attached TUI's view).
@@ -1772,6 +1815,19 @@ impl SessionBackend for TmuxRuntime {
         TmuxRuntime::cursor_named(self, window).map(|(col, row)| Cursor { col, row })
     }
 
+    fn capture_with_cursor_named(
+        &self,
+        window: &str,
+        opts: CaptureOpts,
+    ) -> Result<(String, Option<Cursor>)> {
+        if opts.last_lines.is_some() {
+            let content = TmuxRuntime::capture_named(self, window, opts.last_lines)?;
+            return Ok((content, SessionBackend::cursor_named(self, window)));
+        }
+        let (content, cursor) = TmuxRuntime::capture_with_cursor_named(self, window)?;
+        Ok((content, cursor.map(|(col, row)| Cursor { col, row })))
+    }
+
     fn size_named(&self, window: &str) -> Option<(u16, u16)> {
         TmuxRuntime::size_named(self, window)
     }
@@ -2277,6 +2333,57 @@ mod tests {
     }
 
     #[test]
+    fn a_chained_capture_splits_into_the_exact_capture_and_its_cursor() {
+        let sep = DISPLAY_FIELD_SEP;
+        let out = format!("one\n\u{1b}[1mtwo\u{1b}[0m\n\nlane-3{sep}4 1 1\n");
+        assert_eq!(
+            TmuxRuntime::split_capture_and_cursor(&out, "lane-3"),
+            ("one\n\u{1b}[1mtwo\u{1b}[0m\n\n".to_string(), Some((4, 1)))
+        );
+        // A hidden cursor, and an answer about some other window, are no cursor.
+        let hidden = format!("x\nlane-3{sep}4 1 0\n");
+        assert_eq!(
+            TmuxRuntime::split_capture_and_cursor(&hidden, "lane-3"),
+            ("x\n".to_string(), None)
+        );
+        let other = format!("x\nlane-30{sep}4 1 1\n");
+        assert_eq!(
+            TmuxRuntime::split_capture_and_cursor(&other, "lane-3"),
+            ("x\n".to_string(), None)
+        );
+        // An absent window: nothing at all.
+        assert_eq!(
+            TmuxRuntime::split_capture_and_cursor("", "lane-3"),
+            (String::new(), None)
+        );
+    }
+
+    #[test]
+    fn live_chained_capture_matches_the_two_separate_probes() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-capcursor-{}", std::process::id()));
+        let cwd = std::env::temp_dir();
+        rt.spawn_named("lane-1", &cwd, "printf 'hello\\nworld'; sleep 60")
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !rt.capture_named("lane-1", None).unwrap().contains("world")
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let separate = (
+            rt.capture_named("lane-1", None).unwrap(),
+            rt.cursor_named("lane-1"),
+        );
+        assert_eq!(rt.capture_with_cursor_named("lane-1").unwrap(), separate);
+        assert!(separate.0.contains("hello"));
+        assert!(separate.1.is_some());
+        let _ = rt.kill_named("lane-1");
+    }
+
+    #[test]
     fn configure_commands_are_safe_to_chain_into_one_tmux_call() {
         for pipe in [None, Some("pbcopy"), Some("xclip -selection clipboard -in")] {
             let commands = TmuxRuntime::configure_commands(pipe);
@@ -2439,6 +2546,7 @@ mod tests {
         assert_eq!(SessionBackend::window_started_at(&rt, "lane-2"), None);
         assert_eq!(rt.window_process_fingerprint("lane-2").unwrap(), None);
         assert_eq!(rt.cursor_named("lane-2"), None);
+        assert_eq!(rt.capture_with_cursor_named("lane-2").unwrap().1, None);
         assert_eq!(rt.size_named("lane-2"), None);
         assert!(!rt.alternate_on_named("lane-2"));
         assert_eq!(rt.pane_pid("lane-2"), None);
