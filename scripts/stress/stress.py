@@ -184,6 +184,58 @@ class Viewer(threading.Thread):
                     rpc.close()
 
 
+def cpu_ticks(pid):
+    """(own, children) CPU time in clock ticks from /proc, or None where there is no /proc."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except OSError:
+        return None
+    # After the command name: utime, stime, cutime, cstime are fields 14 to 17 of stat(5).
+    return int(fields[11]) + int(fields[12]), int(fields[13]) + int(fields[14])
+
+
+def measure_idle(daemon_pid, faults, seconds, viewer=None):
+    """Daemon CPU time and helper spawns over `seconds` with no fault and nothing polling."""
+    time.sleep(5)  # let anything the previous phase started settle
+    calls = faults / "calls"
+    calls.write_text("")
+    (faults / "count_calls").write_text("1")
+    before = cpu_ticks(daemon_pid)
+    started = time.monotonic()
+    time.sleep(seconds)
+    after = cpu_ticks(daemon_pid)
+    elapsed = time.monotonic() - started
+    (faults / "count_calls").unlink()
+    spawns = {}
+    for line in calls.read_text().splitlines():
+        words = line.split()
+        tool, rest = words[0], words[1:]
+        sub = tool
+        skip = False
+        for w in rest:
+            if skip:
+                skip = False
+                continue
+            if w in ("-S", "-L", "-f", "-C", "-c"):
+                skip = True
+                continue
+            if w.startswith("-"):
+                continue
+            sub = f"{tool} {w}"
+            break
+        spawns[sub] = spawns.get(sub, 0) + 1
+    hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+    out = {
+        "seconds": round(elapsed, 1),
+        "spawns_per_min": round(sum(spawns.values()) * 60 / elapsed, 1),
+        "spawns_by_command": dict(sorted(spawns.items(), key=lambda kv: -kv[1])),
+    }
+    if before and after:
+        out["daemon_cpu_ms"] = round((after[0] - before[0]) * 1000 / hz)
+        out["reaped_children_cpu_ms"] = round((after[1] - before[1]) * 1000 / hz)
+    return out
+
+
 def pct(values, p):
     if not values:
         return 0.0
@@ -211,6 +263,9 @@ def main():
     ap.add_argument("--repos", type=int, default=3)
     ap.add_argument("--root", help="directory for this run's state (default: a temp directory)")
     ap.add_argument("--out", help="write the result JSON here as well as printing it")
+    ap.add_argument("--idle", type=int, default=0,
+                    help="before the scenarios, measure daemon CPU and helper spawns over N seconds "
+                         "with nothing polling, then again with one viewer holding a viewport")
     args = ap.parse_args()
 
     bin_dir = Path(args.bin).resolve()
@@ -303,6 +358,16 @@ def main():
         if n_agents < expected:
             raise SystemExit("agents did not all come up; see daemon.log")
         rpc.close()
+
+        if args.idle:
+            print(f"[{args.label}] idle for {args.idle}s, then {args.idle}s with a viewer", flush=True)
+            quiet = measure_idle(daemon.pid, root / "faults", args.idle)
+            watching = Viewer(sock, lane_ids)
+            watching.start()
+            viewing = measure_idle(daemon.pid, root / "faults", args.idle)
+            watching.stop_flag.set()
+            watching.join(10)
+            result["idle"] = {"quiet": quiet, "viewing": viewing}
 
         viewer = Viewer(sock, lane_ids)
         viewer.start()

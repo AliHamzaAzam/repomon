@@ -4,11 +4,13 @@
 #   tmux_delay_ms   every call sleeps a random 0..N milliseconds first
 #   tmux_hang_pct   percentage of calls that hang for tmux_hang_s seconds (default 60)
 #   tmux_fail_pct   percentage of calls that fail the way an unreachable server does
+#   count_calls     when present, every call is appended to calls (for counting spawns)
 REAL="${RMV_REAL_TMUX:?the harness sets RMV_REAL_TMUX}"
 F="${RMV_FAULTS:-/nonexistent}"
 read_fault() { [ -r "$F/$1" ] && cat "$F/$1" || echo 0; }
 
 if [ -d "$F" ]; then
+  [ -e "$F/count_calls" ] && echo "tmux $*" >> "$F/calls" 2>/dev/null
   delay=$(read_fault tmux_delay_ms)
   if [ "$delay" -gt 0 ] 2>/dev/null; then
     ms=$(( (RANDOM * 32768 + RANDOM) % delay ))
