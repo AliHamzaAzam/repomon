@@ -113,6 +113,39 @@ fn query(program: &Path, path: &Path) -> Option<u32> {
         .flatten()
 }
 
+/// Whether a tmux socket found on disk can only be this user's server: the socket is theirs,
+/// and so is the directory holding it, with no access for anyone else.
+///
+/// The managed directory is created that way and tmux creates `/tmp/tmux-<uid>` that way too,
+/// but nothing stops another account from creating `/tmp/tmux-<uid>` first and running a server
+/// inside it. A server found there would otherwise be adopted as the fleet's, and every agent
+/// then started by, and every prompt and identity token sent to, somebody else's tmux.
+/// A socket that is missing is not trusted either, which costs nothing: there is no server to
+/// ask.
+#[cfg(unix)]
+pub(super) fn socket_is_trusted(path: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let uid = unsafe { libc::getuid() };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    // The directory is examined as it is, not through a symlink: a link in a shared directory
+    // can be repointed between this check and tmux's connect.
+    let Ok(directory) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !directory.is_dir() || directory.uid() != uid || directory.mode() & 0o077 != 0 {
+        return false;
+    }
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|socket| socket.file_type().is_socket() && socket.uid() == uid)
+}
+
+#[cfg(not(unix))]
+pub(super) fn socket_is_trusted(_path: &Path) -> bool {
+    true
+}
+
 #[cfg(unix)]
 fn prepare_parent(path: &Path) -> Result<()> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -267,7 +300,13 @@ trait SocketOps {
 
 struct SystemOps<'a>(&'a Path);
 impl SocketOps for SystemOps<'_> {
+    /// Asks only a socket that can be this user's own server. Every adoption and every
+    /// reachability check goes through here, so a server behind an untrusted socket is never
+    /// spoken to, let alone taken over.
     fn query(&self, path: &Path) -> Option<u32> {
+        if !socket_is_trusted(path) {
+            return None;
+        }
         query(self.0, path)
     }
     fn has_session(&self, path: &Path, session: &str) -> bool {
@@ -836,6 +875,85 @@ mod tests {
     /// zombie that kept its pid and its starttime because nothing reaped it?
     fn still_running(server: &(u32, String)) -> bool {
         !super::super::tmux::process_finished(server.0, &server.1)
+    }
+
+    /// A tmux socket is only ever asked for its server when it and its directory are this
+    /// user's alone. `/tmp/tmux-<uid>` is a name any account can create first.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_private_socket_owned_by_this_user_is_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tmux-1000");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("repomon");
+
+        assert!(!socket_is_trusted(&socket), "a missing socket");
+        std::fs::write(&socket, "").unwrap();
+        assert!(!socket_is_trusted(&socket), "a regular file at the name");
+        std::fs::remove_file(&socket).unwrap();
+
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(socket_is_trusted(&socket));
+
+        // A directory that anyone else can enter or write to is not this user's alone.
+        for mode in [0o755, 0o770, 0o777, 0o1777] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!socket_is_trusted(&socket), "directory mode {mode:o}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(socket_is_trusted(&socket));
+
+        // A directory reached through a symlink is refused: the link can be repointed.
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!socket_is_trusted(&link.join("repomon")));
+
+        // Another account's socket, or directory. Only root can arrange that in a test.
+        if unsafe { libc::getuid() } == 0 {
+            let chown = |path: &Path, uid: u32| {
+                let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, u32::MAX) }, 0);
+            };
+            chown(&socket, 12345);
+            assert!(!socket_is_trusted(&socket), "another user's socket");
+            chown(&socket, 0);
+            assert!(socket_is_trusted(&socket));
+            chown(&dir, 12345);
+            assert!(!socket_is_trusted(&socket), "another user's directory");
+            chown(&dir, 0);
+        }
+    }
+
+    /// The system probe never runs tmux against a socket that fails the ownership check, so a
+    /// server planted at the legacy path is invisible to adoption.
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_socket_is_never_queried() {
+        use crate::agent::TmuxRuntime;
+        use std::os::unix::fs::PermissionsExt;
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let root = tempfile::Builder::new()
+            .prefix("repomon-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.path().join("planted.sock");
+        let server = start_test_server(&path, "planted", "w");
+        let program = super::super::tmux::tmux_program();
+        let ops = SystemOps(&program);
+        let private = ops.query(&path);
+        // The same live server behind a directory others can reach is not asked.
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exposed = ops.query(&path);
+        // Stop the server before asserting, so a failure here does not leave it running.
+        terminate_fixture_server(server.0, &server.1);
+
+        assert_eq!(private, Some(server.0), "a private socket answers");
+        assert_eq!(exposed, None);
     }
 
     fn start_test_server(path: &Path, session: &str, window: &str) -> (u32, String) {
