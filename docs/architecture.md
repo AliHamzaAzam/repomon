@@ -247,11 +247,18 @@ length-prefixed JSON with request/response ops (`hello`, `capture`, `cursor`, `s
 - SQLite writes go through one owned connection on a dedicated thread.
 - The output streamer fast-polls only *visible* lanes, on an activity-driven backoff (the focused pane
   stays fast; idle/background panes back off to a cap) with a per-tick capture cap, and each tmux capture
-  is a single fork; at rest it does nothing.
+  is a single fork; with nothing visible it wakes every 3 s and captures nothing.
 - Hot reads are cached so rapid client polls don't re-scan: the `lane.list` overlay (lanes + agent
   sessions) behind a short TTL invalidated only on structural changes, plus per-worktree gix-status,
   per-repo `git worktree list`, and per-window pending-prompt caches. A transcript write touches no
   worktree, so it never triggers a status walk.
+- `lane.list` and `lane.get` never wait more than 750 ms on an overlay recompute. Past that they answer
+  from the last published overlay while the recompute finishes in the background (one at a time) and
+  publishes. That overlay is the last state every agent was seen in, so a hung tmux call delays news
+  instead of holding the request for its 10 s deadline. Callers that act on the fleet keep waiting.
+- The focused pane's capture and cursor come from one tmux process, and the streamer sleeps until the
+  next pane is due rather than waking every 30 ms. An open chat ticks every 150 ms while its pane is
+  producing output and once a second when quiet.
 - The TUI renders cached state, so first paint doesn't wait on the daemon.
 - Session naming, the one place the daemon runs a model, is admission-controlled (`session_naming.rs`): a single
   inference at a time on a two-thread low-priority pool, deferred while the one-minute load exceeds the core count,
