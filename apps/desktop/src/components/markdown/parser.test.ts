@@ -80,6 +80,53 @@ More text.
     });
   });
 
+  it("keeps only web, mail and heading links, judged after parsing the address", () => {
+    const link = (markdown: string) => {
+      const [node] = parseInline(markdown);
+      return node.type === "link" ? node.url : null;
+    };
+    expect(link("[a](https://example.com/page)")).toBe("https://example.com/page");
+    expect(link("[a](http://example.com)")).toBe("http://example.com");
+    expect(link("[a](mailto:someone@example.com)")).toBe("mailto:someone@example.com");
+    expect(link("[a](#section-1)")).toBe("#section-1");
+
+    for (const address of [
+      "java\nscript:alert`1`",
+      "java\tscript:alert`1`",
+      "JAVASCRIPT:alert`1`",
+      "vbscript:msgbox",
+      "data:text/html,<b>x</b>",
+      "data:text/html;base64,PGI+eDwvYj4=",
+      "data:image/svg+xml,<svg/>",
+      "data:image/png;base64,AAAA",
+      "file:///etc/passwd",
+      "tel:+15551234567",
+      "repomon://203.0.113.5:7878#token",
+      "./relative.md",
+      "https://github.com@evil.example/login",
+      "#",
+    ]) {
+      expect(link(`[a](${address})`), JSON.stringify(address)).toBe("#");
+    }
+  });
+
+  it("refuses a javascript address split across a soft line break in a paragraph", () => {
+    const { ast } = parseMarkdown("See [the docs](java\nscript:alert`1`) first.");
+    const paragraph = ast[0];
+    const link = paragraph.type === "paragraph" ? paragraph.children.find((node) => node.type === "link") : undefined;
+    expect(link).toMatchObject({ type: "link", url: "#" });
+  });
+
+  it("keeps an image address as written and leaves the decision to the renderer", () => {
+    const image = (markdown: string) => {
+      const [node] = parseInline(markdown);
+      return node.type === "image" ? node.src : null;
+    };
+    expect(image("![d](./assets/diagram.png)")).toBe("./assets/diagram.png");
+    expect(image("![d](https://example.com/logo.png \"Logo\")")).toBe("https://example.com/logo.png");
+    expect(image("![d](data:image/svg+xml,<svg/>)")).toBe("data:image/svg+xml,<svg/>");
+  });
+
   it("parses fenced code blocks, tables, blockquotes, lists, and task lists", () => {
     const doc = `
 \`\`\`rust

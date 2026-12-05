@@ -159,7 +159,9 @@ function useThrottledText(source: () => string): () => string {
 function MessageBody(props: { row: ConversationRow; laneId: number; onResize?: () => void; clampWhenTall?: boolean }) {
   const [expanded, setExpanded] = createSignal(false);
   const throttledText = useThrottledText(() => props.row.item.text);
-  const parts = createMemo(() => attachmentTextParts(throttledText()));
+  // Only the operator's own rows can carry the composer's "Attached file:" lines; an agent reply
+  // or fleet mail that prints one gets plain text, not a preview of a local file it named.
+  const parts = createMemo(() => attachmentTextParts(throttledText(), props.row.item));
   const pane = () => props.row.paneExcerpt;
   const images = createMemo(() => parts().flatMap((part) => "attachment" in part && isImageAttachment(part.attachment) ? [part.attachment] : []));
   // Pending-row content sizes to itself up to --pending-message-max-height rather than a fixed

@@ -471,11 +471,13 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
     const l = lane();
     if (!l) return;
     const fullPath = `${l.worktree.path}/${relPath}`;
+    // Revealed by the host, which checks the path is inside a lane worktree first. The opener
+    // plugin's own reveal command takes any path and is not granted to the webview.
     try {
-      const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
-      await revealItemInDir(fullPath);
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("reveal_worktree_path", { path: fullPath });
     } catch (err) {
-      console.warn("revealItemInDir failed:", err);
+      console.warn("reveal_worktree_path failed:", err);
     }
   }
 

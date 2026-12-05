@@ -1180,3 +1180,84 @@ it("reuses the mounted terminal for command controls and returns to the same cha
   expect(host).toHaveAttribute("aria-hidden","true");
   expect(draft).toHaveValue("Keep this draft");
 });
+
+describe("hyperlinks printed in a pane", () => {
+  // What xterm hands the link handler: the address the pane chose, and the cells it covers.
+  async function mountWithLine(line: string) {
+    watchTerminalMock.mockResolvedValue({ack:{cols:120,rows:32,generation:1,sequence:1},stop:vi.fn().mockResolvedValue(undefined)});
+    const { openUrl } = await import("@tauri-apps/plugin-opener");
+    vi.mocked(openUrl).mockReset().mockResolvedValue(undefined);
+    const view = render(() => <TerminalPane laneId={7} window="lane-7-1" label="Shell" visible />);
+    await flushMicrotasks();
+    const terminal = terminalInstances[terminalInstances.length - 1] as unknown as {
+      options: { linkHandler: {
+        allowNonHttpProtocols?: boolean;
+        activate: (event: MouseEvent, uri: string, range: unknown) => void;
+        hover: (event: MouseEvent, uri: string, range: unknown) => void;
+        leave: (event: MouseEvent, uri: string, range: unknown) => void;
+      } };
+      buffer: unknown;
+    };
+    terminal.buffer = { active: { type: "normal", getLine: (index: number) => index === 0
+      ? { translateToString: (_trim: boolean, from = 0, to = line.length) => line.slice(from, to) }
+      : undefined } };
+    const range = (text: string) => {
+      const start = line.indexOf(text);
+      return { start: { x: start + 1, y: 1 }, end: { x: start + text.length, y: 1 } };
+    };
+    const click = (uri: string, text: string) => terminal.options.linkHandler.activate({} as MouseEvent, uri, range(text));
+    return { ...view, openUrl: vi.mocked(openUrl), handler: terminal.options.linkHandler, click, range };
+  }
+
+  it("leaves xterm's own filter for non-web addresses switched on", async () => {
+    const { handler } = await mountWithLine("see the docs");
+    expect(handler.allowNonHttpProtocols).toBeUndefined();
+  });
+
+  it("opens a web link in its parsed form", async () => {
+    const { click, openUrl } = await mountWithLine("see the docs for details");
+    click("HTTPS://Example.com/docs", "the docs");
+    expect(openUrl).toHaveBeenCalledWith("https://example.com/docs");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("refuses anything that is not a web address, even if xterm lets it through", async () => {
+    const { click, openUrl } = await mountWithLine("open the report");
+    for (const uri of ["file:///Users/me/report.html", "java\nscript:alert(1)", "mailto:someone@example.com"]) {
+      click(uri, "the report");
+    }
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent("Link not opened. Only web links open from the terminal.");
+  });
+
+  it("shows where a link really goes before opening it when its text names another site", async () => {
+    const { click, openUrl } = await mountWithLine("PR: https://github.com/org/repo/pull/7 is ready");
+    click("https://evil.example/login", "https://github.com/org/repo/pull/7");
+    expect(openUrl).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This link goes to https://evil.example/login, not the address it shows. Click it again to open it.",
+    );
+    click("https://evil.example/login", "https://github.com/org/repo/pull/7");
+    expect(openUrl).toHaveBeenCalledTimes(1);
+    expect(openUrl).toHaveBeenCalledWith("https://evil.example/login");
+    // The notice has done its job once the link opens.
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("opens at once when the text shows the same site it links to", async () => {
+    const { click, openUrl } = await mountWithLine("PR: https://github.com/org/repo/pull/7 is ready");
+    click("https://github.com/org/repo/pull/7", "https://github.com/org/repo/pull/7");
+    expect(openUrl).toHaveBeenCalledWith("https://github.com/org/repo/pull/7");
+  });
+
+  it("shows the destination as a tooltip while the link is hovered", async () => {
+    const { container, handler, range } = await mountWithLine("see the docs");
+    const host = container.querySelector<HTMLElement>(".terminal-host")!;
+    handler.hover({} as MouseEvent, "https://example.com/docs", range("the docs"));
+    expect(host).toHaveAttribute("title", "https://example.com/docs");
+    handler.leave({} as MouseEvent, "https://example.com/docs", range("the docs"));
+    expect(host).not.toHaveAttribute("title");
+    handler.hover({} as MouseEvent, "file:///etc/passwd", range("the docs"));
+    expect(host).not.toHaveAttribute("title");
+  });
+});

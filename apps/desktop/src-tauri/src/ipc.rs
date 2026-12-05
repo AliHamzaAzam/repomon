@@ -16,6 +16,9 @@ const NOT_CONNECTED: i64 = -32098;
 /// runs it when it gets there. Callers that would otherwise retry (terminal input above all)
 /// need to tell the two apart, or a slow daemon gets everything typed twice.
 const TIMED_OUT: i64 = -32097;
+/// The webview asked for a daemon method the desktop UI has no use for. Its own code, so a caller
+/// cannot mistake it for the daemon's "method not found" and quietly carry on.
+const METHOD_NOT_ALLOWED: i64 = -32096;
 /// Synthetic event delivered in place of the daemon events a slow listener missed.
 pub(crate) const CLIENT_LAGGED_EVENT: &str = "event.client.lagged";
 
@@ -31,6 +34,22 @@ impl RpcFailure {
         Self {
             code: NOT_CONNECTED,
             message: "daemon connection is still starting".into(),
+            data: None,
+        }
+    }
+}
+
+impl RpcFailure {
+    pub(crate) fn method_not_allowed(method: &str) -> Self {
+        // The name comes from the webview: bound it and keep it on one line before echoing it.
+        let name: String = method
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        Self {
+            code: METHOD_NOT_ALLOWED,
+            message: format!("the desktop app does not call the daemon method \"{name}\""),
             data: None,
         }
     }
@@ -86,6 +105,10 @@ pub async fn daemon_call(
     method: String,
     params: Option<Value>,
 ) -> Result<Value, RpcFailure> {
+    // Checked before anything else touches the name: only methods the UI is typed to call pass.
+    if !crate::daemon_methods::is_allowed(&method) {
+        return Err(RpcFailure::method_not_allowed(&method));
+    }
     if energy_trace() {
         eprintln!("energy ipc {method}");
     }
@@ -144,7 +167,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        CLIENT_LAGGED_EVENT, NOT_CONNECTED, RpcFailure, TIMED_OUT, lagged_event, map_call_error,
+        CLIENT_LAGGED_EVENT, METHOD_NOT_ALLOWED, NOT_CONNECTED, RpcFailure, TIMED_OUT,
+        lagged_event, map_call_error,
     };
     use repomon_core::protocol::RpcError;
 
@@ -189,6 +213,23 @@ mod tests {
             data: None,
         };
         assert_eq!(map_call_error(answered.into()).code, -32000);
+    }
+
+    #[test]
+    fn a_refused_method_gets_its_own_code_and_a_bounded_single_line_name() {
+        let error = RpcFailure::method_not_allowed("daemon.shutdown");
+        assert_eq!(error.code, METHOD_NOT_ALLOWED);
+        assert_eq!(
+            error.message,
+            "the desktop app does not call the daemon method \"daemon.shutdown\""
+        );
+        // Not the daemon's "method not found", and not either of the host's transport codes.
+        assert!(![-32601, NOT_CONNECTED, TIMED_OUT, -32000].contains(&error.code));
+
+        let hostile = format!("x\n\u{1b}[31m{}", "y".repeat(500));
+        let message = RpcFailure::method_not_allowed(&hostile).message;
+        assert!(!message.contains('\n') && !message.contains('\u{1b}'));
+        assert!(message.len() < 140);
     }
 
     #[test]
