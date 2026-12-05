@@ -190,8 +190,16 @@ fn run_within(
     args: &[&str],
     limit: Option<std::time::Duration>,
 ) -> Result<String> {
-    let mut command = background_command("git");
-    command.arg("-C").arg(repo_path).args(args);
+    // Listing only reads `.git/worktrees`; adding, removing and pruning change the repository
+    // and keep the user's hooks and configuration.
+    let mut command = if matches!(args, ["worktree", "list", ..]) {
+        super::read_only_command(repo_path)
+    } else {
+        let mut command = background_command("git");
+        command.arg("-C").arg(repo_path);
+        command
+    };
+    command.args(args);
     let out = match limit {
         Some(limit) => output_with_deadline(&mut command, limit)?,
         None => command.output().map_err(Error::Io)?,

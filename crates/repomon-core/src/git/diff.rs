@@ -6,7 +6,6 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::process::background_command;
 
 /// Commit log lines are capped this low; a lane with more than this many commits ahead still
 /// reports a useful headline without shipping an unbounded log to the caller.
@@ -170,11 +169,16 @@ pub fn commit_show(worktree_path: &Path, oid: &str) -> Result<CommitShow> {
     })
 }
 
+/// Every command in this module only reads, so all of them go through the hardened builder: a
+/// diff must show what changed, not run what the repository's configuration names.
 fn run(worktree_path: &Path, args: &[&str]) -> Result<String> {
-    let out = background_command("git")
-        .arg("-C")
-        .arg(worktree_path)
-        .args(args)
+    let mut command = super::read_only_command(worktree_path);
+    // A diff may read working-tree files, which runs the repository's content filters on them.
+    if args.first() == Some(&"diff") {
+        command.args(super::filter_overrides(worktree_path));
+    }
+    let out = command
+        .args(super::read_only_args(args))
         .output()
         .map_err(Error::Io)?;
     if !out.status.success() {
@@ -443,5 +447,157 @@ mod tests {
         );
 
         let _ = dir;
+    }
+
+    /// A program the repository's own configuration names, which records that it ran.
+    #[cfg(unix)]
+    fn tripwire(dir: &Path, name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = dir.join(format!("{name}.ran"));
+        let script = dir.join(format!("{name}.sh"));
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script, marker)
+    }
+
+    /// `lane.diff` is reachable from a paired phone, and a repository's configuration is
+    /// whatever was last written into `.git/config`. Reading a diff must not run the external
+    /// diff program, the textconv filter, or the fsmonitor hook that configuration names.
+    #[cfg(unix)]
+    #[test]
+    fn reading_a_diff_never_runs_programs_named_by_the_repository_config() {
+        let (dir, wt_parent) = repo_with_lane_worktree();
+        let wt_path = wt_parent.path().join("feat");
+        let scripts = tempfile::tempdir().unwrap();
+        let (external, external_ran) = tripwire(scripts.path(), "external-diff");
+        let (textconv, textconv_ran) = tripwire(scripts.path(), "textconv");
+        let (fsmonitor, fsmonitor_ran) = tripwire(scripts.path(), "fsmonitor");
+        let (filter, filter_ran) = tripwire(scripts.path(), "clean-filter");
+
+        std::fs::write(wt_path.join("a.txt"), "a\n").unwrap();
+        std::fs::write(
+            wt_path.join(".gitattributes"),
+            "*.md diff=conv\n*.txt filter=evil\n",
+        )
+        .unwrap();
+        git(&wt_path, &["add", "."]);
+        git(&wt_path, &["commit", "-m", "feat: add a"]);
+        std::fs::write(wt_path.join("README.md"), "changed\n").unwrap();
+        std::fs::write(wt_path.join("a.txt"), "changed\n").unwrap();
+
+        git(
+            &wt_path,
+            &["config", "diff.external", external.to_str().unwrap()],
+        );
+        git(
+            &wt_path,
+            &["config", "diff.conv.textconv", textconv.to_str().unwrap()],
+        );
+        git(
+            &wt_path,
+            &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
+        );
+        git(&wt_path, &["config", "log.showSignature", "true"]);
+        git(
+            &wt_path,
+            &["config", "filter.evil.clean", filter.to_str().unwrap()],
+        );
+
+        // The tripwires do fire for a plain git, or this test would prove nothing.
+        let plain = StdCommand::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["diff", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(plain.status.success());
+        assert!(external_ran.exists(), "diff.external was not exercised");
+        assert!(fsmonitor_ran.exists(), "core.fsmonitor was not exercised");
+        assert!(filter_ran.exists(), "the clean filter was not exercised");
+        std::fs::remove_file(&external_ran).unwrap();
+        std::fs::remove_file(&fsmonitor_ran).unwrap();
+        std::fs::remove_file(&filter_ran).unwrap();
+        let _ = std::fs::remove_file(&textconv_ran);
+
+        let diff = lane_diff(&wt_path, "main").unwrap();
+        assert!(diff.uncommitted_stat.contains("README.md"));
+        let patch = diff_patch(&wt_path).unwrap();
+        assert!(patch.contains("+changed"), "patch was: {patch:?}");
+        let head = run(&wt_path, &["rev-parse", "HEAD"]).unwrap();
+        let show = commit_show(&wt_path, head.trim()).unwrap();
+        assert!(show.patch.contains("+a"), "patch was: {:?}", show.patch);
+
+        assert!(!external_ran.exists(), "the external diff program ran");
+        assert!(!textconv_ran.exists(), "the textconv filter ran");
+        assert!(!fsmonitor_ran.exists(), "the fsmonitor hook ran");
+        assert!(!filter_ran.exists(), "the clean filter ran");
+
+        let _ = dir;
+    }
+
+    #[test]
+    fn patch_subcommands_get_the_no_external_diff_options() {
+        use crate::git::read_only_args;
+        assert_eq!(
+            read_only_args(&["diff", "HEAD"]),
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                "HEAD"
+            ]
+        );
+        assert_eq!(
+            read_only_args(&["show", "--stat", "abc"]),
+            ["show", "--no-ext-diff", "--no-textconv", "--stat", "abc"]
+        );
+        assert_eq!(
+            read_only_args(&["log", "--oneline"]),
+            ["log", "--no-ext-diff", "--no-textconv", "--oneline"]
+        );
+        // Subcommands that would reject those options are passed through untouched.
+        assert_eq!(
+            read_only_args(&["rev-parse", "HEAD"]),
+            ["rev-parse", "HEAD"]
+        );
+        assert_eq!(
+            read_only_args(&["worktree", "list", "--porcelain"]),
+            ["worktree", "list", "--porcelain"]
+        );
+        assert!(read_only_args(&[]).is_empty());
+    }
+
+    #[test]
+    fn every_configured_filter_but_a_stock_lfs_one_is_switched_off() {
+        let raw = b"filter.evil.clean\ntouch /tmp/x\0\
+filter.lfs.clean\ngit-lfs clean -- %f\0\
+filter.lfs.smudge\ngit-lfs smudge -- %f\0\
+filter.lfs.process\ngit-lfs filter-process\0\
+filter.a.b.process\nrun-me\0";
+        let args = crate::git::filter_overrides_from(raw);
+        let pairs: Vec<&str> = args.iter().skip(1).step_by(2).map(String::as_str).collect();
+        assert!(args.iter().step_by(2).all(|flag| flag == "-c"));
+        assert_eq!(
+            pairs,
+            [
+                "filter.evil.clean=",
+                "filter.evil.smudge=",
+                "filter.evil.process=",
+                "filter.evil.required=false",
+                "filter.a.b.clean=",
+                "filter.a.b.smudge=",
+                "filter.a.b.process=",
+                "filter.a.b.required=false",
+            ]
+        );
+        // An `lfs` driver pointed at anything else is not Git LFS and is switched off.
+        let args = crate::git::filter_overrides_from(b"filter.lfs.clean\nsh -c evil\0");
+        assert!(args.contains(&"filter.lfs.clean=".to_string()));
+        assert!(crate::git::filter_overrides_from(b"").is_empty());
     }
 }

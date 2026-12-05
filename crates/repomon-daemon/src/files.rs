@@ -13,7 +13,6 @@ use repomon_core::model::{
     FileReadRawResult, FileReadResult, FileRenameResult, FileSearchHit, FileSearchResult,
     FileWriteResult,
 };
-use repomon_core::process::background_command;
 
 use crate::ext::canonical_prefix;
 
@@ -110,9 +109,7 @@ fn run_check_ignore(root: &Path, payload: Vec<u8>) -> io::Result<std::process::O
 
     // NOTE(deadline): this child has no ceiling yet. `process::output_with_deadline` nulls stdin,
     // so switching needs either stdin support there or the paths passed another way.
-    let mut child = background_command("git")
-        .arg("-C")
-        .arg(root)
+    let mut child = repomon_core::git::read_only_command(root)
         // `-z` on both sides: without it git quotes any path with a non-ASCII byte in its
         // answer, which then never compares equal to the path that was asked about.
         .args(["check-ignore", "-z", "--stdin"])
@@ -409,9 +406,8 @@ fn diff_base_capped(root: &Path, rel: &str, cap: u64) -> Result<FileDiffBaseResu
     let arg = format!("HEAD:{norm_rel}");
 
     // Check blob size before materializing content; a missing blob is handled by the read path.
-    let size_child = background_command("git")
-        .arg("-C")
-        .arg(root)
+    // Read-only invocations: the repository's configuration must not get to run anything.
+    let size_child = repomon_core::git::read_only_command(root)
         .args(["cat-file", "-s", &arg])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -431,10 +427,8 @@ fn diff_base_capped(root: &Path, rel: &str, cap: u64) -> Result<FileDiffBaseResu
         return Err(ReadError::TooLarge(size));
     }
 
-    let child = background_command("git")
-        .arg("-C")
-        .arg(root)
-        .args(["show", &arg])
+    let child = repomon_core::git::read_only_command(root)
+        .args(repomon_core::git::read_only_args(&["show", &arg]))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()?;
