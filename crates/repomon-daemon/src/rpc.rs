@@ -8046,11 +8046,7 @@ fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
         .filter_map(|line| {
             let (pid, comm) = line.trim_start().split_once(char::is_whitespace)?;
             let base = comm.trim().rsplit('/').next().unwrap_or("");
-            matches!(
-                base,
-                "claude" | "opencode" | "agy" | "codex" | "hermes" | "cursor"
-            )
-            .then(|| pid.to_string())
+            AGENT_PROCESS_NAMES.contains(&base).then(|| pid.to_string())
         })
         .collect();
     let mut counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -8075,23 +8071,22 @@ fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
     Some(counts)
 }
 
+/// The agent CLIs whose processes bound how many sessions stay live.
+#[cfg(unix)]
+const AGENT_PROCESS_NAMES: [&str; 6] = ["claude", "opencode", "agy", "codex", "hermes", "cursor"];
+
 /// Linux variant: scan `/proc` directly - always present, no `ps`/`lsof` dependency, and
-/// cheaper than either.
+/// cheaper than either. One pass for every name: walking `/proc` once per name read `comm` (and
+/// often `cmdline`) of every process on the machine six times per probe.
 #[cfg(target_os = "linux")]
 fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
-    let mut combined = HashMap::new();
-    for name in ["claude", "opencode", "agy", "codex", "hermes", "cursor"] {
-        for (path, count) in live_cwds_by_name(name)? {
-            *combined.entry(path).or_insert(0) += count;
-        }
-    }
-    Some(combined)
+    live_cwds_by_name(&AGENT_PROCESS_NAMES)
 }
 
 /// Count readable `/proc` entries by working directory, accepting either the kernel name or argv[0]
-/// basename to include wrapped commands.
+/// basename to include wrapped commands. A process counts once however many names it matches.
 #[cfg(target_os = "linux")]
-fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
+fn live_cwds_by_name(names: &[&str]) -> Option<HashMap<PathBuf, usize>> {
     let mut counts: HashMap<PathBuf, usize> = HashMap::new();
     for entry in std::fs::read_dir("/proc").ok()? {
         let Ok(entry) = entry else { continue };
@@ -8104,7 +8099,7 @@ fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
         };
         let base = PathBuf::from("/proc").join(pid);
         let comm_matches = std::fs::read_to_string(base.join("comm"))
-            .map(|c| c.trim() == name)
+            .map(|c| names.contains(&c.trim()))
             .unwrap_or(false);
         let argv0_matches = || {
             std::fs::read(base.join("cmdline"))
@@ -8112,7 +8107,7 @@ fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
                 .and_then(|raw| {
                     let argv0 = raw.split(|&b| b == 0).next()?.to_vec();
                     let argv0 = String::from_utf8_lossy(&argv0).into_owned();
-                    Some(argv0.rsplit('/').next().unwrap_or("") == name)
+                    Some(names.contains(&argv0.rsplit('/').next().unwrap_or("")))
                 })
                 .unwrap_or(false)
         };
@@ -8136,13 +8131,25 @@ mod live_cwds_tests {
             .unwrap()
             .trim()
             .to_string();
-        let cwds = super::live_cwds_by_name(&comm).unwrap();
+        let cwds = super::live_cwds_by_name(&[comm.as_str()]).unwrap();
         let cwd = std::env::current_dir().unwrap();
         let key = cwd.canonicalize().unwrap_or(cwd);
         assert!(
             cwds.get(&key).copied().unwrap_or(0) >= 1,
             "expected {key:?} among {cwds:?}"
         );
+    }
+
+    /// One pass serves every name, and a process matching more than one is still one process.
+    #[test]
+    fn proc_scan_counts_a_process_once_across_names() {
+        let comm = std::fs::read_to_string("/proc/self/comm")
+            .unwrap()
+            .trim()
+            .to_string();
+        let once = super::live_cwds_by_name(&[comm.as_str()]).unwrap();
+        let twice = super::live_cwds_by_name(&["no-such-agent", &comm, &comm]).unwrap();
+        assert_eq!(once, twice);
     }
 }
 

@@ -126,6 +126,48 @@ pub struct Store {
     /// STALL INSTRUMENTATION. The job the worker thread is running right now, named by the type of
     /// its closure, which carries the `Store` method that created it.
     running: std::sync::Arc<std::sync::Mutex<&'static str>>,
+    /// The two session label tables, read in full on every fleet refresh and written only when a
+    /// label changes, so they are answered from memory between writes.
+    labels: std::sync::Arc<LabelCache>,
+    generated_labels: std::sync::Arc<LabelCache>,
+}
+
+/// An in-memory copy of one session label table. Only the `Store` methods that write the table
+/// invalidate it, and every write to those tables goes through them.
+///
+/// A read that started before a write must not refill the copy with what it read, so a write
+/// bumps `generation` and a read keeps its result only if the generation it started under is
+/// still current.
+#[derive(Default)]
+struct LabelCache {
+    state: std::sync::Mutex<(u64, Option<std::collections::HashMap<String, String>>)>,
+}
+
+impl LabelCache {
+    fn state(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (u64, Option<std::collections::HashMap<String, String>>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The cached table, or the generation a read must start under to fill it.
+    fn get(&self) -> std::result::Result<std::collections::HashMap<String, String>, u64> {
+        let state = self.state();
+        state.1.clone().ok_or(state.0)
+    }
+
+    fn fill(&self, generation: u64, table: &std::collections::HashMap<String, String>) {
+        let mut state = self.state();
+        if state.0 == generation {
+            state.1 = Some(table.clone());
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.state();
+        state.0 = state.0.wrapping_add(1);
+        state.1 = None;
+    }
 }
 
 /// STALL INSTRUMENTATION. Reports a store call that waited longer than [`SLOW_CALL_MS`] for the
@@ -196,7 +238,13 @@ impl Store {
         init_rx
             .recv()
             .map_err(|_| Error::Other("store thread exited during init".into()))??;
-        Ok(Store { tx, depth, running })
+        Ok(Store {
+            tx,
+            depth,
+            running,
+            labels: Default::default(),
+            generated_labels: Default::default(),
+        })
     }
 
     /// Run a job on the store thread and wait for it, discarding nothing: used by tests to drive
@@ -770,8 +818,9 @@ impl Store {
     /// Transcript-backed external sessions use their session id; managed sessions use a
     /// namespaced tmux-window identity so transcript-less backends can be labelled too.
     pub async fn set_session_label(&self, session_id: String, label: Option<String>) -> Result<()> {
-        self.call(move |c| {
-            match label {
+        let written = self
+            .call(move |c| {
+                match label {
                 Some(l) => c.execute(
                     "INSERT INTO session_labels(session_id, label, updated_at) VALUES(?1, ?2, ?3)
                      ON CONFLICT(session_id) DO UPDATE SET label = ?2, updated_at = ?3",
@@ -782,25 +831,36 @@ impl Store {
                     params![session_id],
                 )?,
             };
-            Ok(())
-        })
-        .await
+                Ok(())
+            })
+            .await;
+        // Invalidated whether or not the write succeeded: a failure says nothing certain about
+        // what the table now holds.
+        self.labels.invalidate();
+        written
     }
 
     /// All session labels, as opaque session identity -> label.
     pub async fn list_session_labels(&self) -> Result<std::collections::HashMap<String, String>> {
-        self.call(|c| {
-            let mut stmt = c.prepare("SELECT session_id, label FROM session_labels")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let mut out = std::collections::HashMap::new();
-            for row in rows {
-                let (k, v) = row?;
-                out.insert(k, v);
-            }
-            Ok(out)
-        })
-        .await
+        let generation = match self.labels.get() {
+            Ok(table) => return Ok(table),
+            Err(generation) => generation,
+        };
+        let table = self
+            .call(|c| {
+                let mut stmt = c.prepare("SELECT session_id, label FROM session_labels")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = std::collections::HashMap::new();
+                for row in rows {
+                    let (k, v) = row?;
+                    out.insert(k, v);
+                }
+                Ok(out)
+            })
+            .await?;
+        self.labels.fill(generation, &table);
+        Ok(table)
     }
 
     /// Persist a lane's manual agent-tab ordering: `ordered_session_ids` are assigned dense
@@ -853,45 +913,59 @@ impl Store {
         session_id: String,
         label: String,
     ) -> Result<()> {
-        self.call(move |c| {
-            c.execute(
-                "INSERT INTO session_generated_labels(session_id, label, created_at) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET label = ?2, created_at = ?3",
-                params![session_id, label, to_iso(&Utc::now())],
-            )?;
-            Ok(())
-        })
-        .await
+        let written = self
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO session_generated_labels(session_id, label, created_at) VALUES(?1, ?2, ?3)
+                     ON CONFLICT(session_id) DO UPDATE SET label = ?2, created_at = ?3",
+                    params![session_id, label, to_iso(&Utc::now())],
+                )?;
+                Ok(())
+            })
+            .await;
+        self.generated_labels.invalidate();
+        written
     }
 
     /// Clear a generated label before a reused tmux slot is assigned to a new agent.
     pub async fn clear_session_generated_label(&self, session_id: String) -> Result<()> {
-        self.call(move |c| {
-            c.execute(
-                "DELETE FROM session_generated_labels WHERE session_id = ?1",
-                params![session_id],
-            )?;
-            Ok(())
-        })
-        .await
+        let written = self
+            .call(move |c| {
+                c.execute(
+                    "DELETE FROM session_generated_labels WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                Ok(())
+            })
+            .await;
+        self.generated_labels.invalidate();
+        written
     }
 
     /// All auto-generated session labels, as opaque session identity -> label.
     pub async fn list_session_generated_labels(
         &self,
     ) -> Result<std::collections::HashMap<String, String>> {
-        self.call(|c| {
-            let mut stmt = c.prepare("SELECT session_id, label FROM session_generated_labels")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let mut out = std::collections::HashMap::new();
-            for row in rows {
-                let (k, v) = row?;
-                out.insert(k, v);
-            }
-            Ok(out)
-        })
-        .await
+        let generation = match self.generated_labels.get() {
+            Ok(table) => return Ok(table),
+            Err(generation) => generation,
+        };
+        let table = self
+            .call(|c| {
+                let mut stmt =
+                    c.prepare("SELECT session_id, label FROM session_generated_labels")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = std::collections::HashMap::new();
+                for row in rows {
+                    let (k, v) = row?;
+                    out.insert(k, v);
+                }
+                Ok(out)
+            })
+            .await?;
+        self.generated_labels.fill(generation, &table);
+        Ok(table)
     }
 
     /// Mint a restricted MCP token while preserving existing tokens only for a verified matching
@@ -3865,6 +3939,62 @@ mod tests {
                 .unwrap()
                 .contains_key(&key)
         );
+    }
+
+    /// Labels are served from memory between writes, and every write, through any clone of the
+    /// store, is seen by the next read.
+    #[tokio::test]
+    async fn session_labels_are_cached_until_a_write_through_any_handle() {
+        let s = store().await;
+        let other = s.clone();
+        assert!(s.list_session_labels().await.unwrap().is_empty());
+        assert!(s.list_session_generated_labels().await.unwrap().is_empty());
+
+        other
+            .set_session_label("sid-1".into(), Some("first".into()))
+            .await
+            .unwrap();
+        assert_eq!(s.list_session_labels().await.unwrap()["sid-1"], "first");
+        other
+            .set_session_label("sid-1".into(), Some("second".into()))
+            .await
+            .unwrap();
+        assert_eq!(s.list_session_labels().await.unwrap()["sid-1"], "second");
+        other.set_session_label("sid-1".into(), None).await.unwrap();
+        assert!(s.list_session_labels().await.unwrap().is_empty());
+
+        other
+            .set_session_generated_label("win:lane-1".into(), "slug".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.list_session_generated_labels().await.unwrap()["win:lane-1"],
+            "slug"
+        );
+        other
+            .clear_session_generated_label("win:lane-1".into())
+            .await
+            .unwrap();
+        assert!(s.list_session_generated_labels().await.unwrap().is_empty());
+    }
+
+    /// A read that began before a write must not put what it read back into the cache.
+    #[test]
+    fn a_label_read_that_raced_a_write_does_not_refill_the_cache() {
+        let cache = LabelCache::default();
+        let started = cache.get().unwrap_err();
+        cache.invalidate();
+        cache.fill(
+            started,
+            &std::collections::HashMap::from([("k".into(), "old".into())]),
+        );
+        assert!(cache.get().is_err(), "the stale read was cached");
+        let current = cache.get().unwrap_err();
+        cache.fill(
+            current,
+            &std::collections::HashMap::from([("k".into(), "new".into())]),
+        );
+        assert_eq!(cache.get().unwrap()["k"], "new");
     }
 
     #[tokio::test]
