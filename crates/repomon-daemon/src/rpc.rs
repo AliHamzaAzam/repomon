@@ -6066,26 +6066,46 @@ async fn lanes_with_agents_within(
             }
         }
     }
-    // Subscribe before looking at the flag, so a recompute that ends in between still wakes us.
+    // Subscribe before looking for a recompute, so one that ends in between still wakes us.
     let mut round = ctx.overlay_round.subscribe();
-    if !ctx.overlay_refreshing.swap(true, Ordering::AcqRel) {
-        /// Ends the round however the recompute ends, a panic included: a flag left set would
-        /// stop every later background recompute from starting.
-        struct RoundEnd(Arc<Ctx>);
-        impl Drop for RoundEnd {
-            fn drop(&mut self) {
-                self.0.overlay_refreshing.store(false, Ordering::Release);
-                self.0.overlay_round.send_modify(|n| *n = n.wrapping_add(1));
+    let started = {
+        let mut refresh = ctx
+            .overlay_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *refresh {
+            Some(started) => started,
+            None => {
+                let started = std::time::Instant::now();
+                *refresh = Some(started);
+                /// Ends the round however the recompute ends, a panic included: a round left
+                /// open would stop every later background recompute from starting.
+                struct RoundEnd(Arc<Ctx>);
+                impl Drop for RoundEnd {
+                    fn drop(&mut self) {
+                        *self
+                            .0
+                            .overlay_refresh
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        self.0.overlay_round.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                }
+                let end = RoundEnd(ctx.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = lanes_with_agents_fresh(&end.0).await {
+                        tracing::warn!("background overlay recompute failed: {}", e.message);
+                    }
+                    drop(end);
+                });
+                started
             }
         }
-        let end = RoundEnd(ctx.clone());
-        tokio::spawn(async move {
-            if let Err(e) = lanes_with_agents_fresh(&end.0).await {
-                tracing::warn!("background overlay recompute failed: {}", e.message);
-            }
-            drop(end);
-        });
-    }
+    };
+    // The budget runs from when the recompute started, not from when this read joined it: one
+    // that has already outlasted it is slow, and a second reader waiting the whole budget again
+    // would only add latency.
+    let budget = budget.saturating_sub(started.elapsed());
     let ended = tokio::time::timeout(budget, round.changed()).await.is_ok();
     {
         let cache = ctx.overlay_cache.lock().await;
@@ -13526,15 +13546,21 @@ mod tests {
         let round = *ctx.overlay_round.borrow();
         // No recompute can finish while this is held: the stand-in for a hung `list-windows`.
         let hung = ctx.overlay_flight.lock().await;
-        for _ in 0..3 {
+        let budget = std::time::Duration::from_secs(1);
+        for read in 0..3 {
             let asked = std::time::Instant::now();
-            let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(100))
-                .await
-                .unwrap();
-            assert!(asked.elapsed() < std::time::Duration::from_secs(2));
+            let lanes = lanes_with_agents_within(&ctx, budget).await.unwrap();
+            let took = asked.elapsed();
             assert_eq!(ids(&lanes), vec![1, 2], "every lane and agent as last seen");
+            if read == 0 {
+                assert!(took >= budget - std::time::Duration::from_millis(50));
+                assert!(took < std::time::Duration::from_secs(5));
+            } else {
+                // Joining a recompute that has already outlasted the budget: no second wait.
+                assert!(took < budget / 2, "a joining read waited {took:?}");
+            }
         }
-        assert!(ctx.overlay_refreshing.load(Ordering::Acquire));
+        assert!(ctx.overlay_refresh.lock().unwrap().is_some());
         drop(hung);
 
         wait_for_round(&ctx, round).await;
@@ -13543,7 +13569,7 @@ mod tests {
             round + 1,
             "three reads started one recompute"
         );
-        assert!(!ctx.overlay_refreshing.load(Ordering::Acquire));
+        assert!(ctx.overlay_refresh.lock().unwrap().is_none());
         // This store holds no lanes, so the finished recompute publishes an empty fleet: a
         // successful answer, which is the only thing allowed to replace the last known one.
         let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(100))
@@ -13606,6 +13632,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids(&lanes), vec![3]);
-        assert!(!ctx.overlay_refreshing.load(Ordering::Acquire));
+        assert!(ctx.overlay_refresh.lock().unwrap().is_none());
     }
 }

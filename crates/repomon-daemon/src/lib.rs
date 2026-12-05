@@ -36,7 +36,7 @@ pub mod worktree_watch;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use repomon_core::agent::backend::{CaptureOpts, SessionBackend};
@@ -235,9 +235,10 @@ pub struct Ctx {
     /// callers miss the TTL cache at once (two clients polling `lane.list` plus the notify watcher),
     /// exactly one runs the expensive scan and the rest reuse its result instead of stampeding.
     pub overlay_flight: Mutex<()>,
-    /// Whether a background overlay recompute started by a prompt fleet read is still running.
-    /// At most one runs at a time, so a wedged tmux holds one probe, not one per poll.
-    pub overlay_refreshing: AtomicBool,
+    /// When the background overlay recompute started by a prompt fleet read began, while it is
+    /// still running. At most one runs at a time, so a wedged tmux holds one probe, not one per
+    /// poll.
+    pub overlay_refresh: std::sync::Mutex<Option<Instant>>,
     /// Bumped each time such a background recompute ends, published or not, so the readers that
     /// started or joined it can stop waiting. See `rpc::lanes_with_agents_prompt`.
     pub overlay_round: tokio::sync::watch::Sender<u64>,
@@ -474,7 +475,7 @@ impl Ctx {
             cwds_sticky: Mutex::new(HashMap::new()),
             overlay_cache: Mutex::new(OverlayCache::new()),
             overlay_flight: Mutex::new(()),
-            overlay_refreshing: AtomicBool::new(false),
+            overlay_refresh: std::sync::Mutex::new(None),
             overlay_round: tokio::sync::watch::Sender::new(0),
             prompt_cache: Mutex::new(HashMap::new()),
             pane_seen: Mutex::new(HashMap::new()),
