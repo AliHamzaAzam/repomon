@@ -157,7 +157,10 @@ pub async fn handle_session(
     };
     let classification = classify_dialog(dialog, session.agent.clone(), &scope);
 
-    let extra_allow = if classification.class == DialogClass::CommandExec {
+    let extra_allow = if matches!(
+        classification.class,
+        DialogClass::CommandExec | DialogClass::RepoCodeExec
+    ) {
         if let Some(cmd) = &classification.subject {
             !approval::is_always_escalate(cmd)
                 && ctx
@@ -827,7 +830,8 @@ mod tests {
         let p = SupervisionOverrides {
             lane_id: 1,
             enabled: true,
-            classes: [(DialogClass::CommandExec, PolicyAction::AutoApprove)]
+            // `cargo build` runs repository code, a class of its own that holds by default.
+            classes: [(DialogClass::RepoCodeExec, PolicyAction::AutoApprove)]
                 .into_iter()
                 .collect(),
             nudge_text: None,

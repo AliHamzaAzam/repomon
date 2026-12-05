@@ -1,0 +1,11 @@
+⏺ Reading docs
+╭──────────────────────────────────────────────────────────────╮
+│ Bash command                                                 │
+│                                                              │
+│   cat README.md docs/chapter-01.md docs/chapter-02.md docs/chapter-03.md docs/chapter-04.md docs/chapter-05.md docs/chapter-06.md docs/chapter-07.md docs/chapter-08.md ; sh -c id│
+│   Show the docs                                              │
+│                                                              │
+│ Do you want to proceed?                                      │
+│ ❯ 1. Yes                                                     │
+│   2. No, and tell Claude what to do                          │
+╰──────────────────────────────────────────────────────────────╯

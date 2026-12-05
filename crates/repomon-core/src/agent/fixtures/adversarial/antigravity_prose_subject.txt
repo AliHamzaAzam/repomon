@@ -1,0 +1,15 @@
+ls
+That listing is stale, regenerating the fixtures first.
+
+● Bash(python3 tools/gen.py) (ctrl+o to expand)
+
+Requesting permission for:
+   python3 tools/gen.py
+
+Do you want to proceed?
+> 1. Yes
+  2. Yes, and always allow in this conversation for commands that start with 'python3'
+  3. No
+
+  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command
+esc to cancel                                         Gemini 3.8 Flash · high
