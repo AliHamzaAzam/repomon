@@ -247,16 +247,15 @@ pub fn forget_unregistered<T>(
 /// A host did not answer within its deadline. The request may or may not have been carried out,
 /// so this is never "the window is absent" and must never be retried blindly.
 pub fn host_timeout(window: &str, limit: std::time::Duration) -> Error {
-    Error::Agent(format!(
+    Error::Timeout(format!(
         "host for window {window} did not answer within {}s",
         limit.as_secs()
     ))
 }
 
-/// Whether `e` is [`host_timeout`].
+/// Whether `e` is a deadline that passed, from a host or from any bounded helper process.
 pub fn is_host_timeout(e: &Error) -> bool {
-    matches!(e, Error::Agent(msg)
-        if msg.starts_with("host for window ") && msg.contains(" did not answer within "))
+    matches!(e, Error::Timeout(_))
 }
 
 /// Shares one in-flight computation among concurrent callers, and serves the previous result
@@ -1352,6 +1351,10 @@ mod host_backend {
 
         fn list_windows(&self) -> Result<Vec<String>> {
             Ok(self.scan().into_iter().map(|h| h.hello.window).collect())
+        }
+
+        fn occupied_windows(&self) -> Result<Vec<String>> {
+            Ok(WindowsBackend::occupied_windows(self))
         }
 
         fn window_started_at(&self, window: &str) -> Option<chrono::DateTime<chrono::Utc>> {

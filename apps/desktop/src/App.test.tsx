@@ -80,7 +80,7 @@ describe("Repomon desktop shell", () => {
     })} />);
 
     await waitFor(() => {
-      expect(screen.getByText("Retrying")).toBeInTheDocument();
+      expect(screen.getByText("Reconnecting")).toBeInTheDocument();
       expect(screen.getByText(/exited immediately/)).toBeInTheDocument();
     });
     // The pill alone is a dead end; the retrying state has to carry the fix and a way to report it.
@@ -88,6 +88,15 @@ describe("Repomon desktop shell", () => {
     expect(within(trouble).getByText(/Visual C\+\+ runtime is missing/)).toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Show log" })).toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Copy diagnostics" })).toBeInTheDocument();
+    // The report is a row of the layout, not an overlay on top of the workspace, and it is
+    // announced politely: reconnecting is a wait, not an alarm.
+    const strip = within(container).getByTestId("connection-strip");
+    expect(strip.className).not.toMatch(/\bfixed\b/);
+    expect(strip).toHaveAttribute("role", "status");
+    expect(within(strip).getByText("Reconnecting to the daemon.")).toBeInTheDocument();
+    // An unreachable daemon reports no counts, so the rail prints none.
+    expect(within(container).queryByText(/repos? \//)).toBeNull();
+    expect(within(container).queryByText(/Uptime/)).toBeNull();
   });
 
   it("keeps the trouble row out of the rail while the daemon is healthy", async () => {

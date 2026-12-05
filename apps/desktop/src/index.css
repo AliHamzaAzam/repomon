@@ -370,6 +370,15 @@ summary:focus-visible,
   pointer-events: none;
 }
 
+/* A hidden pane keeps its header mounted, and its Terminal/Chat switch with it. The switch's
+   gooey layer carries an SVG filter, and a filtered layer inside a `visibility: hidden` pane
+   still rasterises over the visible pane's switch in Chromium, smearing it into a blur with no
+   labels. A pane nobody can see has no use for the effect. */
+.warm-terminal-hidden .view-toggle__liquid,
+.warm-panel-hidden .view-toggle__liquid {
+  display: none;
+}
+
 .terminal-layout.is-focused {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -388,6 +397,18 @@ summary:focus-visible,
 .terminal-layout.is-grid.count-1:not(.is-multitasking),
 .terminal-layout.is-grid.count-2:not(.is-multitasking) {
   grid-template-rows: minmax(0, 1fr);
+}
+
+/* The cell a split or an odd grid leaves over. Same ground as a pane, so the grid's hairline gap
+   still reads as the divider between it and its neighbour. */
+.terminal-empty-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 0;
+  padding: 24px;
+  background: var(--background);
 }
 
 .terminal-layout.is-multitasking {
@@ -511,6 +532,15 @@ summary:focus-visible,
   opacity: 0.4;
   box-shadow: none;
   transform: none;
+}
+
+/* A section title inside Settings. One step above the field labels (`.section-label`) that sit
+   under it, so a tab reads as titled groups of fields rather than one run of small caps. */
+.settings-heading {
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.45;
 }
 
 .settings-input {
@@ -712,9 +742,104 @@ summary:focus-visible,
    dragged to. */
 /* Home strip board: repo and branch stay together when headlines are absent. */
 .home-board {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   min-width: 0;
 }
+
+/* The task field. The container carries the border and the focus state, as the Chat composer's
+   does, and the input inside it draws no ring of its own. Its controls wrap under the input
+   when the pane is too narrow to hold them beside it. */
+.home-compose { flex: none; padding: 16px 24px 0; }
+.home-compose-field {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 6px 6px 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  transition: border-color var(--motion-tap) var(--ease-tap);
+}
+.home-compose-field:focus-within { border-color: var(--signal); }
+.home-compose-field.is-disabled { background: transparent; }
+.home-compose-mark { display: flex; flex: none; color: var(--signal); }
+.home-compose-field.is-disabled .home-compose-mark { color: var(--muted); }
+.home-compose-input {
+  flex: 1 1 12rem;
+  min-width: 0;
+  height: 30px;
+  border: 0;
+  background: transparent;
+  color: var(--foreground);
+  font-size: 14px;
+  caret-color: var(--signal);
+}
+.home-compose-input::placeholder { color: var(--muted); }
+.home-compose-input:disabled { cursor: not-allowed; }
+.home-compose .home-compose-field .home-compose-input:focus-visible { outline: none; }
+.home-compose-controls { display: flex; flex: none; align-items: center; gap: 2px; min-width: 0; margin-left: auto; }
+.home-compose-kbd {
+  margin: 0 6px 0 8px;
+  padding: 1px 5px;
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  background: var(--raised);
+  color: var(--muted);
+  font: 10px var(--font-mono);
+}
+.home-compose-send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  background: var(--signal);
+  color: var(--background);
+}
+.home-compose-send:hover:not(:disabled) { opacity: 0.85; }
+.home-compose-send:disabled { opacity: 0.45; cursor: not-allowed; }
+/* Always in the layout, so the line that says what is being created does not move the board. */
+.home-compose-note { min-height: 18px; margin: 4px 2px 0; color: var(--muted); font-size: 11px; line-height: 18px; }
+
+/* A failure in Home's own words, then the exact text it failed with in the metadata face. */
+.home-problem { padding: 8px 24px 10px; border-bottom: 1px solid var(--line); }
+.home-compose .home-problem { padding: 2px 2px 8px; border-bottom: 0; }
+/* A problem takes the note's reserved line instead of sitting under an empty one. */
+.home-compose.has-problem .home-compose-note { min-height: 0; }
+.home-problem-title { margin: 0; color: var(--fault); font-size: 12px; font-weight: 500; }
+.home-problem-hint { margin: 2px 0 0; font-size: 12px; }
+.home-problem-detail { margin: 2px 0 0; color: var(--muted); font: 10px/1.5 var(--font-mono); overflow-wrap: anywhere; user-select: text; }
+.home-problem-action {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  margin-top: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  font-size: 11px;
+  font-weight: 500;
+}
+.home-problem-action:hover { background: var(--raised); }
+
+/* Section headers share the context rail's heading voice: a sentence-case title and a count. */
+.home-section-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 24px 8px;
+  border-bottom: 1px solid var(--line);
+}
+.home-section-head h2 { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.home-section-head h2 > span { color: var(--muted); font: 400 11px var(--font-mono); }
+/* Where an answer given from this board is confirmed. Present even when empty, so the
+   announcement is heard and nothing shifts when it appears. */
+.home-status { display: inline-flex; align-items: center; gap: 6px; min-width: 0; margin-left: auto; color: var(--muted); font-size: 12px; }
+.home-status svg { flex: none; color: var(--signal); }
+
 .home-strip {
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr) 96px 40px;
@@ -727,7 +852,8 @@ summary:focus-visible,
 }
 .home-strip:hover, .home-strip:focus-visible { background: var(--raised); }
 .home-strip:active { background: var(--surface); }
-.home-strip.is-urgent { padding-block: 14px; row-gap: 6px; }
+/* Rows run edge to edge, so the ring sits inside them where the pane cannot clip it. */
+.home-strips .home-strip:focus-visible { outline-offset: -2px; }
 .home-state-mark { display: flex; align-items: center; justify-content: center; }
 .home-identity { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
 .home-repo {
@@ -743,21 +869,99 @@ summary:focus-visible,
 .home-title svg { flex-shrink: 0; }
 .home-state { font-size: 11px; text-align: right; white-space: nowrap; }
 .home-age { display: flex; justify-content: flex-end; font: 11px var(--font-mono); color: var(--muted); }
+
+/* An attention row. State and age close the first line, as they do on every row; the second
+   line holds what the agent asked and what can be done about it. The row is still one control:
+   its button stretches over the whole strip, and the choices sit above that. */
+.home-attention-slot {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition: grid-template-rows var(--motion-snap) var(--ease-snap), opacity var(--motion-snap) var(--ease-snap);
+}
+.home-attention-slot.is-leaving { grid-template-rows: 0fr; overflow: hidden; opacity: 0; }
+.home-attention {
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  gap: 6px 12px;
+  min-height: 0;
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--line);
+}
+.home-attention:hover { background: var(--raised); }
+.home-attention-open { min-width: 0; text-align: left; }
+.home-attention-open::after { content: ""; position: absolute; inset: 0; }
+.home-attention .home-attention-open:focus-visible { outline: none; }
+.home-attention .home-attention-open:focus-visible::after { outline: 2px solid var(--signal); outline-offset: -2px; }
+.home-meta { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.home-meta .home-age { min-width: 40px; }
 .home-question {
-  grid-column: 2 / -1;
+  grid-column: 2;
   display: flex;
-  gap: 12px;
+  align-items: baseline;
+  gap: 10px;
   min-width: 0;
   color: var(--muted);
   font: 12px var(--font-mono);
 }
-.home-needs-you { margin-left: auto; flex-shrink: 0; color: var(--attention); font: 11px var(--font-sans); }
-.home-quiet { display: flex; align-items: center; gap: 12px; padding: 18px 24px; font-size: 13px; }
-.home-quiet svg { color: var(--muted); }
+/* What is being approved, when the dialog shows it: the command or the file, in the content
+   colour so it is not mistaken for the agent's sentence. */
+.home-question-body { display: inline-flex; align-items: baseline; gap: 8px; min-width: 0; color: var(--foreground); }
+.home-question-more { flex: none; color: var(--muted); }
+/* Long choices give way before the question does: the group is capped and its labels truncate. */
+.home-answers { position: relative; z-index: 1; grid-column: 3; display: flex; justify-content: flex-end; gap: 6px; min-width: 0; max-width: min(34rem, 52cqi); }
+.home-answer {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 2.5rem;
+  min-height: 24px;
+  max-width: 15rem;
+  padding: 2px 10px;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font: 500 11px var(--font-sans);
+  white-space: nowrap;
+  transition: background-color var(--motion-tap) var(--ease-tap), border-color var(--motion-tap) var(--ease-tap);
+}
+.home-answer.is-short { flex-shrink: 0; }
+.home-answer:hover:not(:disabled) { border-color: var(--muted); }
+.home-answer.is-primary { border-color: var(--signal); background: var(--signal); color: var(--background); }
+.home-answer.is-primary:hover:not(:disabled) { border-color: var(--foreground); }
+.home-answer:disabled { cursor: default; }
+.home-attention.is-sending .home-answer { opacity: 0.55; }
+/* The row itself opens the lane. This is that action made visible, not a second control. */
+.home-answer-open { grid-column: 3; justify-self: end; }
+/* A choice's number shows while the keyboard is on its row, which is when the number works.
+   Pointer focus is left out: a button that grew under the pointer could lose the click. */
+.home-answer-key { display: none; color: var(--muted); font: 10px var(--font-mono); }
+.home-answer.is-primary .home-answer-key { color: inherit; }
+.home-attention:has(:focus-visible) .home-answer-key { display: inline; }
+
+/* Zero urgency: the quiet summary takes the attention header's place. */
+.home-quiet { padding: 18px 24px; font-size: 13px; }
+.home-quiet > svg { flex: none; color: var(--muted); }
+.home-section-head.home-quiet h2 { font-size: 13px; font-weight: 400; }
 .home-quiet-detail { color: var(--muted); font-size: 12px; }
-.home-attention-rule { height: 8px; border-top: 1px solid var(--muted); border-bottom: 1px solid var(--line); background: var(--raised); }
+.home-attention-rule { height: 6px; border-bottom: 1px solid var(--line); background: var(--raised); }
+
+/* Before the first sync: placeholder strips with the geometry of the real ones. */
+.home-skeleton-strip { display: flex; align-items: center; gap: 24px; height: 41px; padding: 0 24px 0 54px; border-bottom: 1px solid var(--line); }
+.home-skeleton-bar { height: 10px; border-radius: 0.25rem; background: var(--raised); animation: home-skeleton-pulse 1.4s ease-in-out infinite; }
+@keyframes home-skeleton-pulse { 50% { opacity: 0.5; } }
+/* A state with nothing to list fills the board and centres its one block. */
+.home-blank { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px 24px 12vh; }
 @media (max-width: 1100px) {
   .home-strip { grid-template-columns: 18px minmax(0, 1fr) 80px 32px; column-gap: 10px; padding-inline: 20px; }
+  .home-compose, .home-section-head, .home-attention, .home-problem { padding-inline: 20px; }
+  .home-attention { column-gap: 10px; }
+  .home-meta { gap: 10px; }
+  .home-meta .home-age { min-width: 32px; }
+  .home-skeleton-strip { padding-inline: 48px 20px; }
   .home-repo { flex-basis: 112px; }
   .home-title { font-size: 13px; }
   .home-identity { gap: 10px; }
@@ -933,7 +1137,7 @@ summary:focus-visible,
   background: var(--raised);
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 9px;
+  font-size: 10px;
   font-weight: 500;
   line-height: 1.35;
   letter-spacing: 0.01em;
@@ -944,21 +1148,35 @@ summary:focus-visible,
   text-overflow: ellipsis;
 }
 
+/* The fold and unfold chevrons draw at 12px but answer across 20px: the hit area grows outward
+   so the row's layout does not. */
+.lane-fold {
+  position: relative;
+}
+
+.lane-fold::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+/* Tinted badges mix their tint into the surface colour rather than into whatever is behind
+   them, so the word keeps its contrast on a selected or hovered row. */
 .lane-status.is-signal {
   border-color: color-mix(in srgb, var(--signal) 30%, var(--line));
-  background: color-mix(in srgb, var(--signal) 10%, transparent);
+  background: color-mix(in srgb, var(--signal) 8%, var(--surface));
   color: var(--signal);
 }
 
 .lane-status.is-attention {
   border-color: color-mix(in srgb, var(--attention) 35%, var(--line));
-  background: color-mix(in srgb, var(--attention) 12%, transparent);
+  background: color-mix(in srgb, var(--attention) 8%, var(--surface));
   color: var(--attention);
 }
 
 .lane-status.is-fault {
   border-color: color-mix(in srgb, var(--fault) 35%, var(--line));
-  background: color-mix(in srgb, var(--fault) 12%, transparent);
+  background: color-mix(in srgb, var(--fault) 8%, var(--surface));
   color: var(--fault);
 }
 
@@ -1053,16 +1271,306 @@ summary:focus-visible,
   animation: connection-breathe 1.4s ease-in-out infinite;
 }
 
+/* Reconnecting is a wait, not a failure: the light goes neutral and keeps the calm breath of
+   the other waiting phases. Fault is kept for a daemon that has actually stopped. */
 .status-light.is-retrying {
+  background: var(--muted);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--muted) 22%, transparent);
+  animation: connection-breathe 1.4s ease-in-out infinite;
+}
+
+.status-light.is-stopped {
   background: var(--fault);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--fault) 22%, transparent);
-  animation: connection-breathe 1s ease-in-out infinite;
 }
 
 @keyframes connection-breathe {
   50% {
     opacity: 0.4;
     transform: scale(0.85);
+  }
+}
+
+/* The degraded-daemon strip. A row of the app grid between the title bar and the workspace, so
+   it takes its own height and covers nothing; one line in the common case, a second line only
+   when a failure carries a message, a hint and the recovery actions. */
+.connection-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+  padding: 6px 14px;
+  color: var(--foreground);
+  font-size: 11px;
+  line-height: 1.45;
+  container: connection-strip / inline-size;
+  animation: surface-in-down var(--motion-snap) var(--ease-snap);
+}
+
+.connection-strip__main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.connection-strip__lead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.connection-strip__lead .status-light {
+  align-self: center;
+  flex: none;
+}
+
+.connection-strip__title {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.connection-strip.is-stopped .connection-strip__title {
+  color: var(--fault);
+}
+
+.connection-strip__detail,
+.connection-strip.is-recovered {
+  min-width: 0;
+  color: var(--muted);
+}
+
+.connection-strip__action {
+  flex: none;
+  height: 24px;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--surface);
+  padding: 0 8px;
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  transition: background-color var(--motion-tap) var(--ease-tap);
+}
+
+.connection-strip__action:hover {
+  background: var(--background);
+}
+
+.connection-strip__trouble {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  min-width: 0;
+  padding-left: calc(0.45rem + 8px);
+}
+
+/* The socket path is the least useful part of the recovery line and the longest; a narrow
+   strip drops it (the rail's status button still names it) so the line stays to one or two rows.
+   A container query, so the six named viewport breakpoints stay the only media queries. */
+@container connection-strip (max-width: 1100px) {
+  .connection-trouble__endpoint {
+    display: none;
+  }
+}
+
+.connection-strip__message {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+  font: 10px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+/* While the strip is up the fleet on screen is the last confirmed snapshot, not a live one.
+   Status dots lose their fill and halo and the badges go neutral, so nothing reads as running
+   right now; the state word stays, at full muted contrast. The same treatment marks a single
+   row the daemon stopped reporting (`data-stale`, held by fleetRetention). Home and Chat can key
+   their own marks off `.mission-grid[data-connection="stale"]`. */
+.mission-grid[data-connection="stale"] .lane-pulse,
+.mission-grid[data-connection="stale"] .lane-dot,
+[data-stale="true"] .lane-pulse,
+[data-stale="true"] .lane-dot {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--muted);
+}
+
+.mission-grid[data-connection="stale"] .lane-status,
+[data-stale="true"] .lane-status {
+  border-style: dashed;
+  border-color: var(--line);
+  background: transparent;
+  color: var(--muted);
+}
+
+/* The shared empty state (controls/EmptyState.tsx): a quiet icon tile, a title, one sentence,
+   and room for an action. Centred by whoever places it. */
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 17rem;
+  text-align: center;
+}
+
+.empty-state__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--raised);
+  color: var(--muted);
+}
+
+.empty-state__title {
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.empty-state__detail {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.empty-state__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* Placeholder rows for the fleet list before the first snapshot. Same height as a stacked lane
+   row, so the list does not jump when the real rows arrive. */
+.fleet-skeleton {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 7px;
+  height: 45px;
+  padding: 0 10px;
+}
+
+.fleet-skeleton__bar {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--raised);
+  animation: connection-breathe 1.4s ease-in-out infinite;
+  transform-origin: left center;
+}
+
+.fleet-skeleton__bar.is-short {
+  height: 6px;
+}
+
+/* Toasts sit bottom left, above the connection rail and inside the fleet column (18rem, 15rem
+   in a narrow window), so they never cover the workspace. Every other corner holds a control
+   that must stay reachable while a toast is up: the pane toolbar top right, the chat composer's
+   send button bottom right. */
+.toast-stack {
+  position: fixed;
+  left: 12px;
+  bottom: 44px;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  /* 208px in a 1040px window, 264px from about 1390px up: always inside the fleet column. */
+  width: clamp(13rem, 19vw, 16.5rem);
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  padding: 12px;
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 14px 40px var(--shadow);
+  pointer-events: auto;
+  animation: surface-in-up var(--motion-snap) var(--ease-snap);
+}
+
+.toast.is-fault {
+  border-color: color-mix(in srgb, var(--fault) 30%, var(--line));
+}
+
+.toast__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.toast__title {
+  font-weight: 600;
+}
+
+.toast.is-fault .toast__title {
+  color: var(--fault);
+}
+
+.toast__text {
+  overflow-wrap: anywhere;
+}
+
+.toast__raw {
+  color: var(--muted);
+  font: 10px/1.5 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.toast__close {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin: -2px -2px 0 0;
+  border-radius: 0.25rem;
+  color: var(--muted);
+}
+
+.toast__close:hover {
+  color: var(--foreground);
+}
+
+/* Enter motion shared by surfaces that appear on their own: the strip drops in from the edge it
+   hangs off, toasts and dialogs rise into place. Leaving is immediate, so nothing lingers over
+   the work it covered. The global reduced-motion rule below collapses both. */
+.modal-card {
+  animation: surface-in-up var(--motion-snap) var(--ease-snap);
+}
+
+@keyframes surface-in-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes surface-in-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
   }
 }
 
@@ -1136,7 +1644,7 @@ summary:focus-visible,
 /* A wide workspace earns a second lane column and real repository context. Pane-based
    queries preserve the compact layout when an editor or another terminal is beside it. */
 .home-screen { container-type: inline-size; }
-.home-layout { min-height: 100%; }
+.home-layout { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 100%; }
 .context-rail { padding: 28px 24px; background: var(--surface); border-left: 1px solid var(--line); min-width: 0; font-size: 13px; }
 .context-rail section + section { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
 .context-rail h2 { display: flex; align-items: baseline; gap: 8px; font-size: 12px; font-weight: 600; margin: 0 0 16px; }
@@ -1164,14 +1672,60 @@ summary:focus-visible,
 .context-pr { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 10px 0; text-align: left; line-height: 1.6; font-size: 12px; border-bottom: 1px solid var(--line); }
 .context-pr svg { flex-shrink: 0; }
 .home-context { display: none; }
-@container (min-width: 1200px) {
-  .home-layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; }
-  .home-context { display: block; }
-  .home-inline-prs { display: none; }
+/* Long choices take a line of their own until the pane is wide enough to seat them beside the
+   question without truncating either. */
+@container (max-width: 1279px) {
+  .home-attention.has-long-choices .home-question,
+  .home-attention.has-long-choices .home-answers { grid-column: 2 / -1; max-width: none; }
+}
+/* Two lane columns arrive before the rail does: a pane this wide has room for them, and one
+   column would leave most of each row empty. */
+@container (min-width: 960px) {
   .home-lane-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .home-lane-grid .home-strip { grid-template-columns: 16px minmax(0, 1fr) 80px 28px; padding: 12px 20px; gap: 10px; }
+  .home-lane-grid .home-strip { grid-template-columns: 18px minmax(0, 1fr) 80px 28px; padding: 12px 24px; gap: 12px; }
   .home-lane-grid .home-strip:nth-child(odd) { border-right: 1px solid var(--line); }
   .home-lane-grid .home-identity { display: flex; flex-direction: column; align-items: stretch; gap: 3px; }
   .home-lane-grid .home-repo { flex: auto; font-size: 13px; }
   .home-lane-grid .home-title { font-size: 12px; }
 }
+@container (min-width: 1200px) {
+  .home-layout { grid-template-columns: minmax(0, 1fr) 320px; }
+  .home-layout.is-bare { grid-template-columns: minmax(0, 1fr); }
+  .home-context { display: block; }
+  .home-inline-prs { display: none; }
+}
+
+/* ---------------------------------------------------------------------------------------------
+   Shared empty and waiting block. Not a Home rule: Home and the Chat pane both use it, and it
+   is kept apart here so any other pane can. An icon tile, a title, one sentence, then at most
+   two actions; an exact error text, when there is one, goes in the detail line.
+   --------------------------------------------------------------------------------------------- */
+.empty-block { display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: 26rem; margin-inline: auto; text-align: center; }
+.empty-block-tile { display: grid; place-items: center; width: 32px; height: 32px; margin-bottom: 6px; border-radius: 0.5rem; background: var(--raised); color: var(--muted); }
+.empty-block-title { margin: 0; font-size: 13px; font-weight: 600; }
+.empty-block-text { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; text-wrap: balance; }
+.empty-block-detail { margin: 0; color: var(--muted); font: 10px/1.5 var(--font-mono); overflow-wrap: anywhere; user-select: text; }
+.empty-block-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 10px; }
+.block-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color var(--motion-tap) var(--ease-tap), border-color var(--motion-tap) var(--ease-tap);
+}
+.block-action:hover:not(:disabled) { background: var(--raised); }
+.block-action.is-primary {
+  border-color: color-mix(in srgb, var(--signal) 40%, transparent);
+  background: color-mix(in srgb, var(--signal) 10%, transparent);
+  color: var(--signal);
+}
+/* The tint stays put on hover: a stronger one drops the label under 4.5:1 in the light theme. */
+.block-action.is-primary:hover:not(:disabled) { border-color: var(--signal); background: color-mix(in srgb, var(--signal) 10%, transparent); }
+.block-action:disabled { cursor: not-allowed; opacity: 0.5; }

@@ -11,12 +11,23 @@ pub const LABEL: &str = "com.repomon.daemon";
 /// The systemd user unit name (Linux twin of [`LABEL`]).
 pub const UNIT_NAME: &str = "repomon.service";
 
+/// Descriptors the launchd job may open. `OPEN_MAX` on macOS, the most a soft limit can request.
+pub const LAUNCHD_OPEN_FILES: u32 = 10_240;
+
+/// Descriptors the systemd unit may open; the user manager clamps it to its own hard limit.
+pub const SYSTEMD_OPEN_FILES: u32 = 65_536;
+
 /// Where logs are written (`<data_dir>/logs`).
 pub fn log_dir() -> PathBuf {
     crate::config::data_dir().join("logs")
 }
 
 /// Generate the launchd plist XML for running `program --socket <socket>`.
+///
+/// `ProcessType` is `Interactive` on purpose. launchd runs a `Background` job in the throttled
+/// CPU and I/O band, where it only gets a core nobody else wants: the moment agents saturate the
+/// machine, the daemon every client depends on stops answering. The descriptor limit replaces
+/// launchd's default of 256, which one busy fleet (pipes, sockets, watchers) can exhaust.
 pub fn generate_plist(program: &Path, socket: &Path) -> String {
     let logs = log_dir();
     let out = logs.join("repomond.out.log");
@@ -39,7 +50,12 @@ pub fn generate_plist(program: &Path, socket: &Path) -> String {
     <key>KeepAlive</key>
     <true/>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>{open_files}</integer>
+    </dict>
     <key>StandardOutPath</key>
     <string>{out}</string>
     <key>StandardErrorPath</key>
@@ -50,6 +66,7 @@ pub fn generate_plist(program: &Path, socket: &Path) -> String {
         label = LABEL,
         program = program.display(),
         socket = socket.display(),
+        open_files = LAUNCHD_OPEN_FILES,
         out = out.display(),
         err = err.display(),
     )
@@ -70,6 +87,7 @@ Description=repomon daemon (repomond)
 ExecStart="{program}" --socket "{socket}"
 Restart=always
 RestartSec=2
+LimitNOFILE={open_files}
 StandardOutput=append:{out}
 StandardError=append:{err}
 
@@ -78,6 +96,7 @@ WantedBy=default.target
 "#,
         program = program.display(),
         socket = socket.display(),
+        open_files = SYSTEMD_OPEN_FILES,
         out = out.display(),
         err = err.display(),
     )
@@ -147,6 +166,22 @@ pub fn schtasks_create_args(task_run: &str) -> Vec<String> {
     .into_iter()
     .map(String::from)
     .collect()
+}
+
+/// The PowerShell that lifts three Task Scheduler defaults from the logon task once it is
+/// registered. `schtasks /Create` gives every task priority 7 (below-normal CPU, low I/O and
+/// memory priority, inherited by everything the daemon starts), refuses to start it on battery
+/// and stops it when the machine unplugs, and ends it after 72 hours. A daemon that supervises
+/// agents needs none of those. Run best effort: the task works without it, only worse.
+pub fn task_tuning_script() -> String {
+    format!(
+        "$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop; \
+         $t.Settings.Priority = 4; \
+         $t.Settings.DisallowStartIfOnBatteries = $false; \
+         $t.Settings.StopIfGoingOnBatteries = $false; \
+         $t.Settings.ExecutionTimeLimit = 'PT0S'; \
+         Set-ScheduledTask -InputObject $t | Out-Null"
+    )
 }
 
 /// Extract the status field ("Ready", "Running", …) from `schtasks /Query /FO CSV /NH` output:
@@ -401,9 +436,29 @@ mod platform {
         let args = schtasks_create_args(&run);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();
         schtasks(&argv)?;
+        tune_task();
         // Start it now too - parity with launchd bootstrap and `systemctl enable --now`.
         schtasks_op(TaskOp::Run)?;
         Ok(())
+    }
+
+    /// Applies [`task_tuning_script`]. A failure is logged and otherwise ignored: the task is
+    /// registered either way, and an install must not fail over a setting.
+    fn tune_task() {
+        let script = task_tuning_script();
+        match background_command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => tracing::warn!(
+                "could not lift the scheduled task's default limits: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+            Err(error) => {
+                tracing::warn!("could not lift the scheduled task's default limits: {error}")
+            }
+        }
     }
 
     pub fn uninstall() -> Result<()> {
@@ -543,6 +598,32 @@ mod tests {
     }
 
     #[test]
+    fn plist_keeps_the_daemon_out_of_the_throttled_band_and_lifts_the_descriptor_limit() {
+        let xml = generate_plist(
+            Path::new("/usr/local/bin/repomond"),
+            Path::new("/tmp/r.sock"),
+        );
+        // A Background job is starved exactly when the machine is busy; see `generate_plist`.
+        assert!(
+            xml.contains("<key>ProcessType</key>\n    <string>Interactive</string>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("Background"));
+        assert!(
+            xml.contains(
+                "<key>SoftResourceLimits</key>\n    <dict>\n        <key>NumberOfFiles</key>\n        <integer>10240</integer>\n    </dict>"
+            ),
+            "{xml}"
+        );
+        // Still one well-formed dictionary: every opened key section is closed.
+        assert_eq!(
+            xml.matches("<dict>").count(),
+            xml.matches("</dict>").count()
+        );
+        assert!(xml.trim_end().ends_with("</plist>"));
+    }
+
+    #[test]
     fn unit_contains_exec_socket_and_logs() {
         let unit = generate_unit(
             Path::new("/usr/local/bin/repomond"),
@@ -553,6 +634,23 @@ mod tests {
         assert!(unit.contains("WantedBy=default.target"));
         assert!(unit.contains("StandardOutput=append:"));
         assert!(unit.contains("repomond.err.log"));
+    }
+
+    #[test]
+    fn unit_lifts_the_descriptor_limit_inside_the_service_section() {
+        let unit = generate_unit(
+            Path::new("/usr/local/bin/repomond"),
+            Path::new("/tmp/r.sock"),
+        );
+        let service = unit
+            .split("[Service]")
+            .nth(1)
+            .and_then(|rest| rest.split("[Install]").next())
+            .expect("a [Service] section before [Install]");
+        assert!(
+            service.lines().any(|line| line == "LimitNOFILE=65536"),
+            "{unit}"
+        );
     }
 
     #[test]
@@ -605,6 +703,19 @@ mod tests {
                 "/F"
             ]
         );
+    }
+
+    #[test]
+    fn task_tuning_lifts_priority_battery_and_time_limits() {
+        let script = task_tuning_script();
+        assert!(script.contains("Get-ScheduledTask -TaskName 'RepomonDaemon'"));
+        assert!(script.contains("$t.Settings.Priority = 4"));
+        assert!(script.contains("$t.Settings.DisallowStartIfOnBatteries = $false"));
+        assert!(script.contains("$t.Settings.StopIfGoingOnBatteries = $false"));
+        assert!(script.contains("$t.Settings.ExecutionTimeLimit = 'PT0S'"));
+        assert!(script.contains("Set-ScheduledTask -InputObject $t"));
+        // One line: it is passed as a single -Command argument.
+        assert!(!script.contains('\n'));
     }
 
     #[test]

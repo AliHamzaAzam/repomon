@@ -51,8 +51,52 @@ struct StateEntry {
     state: WorktreeState,
 }
 
+/// One repo's `git worktree list` as last read successfully.
+#[derive(Clone)]
+struct CachedListing {
+    at: Instant,
+    /// Cleared when a lane was created or deleted elsewhere: the listing must be read again, but
+    /// it is still the best answer if that read fails.
+    fresh: bool,
+    /// A failed re-read is already logged; say it once per outage, not once per poll.
+    failing: bool,
+    entries: Vec<worktree::WorktreeEntry>,
+}
+
 /// Per-repo cache of `git worktree list` results, keyed by repo path.
-type WorktreeCache = Arc<Mutex<HashMap<PathBuf, (Instant, Vec<worktree::WorktreeEntry>)>>>;
+type WorktreeCache = Arc<Mutex<HashMap<PathBuf, CachedListing>>>;
+
+/// What one repo contributes to a fleet listing.
+#[derive(Debug, PartialEq, Eq)]
+enum Listing {
+    /// Read from git just now, or from the cache inside its TTL. Authoritative.
+    Current(Vec<worktree::WorktreeEntry>),
+    /// The read failed, so this is the previous listing. Good enough to keep the repo's lanes on
+    /// screen, never good enough to delete anything on.
+    LastKnown(Vec<worktree::WorktreeEntry>),
+    /// The read failed and there is no previous listing.
+    Unknown,
+}
+
+/// A failed `git worktree list` is not an empty repo. Fall back to the last listing that
+/// succeeded, minus worktrees whose directory has since gone, so a removed lane cannot return.
+fn listing_after_read(
+    read: Result<Vec<worktree::WorktreeEntry>>,
+    last_known: Option<&[worktree::WorktreeEntry]>,
+    exists: impl Fn(&Path) -> bool,
+) -> Listing {
+    match (read, last_known) {
+        (Ok(entries), _) => Listing::Current(entries),
+        (Err(_), Some(entries)) => Listing::LastKnown(
+            entries
+                .iter()
+                .filter(|entry| exists(&entry.path))
+                .cloned()
+                .collect(),
+        ),
+        (Err(_), None) => Listing::Unknown,
+    }
+}
 
 /// Cache the persisted worktree signature to avoid redundant writes during polling.
 type WtSig = (RepoId, Option<String>, gix::ObjectId, bool, String);
@@ -96,8 +140,8 @@ impl Lanes {
         let metas = self.store.list_lane_meta().await?;
 
         // Cache worktree listings to avoid forking git for every overlay; run cache misses in
-        // parallel.
-        let mut repo_entries: Vec<(Repo, Vec<worktree::WorktreeEntry>)> = Vec::new();
+        // parallel. The flag says whether the listing is authoritative (see `Listing`).
+        let mut repo_entries: Vec<(Repo, Vec<worktree::WorktreeEntry>, bool)> = Vec::new();
         let mut wt_misses: Vec<Repo> = Vec::new();
         {
             let cache = self
@@ -106,8 +150,8 @@ impl Lanes {
                 .unwrap_or_else(|e| e.into_inner());
             for repo in repos {
                 match cache.get(&repo.path) {
-                    Some((t, entries)) if t.elapsed() < WORKTREES_TTL => {
-                        repo_entries.push((repo, entries.clone()));
+                    Some(cached) if cached.fresh && cached.at.elapsed() < WORKTREES_TTL => {
+                        repo_entries.push((repo, cached.entries.clone(), true));
                     }
                     _ => wt_misses.push(repo),
                 }
@@ -129,17 +173,55 @@ impl Lanes {
                 .worktrees_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (repo, entries_res) in wt_misses.into_iter().zip(wt_fresh) {
-                // A repo that's gone missing on disk shouldn't sink the whole fleet view.
-                if let Ok(entries) = entries_res {
-                    cache.insert(repo.path.clone(), (Instant::now(), entries.clone()));
-                    repo_entries.push((repo, entries));
+            for (repo, read) in wt_misses.into_iter().zip(wt_fresh) {
+                let failure = read.as_ref().err().map(ToString::to_string);
+                let cached = cache.get(&repo.path);
+                let already_reported = cached.is_some_and(|c| c.failing);
+                let listing =
+                    listing_after_read(read, cached.map(|c| c.entries.as_slice()), |p| p.exists());
+                match listing {
+                    Listing::Current(entries) => {
+                        cache.insert(
+                            repo.path.clone(),
+                            CachedListing {
+                                at: Instant::now(),
+                                fresh: true,
+                                failing: false,
+                                entries: entries.clone(),
+                            },
+                        );
+                        repo_entries.push((repo, entries, true));
+                    }
+                    // One failed git call (a timeout on a starved machine, no process slot) must
+                    // not take the repo's lanes, and every agent in them, off the screen. The
+                    // cache entry keeps its age, so the next call reads again.
+                    Listing::LastKnown(entries) => {
+                        if !already_reported {
+                            tracing::warn!(
+                                repo = %repo.path.display(),
+                                error = failure.as_deref().unwrap_or_default(),
+                                "git worktree list failed; showing this repo's last known lanes"
+                            );
+                        }
+                        if let Some(cached) = cache.get_mut(&repo.path) {
+                            cached.failing = true;
+                        }
+                        repo_entries.push((repo, entries, false));
+                    }
+                    // A repo that's gone missing on disk shouldn't sink the whole fleet view.
+                    Listing::Unknown => {
+                        tracing::debug!(
+                            repo = %repo.path.display(),
+                            error = failure.as_deref().unwrap_or_default(),
+                            "git worktree list failed and no earlier listing exists"
+                        );
+                    }
                 }
             }
         }
 
         let mut pending = Vec::new();
-        for (repo, entries) in repo_entries {
+        for (repo, entries, authoritative) in repo_entries {
             let mut keep = Vec::new();
             for entry in entries {
                 if entry.bare {
@@ -194,6 +276,11 @@ impl Lanes {
                 pending.push((repo.clone(), entry, wt, lane_id, head));
             }
 
+            // Never prune on a last-known listing: a failed probe is not evidence that a worktree
+            // was removed, and a pruned row is gone from the store for good.
+            if !authoritative {
+                continue;
+            }
             // Only prune when this repo's worktree set changed; an unchanged DELETE still commits.
             let prune_needed = {
                 let mut cache = self.prune_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -347,6 +434,20 @@ impl Lanes {
         }
     }
 
+    /// Forces every repo's worktrees to be read again. The repo that changed loses its listing
+    /// outright, because the old one is now known to be wrong; the others keep theirs as a
+    /// fallback in case that read fails.
+    fn expire_worktree_listings(&self, changed_repo: &Path) {
+        let mut cache = self
+            .worktrees_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.remove(changed_repo);
+        for cached in cache.values_mut() {
+            cached.fresh = false;
+        }
+    }
+
     pub async fn get(&self, id: LaneId) -> Result<Lane> {
         self.list()
             .await?
@@ -396,10 +497,7 @@ impl Lanes {
             .await?;
 
         // A worktree was added - drop the cached enumeration so list() picks it up at once.
-        self.worktrees_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.expire_worktree_listings(&repo.path);
         self.wt_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -455,10 +553,7 @@ impl Lanes {
                 .map_err(join_err)??;
         }
         // A worktree was removed - drop the cached enumeration and its stale state entry.
-        self.worktrees_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.expire_worktree_listings(&repo.path);
         self.state_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -732,6 +827,91 @@ mod tests {
                 "main"
             ))
         );
+    }
+
+    fn entry(path: &str) -> worktree::WorktreeEntry {
+        worktree::WorktreeEntry {
+            path: PathBuf::from(path),
+            head: None,
+            branch: Some("main".into()),
+            detached: false,
+            bare: false,
+            locked: None,
+            prunable: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_read_falls_back_to_the_last_known_listing_and_never_to_empty() {
+        let known = vec![entry("/repo"), entry("/repo-wt/a"), entry("/repo-wt/gone")];
+        let failed = || Err(Error::Timeout("git worktree did not finish".into()));
+        let all_exist = |_: &Path| true;
+
+        // A successful read always wins, including a genuinely empty one.
+        assert_eq!(
+            listing_after_read(Ok(vec![entry("/repo")]), Some(&known), all_exist),
+            Listing::Current(vec![entry("/repo")])
+        );
+        assert_eq!(
+            listing_after_read(Ok(vec![]), Some(&known), all_exist),
+            Listing::Current(vec![])
+        );
+        // A failed read keeps what was last seen.
+        assert_eq!(
+            listing_after_read(failed(), Some(&known), all_exist),
+            Listing::LastKnown(known.clone())
+        );
+        // A worktree whose directory has gone since is not brought back.
+        assert_eq!(
+            listing_after_read(failed(), Some(&known), |p: &Path| !p.ends_with("gone")),
+            Listing::LastKnown(vec![entry("/repo"), entry("/repo-wt/a")])
+        );
+        // With nothing to fall back on, the answer is unknown rather than a guess.
+        assert_eq!(
+            listing_after_read(failed(), None, all_exist),
+            Listing::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repo_keeps_its_lanes_while_git_worktree_list_is_failing() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        let lanes = Lanes::new(store.clone(), cfg);
+        let before = lanes.list().await.unwrap();
+        assert_eq!(before.len(), 1);
+
+        // Break git for this repo, then force a re-read the way a lane change elsewhere does.
+        let git_dir = dir.path().join(".git");
+        let hidden = dir.path().join(".git-hidden");
+        std::fs::rename(&git_dir, &hidden).unwrap();
+        assert!(worktree::list(dir.path()).is_err());
+        lanes.expire_worktree_listings(Path::new("/some/other/repo"));
+
+        let during = lanes.list().await.unwrap();
+        assert_eq!(
+            during.iter().map(|l| l.id).collect::<Vec<_>>(),
+            before.iter().map(|l| l.id).collect::<Vec<_>>(),
+            "a failed listing must not take the repo's lanes off the fleet"
+        );
+        // The failed probe deleted nothing from the store either.
+        assert_eq!(store.list_lane_meta().await.unwrap().len(), 1);
+
+        // Once git answers again the listing is authoritative again.
+        std::fs::rename(&hidden, &git_dir).unwrap();
+        let after = lanes.list().await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, before[0].id);
+    }
+
+    #[tokio::test]
+    async fn a_repo_that_never_listed_is_left_out_without_sinking_the_fleet() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        std::fs::rename(dir.path().join(".git"), dir.path().join(".git-hidden")).unwrap();
+        assert!(Lanes::new(store, cfg).list().await.unwrap().is_empty());
     }
 
     #[tokio::test]

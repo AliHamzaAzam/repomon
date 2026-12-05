@@ -1,7 +1,8 @@
 # Downloads Windows release binaries without a Rust toolchain. REPOMON_INSTALL_DIR overrides the
 # default %LOCALAPPDATA%\Programs\repomon destination; REPOMON_VERSION selects a tag instead of
 # latest. Omit param() and exit so piping into Invoke-Expression remains safe for an interactive
-# shell.
+# shell. The archive is checked against the SHA-256 the release publishes beside it;
+# REPOMON_REQUIRE_CHECKSUM=1 refuses a release that publishes none.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # Invoke-WebRequest is much faster without the progress bar
@@ -56,6 +57,32 @@ try {
             throw
         }
     }
+
+    # The checksum comes from the same place as the archive, so it catches a truncated or
+    # corrupted download and a tampered mirror, not a compromised release.
+    $sumFile = Join-Path $tmp 'repomon.zip.sha256'
+    $haveSum = $true
+    try {
+        Invoke-WebRequest -Uri "$url.sha256" -OutFile $sumFile -Headers $headers -UseBasicParsing
+    } catch {
+        $haveSum = $false
+    }
+    if ($haveSum) {
+        $first = (Get-Content -Path $sumFile -Raw) -split '\s+' | Where-Object { $_ } | Select-Object -First 1
+        $want = "$first".ToLower()
+        if ($want -notmatch '^[0-9a-f]{64}$') { throw "the published checksum for $url is not a SHA-256" }
+        $got = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+        if ($got -ne $want) {
+            throw ("checksum mismatch for $url`n  expected $want`n  got      $got`n" +
+                'The download is corrupt or was altered. Nothing was installed.')
+        }
+        Write-Host 'Checksum verified.'
+    } elseif ($env:REPOMON_REQUIRE_CHECKSUM -eq '1') {
+        throw "no checksum is published for $tag, and REPOMON_REQUIRE_CHECKSUM is set"
+    } else {
+        Write-Host "Note: no checksum is published for $tag; skipping verification."
+    }
+
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 
     New-Item -ItemType Directory -Path $dest -Force | Out-Null

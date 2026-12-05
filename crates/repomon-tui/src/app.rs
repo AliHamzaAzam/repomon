@@ -4223,11 +4223,19 @@ impl App {
         let Some(id) = self.selected_lane().map(|l| l.id) else {
             return;
         };
-        let terms = self
+        // A failed listing is not an empty one: opening a terminal on it would pile a new
+        // shell onto the lane every time a busy daemon answered late.
+        let terms = match self
             .client
             .call_typed::<Vec<String>>("terminal.list", Some(json!({ "lane_id": id })))
             .await
-            .unwrap_or_default();
+        {
+            Ok(terms) => terms,
+            Err(e) => {
+                self.status = format!("terminal list failed: {e}");
+                return;
+            }
+        };
         match terms.last() {
             Some(name) => {
                 let resp = self

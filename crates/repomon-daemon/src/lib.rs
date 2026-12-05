@@ -513,46 +513,90 @@ impl Ctx {
             .and_then(|m| m.tmux_window)
     }
 
+    /// Every lane some live connection currently has in its viewport.
+    async fn viewport_lanes(&self) -> HashSet<LaneId> {
+        let sessions = self.sessions.lock().await;
+        let mut set = HashSet::new();
+        for sess in sessions.values() {
+            for lane in sess.viewport.lock().await.iter() {
+                set.insert(*lane);
+            }
+        }
+        set
+    }
+
     /// Reconcile worktree watchers so exactly the lanes currently present in some connection's
     /// viewport have a live watcher running.
+    ///
+    /// Starting a watcher registers a recursive watch and indexes the tree, which is seconds of
+    /// disk work and several git forks per lane on a busy machine. That runs on the blocking
+    /// pool with `lane_watchers` released: held across it, every `viewport.set` and every
+    /// closing connection queued behind one slow tree walk, on a runtime worker.
     pub async fn reconcile_lane_watchers(&self) {
-        let active_lanes: HashSet<LaneId> = {
-            let sessions = self.sessions.lock().await;
-            let mut set = HashSet::new();
-            for sess in sessions.values() {
-                for lane in sess.viewport.lock().await.iter() {
-                    set.insert(*lane);
-                }
+        let active_lanes = self.viewport_lanes().await;
+        let missing: Vec<LaneId> = {
+            let mut watchers = self.lane_watchers.lock().await;
+            watchers.retain(|lane_id, _| active_lanes.contains(lane_id));
+            let missing: Vec<LaneId> = active_lanes
+                .into_iter()
+                .filter(|id| !watchers.contains_key(id))
+                .collect();
+            // Hold each lane's slot while its watcher starts, so a second reconcile arriving in
+            // the meantime (another client, the 5 s viewport heartbeat) does not start another.
+            for id in &missing {
+                watchers.insert(*id, worktree_watch::WorktreeWatcher::pending());
             }
-            set
+            missing
         };
-
-        let mut watchers = self.lane_watchers.lock().await;
-        watchers.retain(|lane_id, _| active_lanes.contains(lane_id));
+        if missing.is_empty() {
+            return;
+        }
 
         // `Lanes::get` is a whole `list()` behind the scenes, so asking per lane put two store
         // jobs on the single worker for every newly visible lane at once. A `file.list` arriving
         // during that burst queues behind all of them before it can read its own lane.
-        let missing: Vec<LaneId> = active_lanes
-            .into_iter()
-            .filter(|id| !watchers.contains_key(id))
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        let Ok(lanes) = self.lanes.list().await else {
-            return;
-        };
-        for lane in lanes.into_iter().filter(|l| missing.contains(&l.id)) {
-            if let std::collections::hash_map::Entry::Vacant(e) = watchers.entry(lane.id) {
-                if let Ok(w) = worktree_watch::start_lane_watcher(
-                    self.events.clone(),
-                    self.file_indices.clone(),
-                    lane.id,
-                    lane.worktree.path.clone(),
-                ) {
-                    e.insert(w);
+        let lanes = self.lanes.list().await.unwrap_or_default();
+        let events = self.events.clone();
+        let file_indices = self.file_indices.clone();
+        let wanted = missing.clone();
+        // One blocking task, one lane after another: a grid of twelve lanes opening at once must
+        // not become twelve concurrent tree walks.
+        let started = tokio::task::spawn_blocking(move || {
+            lanes
+                .into_iter()
+                .filter(|lane| wanted.contains(&lane.id))
+                .filter_map(|lane| {
+                    worktree_watch::start_lane_watcher(
+                        events.clone(),
+                        file_indices.clone(),
+                        lane.id,
+                        lane.worktree.path,
+                    )
+                    .ok()
+                    .map(|watcher| (lane.id, watcher))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut started: HashMap<LaneId, worktree_watch::WorktreeWatcher> =
+            started.into_iter().collect();
+        let mut watchers = self.lane_watchers.lock().await;
+        for id in missing {
+            // The slot is gone if the lane left every viewport while its watcher started; the
+            // watcher is then dropped here, which stops it.
+            let still_ours = watchers.get(&id).is_some_and(|slot| slot.is_pending());
+            match (still_ours, started.remove(&id)) {
+                (true, Some(watcher)) => {
+                    watchers.insert(id, watcher);
                 }
+                // The lane did not resolve or its watcher failed to start: free the slot so the
+                // next reconcile tries again.
+                (true, None) => {
+                    watchers.remove(&id);
+                }
+                (false, _) => {}
             }
         }
     }
@@ -615,7 +659,11 @@ impl Ctx {
         for sess in &sessions {
             let lanes = sess.viewport.lock().await.clone();
             let focus = sess.viewport_focus.lock().await.clone();
-            let byte_windows = sess.watched_bytes.lock().unwrap().clone();
+            let byte_windows = sess
+                .watched_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             // Byte subscribers already receive output without polling. Other connections
             // may still require captures of the same window.
             // One target per visible lane (its resolved window), deduped across sessions by window.
@@ -814,7 +862,26 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
             .await
             {
                 Ok(Ok(c)) => c,
-                _ => continue,
+                _ => {
+                    // Record the attempt. Left out of the map, a failing window stays "always
+                    // due" and is captured again on every 30 ms tick: thirty forks a second,
+                    // exactly when forks are what is failing. Keep what was last shown and
+                    // come back on the doubled interval.
+                    let previous = state.remove(&window);
+                    state.insert(
+                        window,
+                        St {
+                            content: previous
+                                .as_ref()
+                                .map(|s| s.content.clone())
+                                .unwrap_or_default(),
+                            backoff: (interval * 2).min(cap),
+                            last_cap: now,
+                            cursor: previous.and_then(|s| s.cursor),
+                        },
+                    );
+                    continue;
+                }
             };
             // Only the focused pane carries a cursor (the TUI renders it where you're typing) - one
             // extra tmux fork on a single pane, never on background/Grid tiles.
@@ -946,7 +1013,12 @@ pub async fn stream_orchestrator(ctx: Arc<Ctx>) {
         .await
         {
             Ok(Ok(c)) => c,
-            _ => continue,
+            _ => {
+                // A failing capture backs off like an unchanged pane instead of retrying at the
+                // floor for as long as the failure lasts.
+                backoff = (interval * 2).min(cap);
+                continue;
+            }
         };
         // Carry repomind's real cursor so the mediated pane draws it where you're typing (mirrors
         // the focused-lane path in `stream_output`). One extra tmux fork on the single pane.

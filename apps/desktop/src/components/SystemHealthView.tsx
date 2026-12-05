@@ -552,7 +552,7 @@ export default function SystemHealthView(props: SystemHealthViewProps) {
                               <Show
                                 when={installInfo()}
                                 fallback={
-                                  <p class="text-muted/80">
+                                  <p class="text-muted">
                                     Install binary or configure custom command in{" "}
                                     <Show
                                       when={props.onConfigureCustomAgents}
@@ -572,7 +572,7 @@ export default function SystemHealthView(props: SystemHealthViewProps) {
                               >
                                 {(info) => (
                                   <div class="space-y-1">
-                                    <p class="text-muted/90 text-[10px]">{info().guide}</p>
+                                    <p class="text-muted text-[10px]">{info().guide}</p>
                                     <div class="flex items-center gap-1.5">
                                       <code
                                         class="truncate-tail min-w-0 flex-1 font-mono text-[9.5px] bg-surface px-1.5 py-0.5 rounded border border-line select-all text-foreground"

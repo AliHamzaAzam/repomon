@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import EmptyState from "./controls/EmptyState";
 import { isImeConfirmation } from "./imeComposition";
 
 import type { Commit, CommitShow, Lane } from "../bindings";
@@ -135,15 +136,15 @@ function StatFileRowView(props: {
         }}
       >
         <span class="flex min-w-0 flex-1 font-mono text-xs" title={props.file.renamedFrom ? `${props.file.path} (from ${props.file.renamedFrom})` : props.file.path}>
-          <span class="min-w-0 truncate text-muted/70">{parts().dir}</span>
+          <span class="min-w-0 truncate text-muted">{parts().dir}</span>
           <span class="max-w-full shrink-0 truncate text-foreground">{parts().base}</span>
           <Show when={props.file.renamedFrom} keyed>
-            {(from) => <span class="min-w-0 truncate text-muted/50"> ← {from}</span>}
+            {(from) => <span class="min-w-0 truncate text-muted"> ← {from}</span>}
           </Show>
         </span>
         <Show
           when={!props.file.binary}
-          fallback={<span class="shrink-0 text-[10px] text-muted/60">binary</span>}
+          fallback={<span class="shrink-0 text-[10px] text-muted">binary</span>}
         >
           <span class="shrink-0 text-[10px] tabular-nums">
             <Show when={props.file.adds > 0}>
@@ -179,7 +180,7 @@ function StatFileRowView(props: {
 function UntrackedGlyph() {
   return (
     <span
-      class="flex size-4 shrink-0 items-center justify-center rounded bg-muted/10 font-mono text-[9px] font-semibold text-muted/70"
+      class="flex size-4 shrink-0 items-center justify-center rounded bg-muted/10 font-mono text-[9px] font-semibold text-muted"
       aria-hidden="true"
     >
       U
@@ -405,7 +406,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
               <>
                 <span class="h-3 w-px shrink-0 bg-line/60" aria-hidden="true" />
                 <span class="flex min-w-0 items-center gap-1 font-mono text-[11px] text-muted">
-                  <IconGitBranch size={10} class="shrink-0 text-muted/60" />
+                  <IconGitBranch size={10} class="shrink-0 text-muted" />
                   <span class="min-w-0 truncate" title={l.worktree.branch ?? "detached"}>{l.worktree.branch ?? "detached"}</span>
                 </span>
                 <Show when={l.state.ahead || l.state.behind}>
@@ -468,10 +469,11 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
         when={lane()}
         fallback={
           <div class="flex flex-1 items-center justify-center p-4">
-            <div class="max-w-[220px] space-y-2 rounded-xl border border-line bg-surface/40 p-3.5 text-center">
-              <p class="text-xs font-medium text-foreground">No lane selected</p>
-              <p class="text-xs text-muted">Select a lane in the fleet to see its branch and commit history.</p>
-            </div>
+            <EmptyState
+              icon={<IconGitBranch size={15} />}
+              title="No lane selected"
+              detail="Select a lane in the fleet to see its branch and commit history."
+            />
           </div>
         }
       >
@@ -528,7 +530,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                           <div class="flex max-h-[40%] shrink-0 flex-col gap-1.5 overflow-y-auto border-b border-line px-3 py-2.5 [overflow-wrap:anywhere]">
                             <div class="flex items-center justify-between gap-2">
                               <span class="flex min-w-0 items-center gap-1.5 font-mono text-[10px] text-muted">
-                                <IconGitCommit size={11} class="shrink-0 text-muted/50" />
+                                <IconGitCommit size={11} class="shrink-0 text-muted" />
                                 <span class="truncate">{detail.oid.slice(0, 7)}</span>
                               </span>
                               <button
@@ -545,7 +547,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                             <Show when={detail.body.trim()} keyed>
                               {(body) => <p class="whitespace-pre-wrap text-xs text-muted">{body}</p>}
                             </Show>
-                            <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-muted/70">
+                            <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[10px] text-muted">
                               <span>{detail.author_name}</span>
                               <span aria-hidden="true">·</span>
                               <span title={new Date(detail.time).toLocaleString()}>
@@ -606,7 +608,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                           <span class="font-mono text-foreground">{diff.base}</span>
                         </p>
                         <Show when={statSummary(diff.committed_stat)} keyed>
-                          {(summary) => <p class="text-[10px] text-muted/70">{summary}</p>}
+                          {(summary) => <p class="text-[10px] text-muted">{summary}</p>}
                         </Show>
                         <ul class="space-y-0.5">
                           <For each={commits()}>
@@ -617,7 +619,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                                   class="focus-ring flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 text-left hover:bg-raised/60"
                                   onClick={() => openCommit(commit.oid)}
                                 >
-                                  <IconGitCommit size={10} class="shrink-0 text-muted/40" />
+                                  <IconGitCommit size={10} class="shrink-0 text-muted" />
                                   <span class="shrink-0 font-mono text-[10px] text-muted">{commit.oid}</span>
                                   <span class="min-w-0 flex-1 truncate text-xs text-foreground">{commit.summary}</span>
                                 </button>
@@ -626,7 +628,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                           </For>
                         </ul>
                         <Show when={diff.commits_truncated}>
-                          <p class="text-[10px] text-muted/70">Showing the most recent 20 commits.</p>
+                          <p class="text-[10px] text-muted">Showing the most recent 20 commits.</p>
                         </Show>
                       </Show>
                     </div>
@@ -662,12 +664,12 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                               onClick={() => setChangesExpanded((v) => !v)}
                               aria-expanded={changesExpanded()}
                             >
-                              <Show when={changesExpanded()} fallback={<IconChevronRight size={10} class="shrink-0 text-muted/50" />}>
-                                <IconChevronDown size={10} class="shrink-0 text-muted/50" />
+                              <Show when={changesExpanded()} fallback={<IconChevronRight size={10} class="shrink-0 text-muted" />}>
+                                <IconChevronDown size={10} class="shrink-0 text-muted" />
                               </Show>
                               <span class="section-label">Changes</span>
                               <GroupCountBadge count={changesCount()} tone="attention" />
-                              <span class="text-[10px] text-muted/70">
+                              <span class="text-[10px] text-muted">
                                 {dirty().staged} staged · {dirty().unstaged} unstaged
                               </span>
                             </button>
@@ -727,13 +729,13 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                             class="focus-ring flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1 text-left hover:bg-raised/60"
                             onClick={() => openCommit(commit.oid)}
                           >
-                            <IconGitCommit size={10} class="shrink-0 text-muted/40" />
-                            <span class="shrink-0 font-mono text-[10px] text-muted/70">{commit.oid.slice(0, 7)}</span>
+                            <IconGitCommit size={10} class="shrink-0 text-muted" />
+                            <span class="shrink-0 font-mono text-[10px] text-muted">{commit.oid.slice(0, 7)}</span>
                             <span class="min-w-0 flex-1 truncate text-xs text-foreground">{commit.summary}</span>
                             <span class="shrink-0 text-[10px] text-muted" title={new Date(commit.time).toLocaleString()}>
                               {formatRelativeTime(commit.time)}
                             </span>
-                            <span class="max-w-[5.5rem] shrink-0 truncate text-[10px] text-muted/70">{commit.author_name}</span>
+                            <span class="max-w-[5.5rem] shrink-0 truncate text-[10px] text-muted">{commit.author_name}</span>
                           </button>
                         </li>
                       )}

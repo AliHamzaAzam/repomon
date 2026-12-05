@@ -41,7 +41,7 @@ describe("header toolbar at the medium breakpoint", () => {
     const { container } = render(() => <App connectionSource={sourceFor(starting)} />);
     const toolbar = within(container).getByRole("group", { name: "Panels" });
     for (const name of TOOLBAR) {
-      const button = within(toolbar).getByRole("button", { name: name === "Control" ? "Command Palette" : name });
+      const button = within(toolbar).getByRole("button", { name: name === "Control" ? "Control, command palette" : name });
       expect(button.getAttribute("aria-label")).toBeTruthy();
       expect(button.getAttribute("title")).toBeTruthy();
     }

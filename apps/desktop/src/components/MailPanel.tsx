@@ -8,6 +8,7 @@ import type { MessageStore } from "../stores/messages";
 import { formatTime } from "./automation";
 import Select from "./controls/Select";
 import { IconChevronRight, IconMail, IconRefresh, IconTrash, IconZap } from "./icons";
+import EmptyState from "./controls/EmptyState";
 
 export interface MailPanelProps {
   fleet?: FleetStore;
@@ -204,16 +205,13 @@ export default function MailPanel(props: MailPanelProps): JSX.Element {
           when={threads().length > 0}
           fallback={(
             <div class="flex min-h-48 items-center justify-center">
-              <div class="max-w-[230px] text-center">
-                <p class="text-xs font-medium text-foreground">
-                  {(props.messages?.items().length ?? 0) > 0 ? "No messages match these filters" : "No repomail yet"}
-                </p>
-                <p class="mt-1 text-[11px] leading-relaxed text-muted">
-                  {(props.messages?.items().length ?? 0) > 0
-                    ? "Try another lane or include messages already read."
-                    : "Fleet messages will appear here as soon as they are stored."}
-                </p>
-              </div>
+              <EmptyState
+                icon={<IconMail size={15} />}
+                title={(props.messages?.items().length ?? 0) > 0 ? "No messages match these filters" : "No repomail yet"}
+                detail={(props.messages?.items().length ?? 0) > 0
+                  ? "Try another lane or include messages already read."
+                  : "Fleet messages will appear here as soon as they are stored."}
+              />
             </div>
           )}
         >
@@ -231,15 +229,15 @@ export default function MailPanel(props: MailPanelProps): JSX.Element {
                       <div class="min-w-0">
                         <div class="flex min-w-0 items-center gap-1 font-mono text-[10px] text-muted">
                           <span class="max-w-[7rem] truncate" title={root().sender.address}>{root().sender.address}</span>
-                          <IconChevronRight size={9} class="shrink-0 text-muted/60" />
+                          <IconChevronRight size={9} class="shrink-0 text-muted" />
                           <span class="max-w-[7rem] truncate" title={root().recipient.address}>{root().recipient.address}</span>
-                          <span class="shrink-0 text-muted/60">· {thread.messages.length} {thread.messages.length === 1 ? "message" : "messages"}</span>
+                          <span class="shrink-0 text-muted">· {thread.messages.length} {thread.messages.length === 1 ? "message" : "messages"}</span>
                         </div>
                         <Show when={laneLabel()} keyed>
                           {(label) => <div class="mt-0.5 truncate text-[10px] text-foreground/70" title={label}>{label}</div>}
                         </Show>
                       </div>
-                      <span class="shrink-0 font-mono text-[9px] text-muted/60" title={thread.id}>
+                      <span class="shrink-0 font-mono text-[9px] text-muted" title={thread.id}>
                         {thread.id.slice(0, 8)}
                       </span>
                     </div>
@@ -253,7 +251,7 @@ export default function MailPanel(props: MailPanelProps): JSX.Element {
                               <div class="flex min-w-0 items-start justify-between gap-2">
                                 <div class="flex min-w-0 items-center gap-1 font-mono text-[10px] text-muted">
                                   <span class="max-w-[8rem] truncate font-semibold text-foreground" title={message.sender.address}>{message.sender.address}</span>
-                                  <IconChevronRight size={9} class="shrink-0 text-muted/60" />
+                                  <IconChevronRight size={9} class="shrink-0 text-muted" />
                                   <span class="max-w-[8rem] truncate" title={message.recipient.address}>{message.recipient.address}</span>
                                 </div>
                                 <span class={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase ${deliveryClass(message)}`}>
@@ -281,7 +279,7 @@ export default function MailPanel(props: MailPanelProps): JSX.Element {
                               <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line/50 pt-2">
                                 <div class="min-w-0 font-mono text-[9px] uppercase tracking-wide text-muted">
                                   <span>{formatTime(message.created_at)}</span>
-                                  <span class="mx-1 text-muted/40">·</span>
+                                  <span class="mx-1 text-muted">·</span>
                                   <span class={message.read_state === "unread" ? "text-attention" : ""}>{message.read_state}</span>
                                 </div>
                                 <div class="ml-auto flex flex-wrap items-center justify-end gap-1">

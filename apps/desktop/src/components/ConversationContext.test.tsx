@@ -88,4 +88,13 @@ describe("ConversationContext agent rows (round 6 item 6)", () => {
     expect(runningDot).toHaveClass("bg-signal");
     expect(waitingDot).toHaveClass("bg-attention");
   });
+
+  it("names each agent's state in the same sentence-case words Home uses", () => {
+    const running = session({ tmux_window: "lane-1/1", status: "running", custom_label: "running-agent" });
+    const waiting = session({ id: 2, tmux_window: "lane-1/2", status: "waiting", pending_prompt: "Allow Bash?", custom_label: "waiting-agent" });
+    render(() => <ConversationContext lane={lane([running, waiting])} visible onFocusAgent={vi.fn()} />);
+    expect(screen.getByText("Running")).toBeInTheDocument();
+    expect(screen.getByText("Needs you")).toBeInTheDocument();
+    expect(screen.queryByText("needs you")).not.toBeInTheDocument();
+  });
 });

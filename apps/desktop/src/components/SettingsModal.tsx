@@ -83,16 +83,16 @@ const TABS: Array<{ id: SettingsTab; label: string }> = [
   { id: "keyboard", label: "Keyboard" },
 ];
 
-const NOTIFY_TOGGLES: Array<[keyof ConfigView, string]> = [
-  ["notify_needs_you", "Needs you"],
-  ["notify_rate_limited", "Rate limited"],
-  ["notify_resumed", "Resumed"],
-  ["notify_idle", "Idle / ended"],
-  ["notify_show_why", "Show why (last message)"],
-  ["notify_coalesce", "Coalesce bursts"],
-  ["notify_click_focus", "Click to focus"],
-  ["notify_desktop_fallback", "System popup when no window is open"],
-  ["notify_subagents", "Include subagents"],
+const NOTIFY_TOGGLES: Array<[keyof ConfigView, string, string]> = [
+  ["notify_needs_you", "Needs you", "An agent finished its turn or is waiting on an answer."],
+  ["notify_rate_limited", "Rate limited", "An agent paused on a usage or rate limit."],
+  ["notify_resumed", "Resumed", "A rate-limited agent was continued and is working again."],
+  ["notify_idle", "Idle / ended", "An agent went idle or its session ended. Can be noisy."],
+  ["notify_show_why", "Show why (last message)", "Put the agent's last message in the alert instead of the task title."],
+  ["notify_coalesce", "Coalesce bursts", "Fold alerts that arrive together into one. Each still lands in the feed."],
+  ["notify_click_focus", "Click to focus", "Clicking a system popup opens the lane it came from."],
+  ["notify_desktop_fallback", "System popup when no window is open", "Let the daemon alert through the operating system while no Repomon window is open."],
+  ["notify_subagents", "Include subagents", "Also alert for subagents an agent delegated work to."],
 ];
 
 const SOUND_CUE_CONTROLS: Array<{
@@ -108,14 +108,40 @@ const SOUND_CUE_CONTROLS: Array<{
   { key: "notify_sound_update_ready", cue: "update-ready", label: "Update ready" },
 ];
 
-const GENERAL_TOGGLES: Array<[keyof ConfigView, string]> = [
-  ["auto_continue", "Auto-continue rate-limited agents"],
-  ["spawn_prompt", "Prompt for agent on spawn"],
-  ["session_naming", "Name sessions with a local model"],
-  ["usage_probe", "Probe account usage"],
-  ["expand_agents", "Expand multi-agent lanes"],
-  ["embedded_pty", "Embedded terminal renderer"],
+/// Every toggle says what it does or what it costs: a bare label such as "Probe account usage"
+/// leaves the operator to guess, and guessing wrong here starts background processes.
+const GENERAL_TOGGLES: Array<[keyof ConfigView, string, string]> = [
+  ["auto_continue", "Auto-continue rate-limited agents", "When an agent pauses on a usage limit, resume it at the reset time with the message above."],
+  ["spawn_prompt", "Prompt for agent on spawn", "Ask which agent to start each time. Off starts the default agent at once."],
+  ["session_naming", "Name sessions with a local model", "Downloads a small model once (about 400 MB), then names each session on the CPU, one at a time, deferred while the machine is busy."],
+  ["usage_probe", "Probe account usage", "Runs each agent CLI in the background to read its rate limits. Off leaves the usage meters empty."],
+  ["expand_agents", "Expand multi-agent lanes", "Show one sidebar row per agent in a lane instead of a single row with a count."],
+  ["embedded_pty", "Embedded terminal renderer", "Draw terminals from the live byte stream, falling back to captured screens when it is unavailable."],
 ];
+
+const AUTO_COLLAPSE_DESCRIPTION = "Fold a lane to one line while nothing runs in it. Stored on this device.";
+
+/// What Settings search can find and where it lives. Labels are the visible text of a heading,
+/// a field or a toggle, so jumping to a result can find the element by its own words.
+const SETTINGS_INDEX: Array<{ tab: SettingsTab; label: string }> = [
+  ...(["Default Agent Runtime", "Worktree Template", "Auto-continue Message", "Auto-collapse lanes with no active agent",
+    "Repomind Orchestrator Runtime", "Repomind Model", "Software Updates", "Onboarding & Setup", "Daemon & Recovery"]
+    .map((label) => ({ tab: "general" as const, label }))),
+  ...GENERAL_TOGGLES.map(([, label]) => ({ tab: "general" as const, label })),
+  ...(["System Health", "Core Runtime Dependencies", "Coding Agents & Tooling"].map((label) => ({ tab: "system" as const, label }))),
+  ...(["Usage ledger", "Model rates"].map((label) => ({ tab: "usage" as const, label }))),
+  ...(["Default view", "Chat detail", "Custom Agent Registrations", "Built-in Runtime Icons & Overrides"]
+    .map((label) => ({ tab: "agents" as const, label }))),
+  ...(["Enable notifications", "Audio Cues", "Volume", "Sound Profile"].map((label) => ({ tab: "notifications" as const, label }))),
+  ...NOTIFY_TOGGLES.map(([, label]) => ({ tab: "notifications" as const, label })),
+  ...SOUND_CUE_CONTROLS.map(({ label }) => ({ tab: "notifications" as const, label: `Sound: ${label}` })),
+  ...(["Color Themes & Presets", "Brand & Accent Color", "Terminal Pane Appearance", "Sidebar & Layout"]
+    .map((label) => ({ tab: "appearance" as const, label }))),
+  ...(["Remote bridge", "Bind address", "Legacy token", "Paired devices"].map((label) => ({ tab: "remote" as const, label }))),
+  { tab: "policies", label: "Approval policies" },
+  { tab: "keyboard", label: "Keyboard Shortcuts" },
+];
+
 
 function agentSelectOptions(agents: AgentChoice[], current: string | null | undefined): Array<{ value: string; label: string }> {
   const options = [{ value: "", label: "Default" }, ...agents.map((choice) => ({ value: choice.name, label: choice.name }))];
@@ -136,8 +162,10 @@ function TextField(props: {
     <label class="block">
       <span class="section-label">{props.label}</span>
       <input
-        class="focus-ring mt-1.5 h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted/60"
-        value={props.value}
+        class="focus-ring mt-1.5 h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted"
+        // A config written by an older daemon can lack a field; an input given `undefined`
+        // prints the word.
+        value={props.value ?? ""}
         placeholder={props.placeholder}
         onInput={(event) => props.onInput(event.currentTarget.value)}
       />
@@ -153,6 +181,33 @@ function formatRemoteTimestamp(value: string | null): string {
 
 export default function SettingsModal(props: SettingsModalProps) {
   const [tab, setTab] = createSignal<SettingsTab>(props.initialTab ?? "general");
+  // Settings search: nine tabs is too many to hunt through for one toggle.
+  const [search, setSearch] = createSignal("");
+  const [searchIndex, setSearchIndex] = createSignal(0);
+  let settingsBody: HTMLDivElement | undefined;
+  const searchResults = createMemo(() => {
+    const needle = search().trim().toLowerCase();
+    if (!needle) return [];
+    return SETTINGS_INDEX.filter((entry) => entry.label.toLowerCase().includes(needle)).slice(0, 8);
+  });
+  const tabLabel = (id: SettingsTab) => TABS.find((item) => item.id === id)?.label ?? id;
+  function jumpToSetting(entry: { tab: SettingsTab; label: string }) {
+    setTab(entry.tab);
+    setPickerAgent(null);
+    setSearch("");
+    setSearchIndex(0);
+    const wanted = entry.label.replace(/^Sound: /, "").toLowerCase();
+    // After the tab has rendered, bring the setting into view and put focus on it or beside it.
+    requestAnimationFrame(() => {
+      const candidates = settingsBody?.querySelectorAll<HTMLElement>(".settings-heading, .section-label, [role='switch'], label");
+      const match = [...(candidates ?? [])].find((node) =>
+        (node.getAttribute("aria-label") ?? node.textContent ?? "").trim().toLowerCase().includes(wanted));
+      if (!match) return;
+      match.scrollIntoView?.({ block: "center" });
+      const focusable = match.matches("button, input, select") ? match : match.querySelector<HTMLElement>("button, input, select");
+      focusable?.focus();
+    });
+  }
 
   createEffect(() => {
     const requested = props.initialTab;
@@ -592,9 +647,10 @@ export default function SettingsModal(props: SettingsModalProps) {
   );
 
   return (
-    <Modal title="Settings" subtitle="Preferences are stored by the daemon and shared with the TUI." width={tab() === "usage" ? "min(70rem, 95vw)" : "min(46rem, 95vw)"} onClose={props.onClose} footer={footer()}>
+    <Modal title="Settings" subtitle="Preferences are stored by the daemon and shared with the TUI." width={tab() === "usage" ? "min(70rem, 95vw)" : "min(56rem, 95vw)"} onClose={props.onClose} footer={footer()}>
       <div class="sticky -top-4 z-10 -mx-5 -mt-4 mb-5 border-b border-line bg-surface/95 px-5 pt-3 pb-2.5 backdrop-blur">
-        <div class="flex items-center justify-between overflow-x-auto rounded-lg border border-line bg-raised/50 p-0.5" role="tablist" aria-label="Settings sections">
+        <div class="flex items-center gap-2">
+        <div class="flex min-w-0 flex-1 items-center justify-between overflow-x-auto rounded-lg border border-line bg-raised/50 p-0.5" role="tablist" aria-label="Settings sections">
           <For each={TABS}>
             {(item) => (
               <button
@@ -614,6 +670,72 @@ export default function SettingsModal(props: SettingsModalProps) {
             )}
           </For>
         </div>
+          <div class="relative w-44 shrink-0">
+            <label class="relative block">
+              <span class="sr-only">Search settings</span>
+              <span class="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-muted">
+                <IconSearch size={12} />
+              </span>
+              <input
+                type="search"
+                role="combobox"
+                aria-expanded={searchResults().length > 0}
+                aria-controls="settings-search-results"
+                aria-autocomplete="list"
+                class="focus-ring h-7 w-full rounded-lg border border-line bg-background pl-7 pr-2 font-sans text-xs text-foreground outline-none placeholder:text-muted"
+                placeholder="Search settings"
+                value={search()}
+                onInput={(event) => {
+                  setSearch(event.currentTarget.value);
+                  setSearchIndex(0);
+                }}
+                onKeyDown={(event) => {
+                  const results = searchResults();
+                  if (event.key === "Escape" && search()) {
+                    // Clear the query first; a second Escape closes the dialog as usual.
+                    event.stopPropagation();
+                    setSearch("");
+                  } else if (event.key === "ArrowDown" && results.length) {
+                    event.preventDefault();
+                    setSearchIndex((searchIndex() + 1) % results.length);
+                  } else if (event.key === "ArrowUp" && results.length) {
+                    event.preventDefault();
+                    setSearchIndex((searchIndex() - 1 + results.length) % results.length);
+                  } else if (event.key === "Enter" && results[searchIndex()]) {
+                    event.preventDefault();
+                    jumpToSetting(results[searchIndex()]);
+                  }
+                }}
+              />
+            </label>
+            <Show when={search().trim()}>
+              <ul
+                id="settings-search-results"
+                role="listbox"
+                aria-label="Matching settings"
+                class="absolute right-0 top-full z-20 mt-1 w-72 overflow-hidden rounded-lg border border-line bg-surface py-1 shadow-[0_12px_36px_var(--shadow)]"
+              >
+                <For each={searchResults()} fallback={<li class="px-3 py-2 text-xs text-muted">No setting matches.</li>}>
+                  {(entry, index) => (
+                    <li
+                      role="option"
+                      aria-selected={searchIndex() === index()}
+                      class={`flex cursor-pointer items-baseline justify-between gap-3 px-3 py-1.5 text-xs ${searchIndex() === index() ? "bg-raised text-foreground" : "text-foreground hover:bg-raised/60"}`}
+                      onMouseDown={(event) => {
+                        // Before the input loses focus, or the list is gone by the time of the click.
+                        event.preventDefault();
+                        jumpToSetting(entry);
+                      }}
+                    >
+                      <span class="min-w-0 truncate">{entry.label}</span>
+                      <span class="shrink-0 text-[11px] text-muted">{tabLabel(entry.tab)}</span>
+                    </li>
+                  )}
+                </For>
+              </ul>
+            </Show>
+          </div>
+        </div>
       </div>
 
       <Show when={error()}>
@@ -623,10 +745,10 @@ export default function SettingsModal(props: SettingsModalProps) {
         {(settings) => (
           // A floor on the body height keeps the modal from collapsing and re-centering when a
           // short tab (Policies with no rules, Remote with no devices) follows a tall one.
-          <div class="min-h-[26rem] space-y-6">
+          <div class="min-h-[26rem] space-y-6" ref={settingsBody}>
             <Show when={tab() === "general"}>
               <section class="space-y-4">
-                <p class="section-label">General Configuration</p>
+                <p class="settings-heading">General Configuration</p>
                 <Select
                   label="Default Agent Runtime"
                   value={String(settings().default_agent ?? "")}
@@ -638,6 +760,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 <div class="grid gap-2 sm:grid-cols-2">
                   <Switch
                     label="Auto-collapse lanes with no active agent"
+                    description={AUTO_COLLAPSE_DESCRIPTION}
                     checked={autoCollapseEmpty()}
                     onChange={(value) => {
                       setAutoCollapseEmpty(value);
@@ -645,13 +768,13 @@ export default function SettingsModal(props: SettingsModalProps) {
                     }}
                   />
                   <For each={GENERAL_TOGGLES}>
-                    {([key, label]) => <Switch label={label} checked={Boolean(settings()[key])} onChange={(value) => patch({ [key]: value } as Partial<ConfigView>)} />}
+                    {([key, label, description]) => <Switch label={label} description={description} checked={Boolean(settings()[key])} onChange={(value) => patch({ [key]: value } as Partial<ConfigView>)} />}
                   </For>
                 </div>
               </section>
 
               <section class="space-y-3 border-t border-line/70 pt-5">
-                <p class="section-label">Repomind Orchestration</p>
+                <p class="settings-heading">Repomind Orchestration</p>
                 <Select
                   label="Repomind Orchestrator Runtime"
                   value={String(settings().orchestrator_agent ?? "")}
@@ -667,7 +790,7 @@ export default function SettingsModal(props: SettingsModalProps) {
               </section>
 
               <section class="space-y-3 border-t border-line/70 pt-5">
-                <p class="section-label">Software Updates</p>
+                <p class="settings-heading">Software Updates</p>
                 <div class="flex items-center gap-3">
                   <button
                     type="button"
@@ -696,7 +819,7 @@ export default function SettingsModal(props: SettingsModalProps) {
               </section>
 
               <section class="space-y-3 border-t border-line/70 pt-5">
-                <p class="section-label">Onboarding & Setup</p>
+                <p class="settings-heading">Onboarding & Setup</p>
                 <div class="flex items-center justify-between gap-3">
                   <div class="min-w-0">
                     <p class="text-xs font-medium text-foreground">Setup wizard</p>
@@ -719,7 +842,7 @@ export default function SettingsModal(props: SettingsModalProps) {
 
               <Show when={props.fleet}>
                 <section class="space-y-4 border-t border-line/70 pt-5">
-                  <p class="section-label">Daemon & Recovery</p>
+                  <p class="settings-heading">Daemon & Recovery</p>
 
                   <div class="rounded-xl border border-line/80 bg-surface/50 p-4 space-y-3">
                     <div class="flex items-center justify-between gap-3">
@@ -903,7 +1026,7 @@ export default function SettingsModal(props: SettingsModalProps) {
             <Show when={tab() === "agents"}>
               <div class="space-y-6">
                 <section aria-label="Default agent views">
-                  <p class="section-label">Default view</p>
+                  <p class="settings-heading">Default view</p>
                   <p class="mt-1 mb-3 text-xs text-muted">Choose how each agent opens. A lane can keep its own view.</p>
                   <For each={knownAgentsList().map((agent) => agent.name)}>{(name) => <div class="flex items-center justify-between gap-4 border-b border-line py-2.5">
                     <span class="font-mono text-xs">{name}</span>
@@ -915,7 +1038,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 </section>
 
                 <section aria-label="Conversation detail" class="space-y-3 scroll-mt-20">
-                  <p class="section-label">Chat detail</p>
+                  <p class="settings-heading">Chat detail</p>
                   <p class="text-xs text-muted">Summary keeps work collapsed and hides notices. Normal adds limit notices. Verbose opens work and includes all turn notices. Your chat's detail control sets this unless you customize an agent below.</p>
                   <For each={knownAgentsList().filter((agent) => hasTranscriptSource(agent.name)).map((agent) => agent.name)}>{(name) => <details class="border-b border-line py-2">
                     <summary class="focus-ring cursor-pointer text-xs py-1">{name}<span class="ml-3 text-muted">{config()?.agent_status_rows?.[name] === undefined ? "Follow detail level" : "Custom turn notices"}</span></summary>
@@ -935,7 +1058,7 @@ export default function SettingsModal(props: SettingsModalProps) {
 
                 <section class="space-y-4">
                   <div>
-                    <p class="section-label">Custom Agent Registrations</p>
+                    <p class="settings-heading">Custom Agent Registrations</p>
                     <p class="mt-0.5 text-xs text-muted">
                       Register custom coding agent CLIs with arbitrary arguments to spawn in git worktree lanes.
                     </p>
@@ -963,7 +1086,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                         <span class="text-[11px] font-medium text-muted block mb-1">Agent Name / Kind</span>
                         <input
                           type="text"
-                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted/60"
+                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs text-foreground outline-none placeholder:text-muted"
                           placeholder="e.g. 'devin', 'gemini-cli', 'deepseek'"
                           value={customAgentName()}
                           onInput={(e) => {
@@ -977,7 +1100,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                         <span class="text-[11px] font-medium text-muted block mb-1">Launch Command</span>
                         <input
                           type="text"
-                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs font-mono text-foreground outline-none placeholder:text-muted/60"
+                          class="focus-ring h-8 w-full rounded-lg border border-line bg-surface px-3 text-xs font-mono text-foreground outline-none placeholder:text-muted"
                           placeholder="e.g. 'gemini --repomon', 'python run.py'"
                           value={customAgentCommand()}
                           onInput={(e) => {
@@ -1115,7 +1238,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 <section class="space-y-4 border-t border-line/70 pt-5">
                   <div class="flex items-center justify-between">
                     <div>
-                      <p class="section-label">Built-in Runtime Icons & Overrides</p>
+                      <p class="settings-heading">Built-in Runtime Icons & Overrides</p>
                       <p class="mt-0.5 text-xs text-muted">
                         Customize geometric visual identities for built-in runtimes (Claude Code, Cursor, Antigravity, OpenCode, Codex, Aider).
                       </p>
@@ -1216,15 +1339,15 @@ export default function SettingsModal(props: SettingsModalProps) {
 
             <Show when={tab() === "notifications"}>
               <section class="space-y-4">
-                <p class="section-label">Alert Notifications</p>
-                <Switch label="Enable notifications" checked={settings().notify_enabled} onChange={(value) => patch({ notify_enabled: value })} />
+                <p class="settings-heading">Alert Notifications</p>
+                <Switch label="Enable notifications" description="The master switch. Off silences every alert below." checked={settings().notify_enabled} onChange={(value) => patch({ notify_enabled: value })} />
                 <div class="grid gap-2 sm:grid-cols-2">
                   <For each={NOTIFY_TOGGLES}>
-                    {([key, label]) => <Switch label={label} checked={Boolean(settings()[key])} disabled={!settings().notify_enabled} onChange={(value) => patch({ [key]: value } as Partial<ConfigView>)} />}
+                    {([key, label, description]) => <Switch label={label} description={description} checked={Boolean(settings()[key])} disabled={!settings().notify_enabled} onChange={(value) => patch({ [key]: value } as Partial<ConfigView>)} />}
                   </For>
                 </div>
                 <div class="space-y-3 border-t border-line/70 pt-5">
-                  <p class="section-label">Audio Cues</p>
+                  <p class="settings-heading">Audio Cues</p>
                   <div class="grid gap-2 sm:grid-cols-2">
                     <Switch
                       label="Play sound cues"
@@ -1255,7 +1378,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                   </label>
                   <div class="space-y-2 border-t border-line/70 pt-4">
                     <div>
-                      <p class="section-label">Sound Profile</p>
+                      <p class="settings-heading">Sound Profile</p>
                       <p class="mt-0.5 text-xs text-muted">
                         Select the acoustic personality and synthesizer contour for all notification sound cues.
                       </p>
@@ -1325,7 +1448,7 @@ export default function SettingsModal(props: SettingsModalProps) {
 
                 <section class="space-y-3">
                   <div>
-                    <p class="section-label">Color Themes & Presets</p>
+                    <p class="settings-heading">Color Themes & Presets</p>
                     <p class="mt-0.5 text-xs text-muted">
                       Select a theme palette for the application, terminal panes, and interactive chrome.
                     </p>
@@ -1392,7 +1515,7 @@ export default function SettingsModal(props: SettingsModalProps) {
 
                 <section class="space-y-3 border-t border-line/70 pt-5">
                   <div>
-                    <p class="section-label">Brand & Accent Color</p>
+                    <p class="settings-heading">Brand & Accent Color</p>
                     <p class="mt-0.5 text-xs text-muted">
                       Customizes the primary highlight color used for badges, buttons, active focus rings, and terminal cursors.
                     </p>
@@ -1443,7 +1566,7 @@ export default function SettingsModal(props: SettingsModalProps) {
 
                 <section class="space-y-4 border-t border-line/70 pt-5">
                   <div>
-                    <p class="section-label">Terminal Pane Appearance</p>
+                    <p class="settings-heading">Terminal Pane Appearance</p>
                     <p class="mt-0.5 text-xs text-muted">
                       Optionally tint agent terminal backgrounds using the theme accent, and configure font styling.
                     </p>
@@ -1489,7 +1612,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                         <span class="flex items-center justify-between text-xs text-muted">
                           <span>Tint Intensity</span>
                           <span
-                            class={`font-mono ${terminalApp().tintEnabled ? "text-foreground" : "text-muted/50"}`}
+                            class={`font-mono ${terminalApp().tintEnabled ? "text-foreground" : "text-muted"}`}
                           >
                             {Math.round(terminalApp().tintOpacity * 100)}%
                           </span>
@@ -1550,7 +1673,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 </section>
 
                 <section class="space-y-3 border-t border-line/70 pt-5">
-                  <p class="section-label">Sidebar & Layout</p>
+                  <p class="settings-heading">Sidebar & Layout</p>
                   <Select
                     label="Order projects"
                     value={settings().sort_mode ?? (settings().sort_repos_by_activity ? "activity" : "default")}
@@ -1589,7 +1712,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 <section class="space-y-4">
                   <div class="flex items-start justify-between gap-3">
                     <div>
-                      <p class="section-label">Remote bridge</p>
+                      <p class="settings-heading">Remote bridge</p>
                       <p class="mt-0.5 text-xs text-muted">
                         Connect the Repomon companion app over a private WebSocket address, such as your Tailscale network.
                       </p>
@@ -1654,7 +1777,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 <section class="space-y-3 border-t border-line/70 pt-5">
                   <div class="flex items-center justify-between gap-3">
                     <div>
-                      <p class="section-label">Paired devices</p>
+                      <p class="settings-heading">Paired devices</p>
                       <p class="mt-0.5 text-xs text-muted">
                         Review companion devices that can access this bridge and revoke them individually.
                       </p>
@@ -1720,7 +1843,7 @@ export default function SettingsModal(props: SettingsModalProps) {
 
             <Show when={tab() === "keyboard"}>
               <section class="space-y-3">
-                <p class="section-label">Keyboard Shortcuts</p>
+                <p class="settings-heading">Keyboard Shortcuts</p>
                 <KeyboardHelp />
               </section>
             </Show>
@@ -1771,7 +1894,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                     <input
                       type="text"
                       placeholder="Search 26 geometric icons…"
-                      class="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted/60"
+                      class="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
                       value={iconFilter()}
                       onInput={(e) => setIconFilter(e.currentTarget.value)}
                     />

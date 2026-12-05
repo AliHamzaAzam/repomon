@@ -101,7 +101,7 @@ describe("spawn dialog keyboard operation", () => {
 
   it("selects a runtime directly by the digit printed on its tile", async () => {
     const { radios } = await openDialog();
-    expect(screen.getByText("Arrows move, 1 to 8 picks a runtime, Enter spawns.")).toBeInTheDocument();
+    expect(screen.getByText("Arrows move, 1 to 8 picks an agent, Enter spawns.")).toBeInTheDocument();
     fireEvent.keyDown(radios[0], { key: "3" });
     expect(document.activeElement).toBe(radios[2]);
     expect(radios[2]).toHaveAttribute("aria-checked", "true");
@@ -142,7 +142,7 @@ describe("spawn dialog keyboard operation", () => {
   it("keeps Tab inside the dialog at both ends", async () => {
     await openDialog();
     const close = screen.getByRole("button", { name: "Close Spawn agent" });
-    const spawn = screen.getByRole("button", { name: "Spawn Agent" });
+    const spawn = screen.getByRole("button", { name: "Spawn agent" });
     spawn.focus();
     fireEvent.keyDown(window, { key: "Tab" });
     expect(document.activeElement).toBe(close);
@@ -217,11 +217,11 @@ describe("spawn dialog selection follows focus", () => {
 
   /// The operator's screenshot had the check on claude-code and the button about to spawn hermes.
   /// Mark hermes and the button must agree with it.
-  it("spawns the marked runtime from the Spawn Agent button too", async () => {
+  it("spawns the marked runtime from the Spawn agent button too", async () => {
     const { radios } = await openDialog();
     fireEvent.keyDown(radios[0], { key: "4" });
     expect(radios[3]).toHaveAttribute("data-selected", "");
-    fireEvent.click(screen.getByRole("button", { name: "Spawn Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "Spawn agent" }));
     await waitFor(() => expect(state.spawnCalls).toHaveLength(1));
     expect(state.spawnCalls[0]).toMatchObject({ agent: "hermes" });
   });
@@ -236,7 +236,7 @@ describe("spawn dialog selection follows focus", () => {
     // The exception to selection-follows-focus, and it costs no mark anywhere: the dialog holds
     // no selection while the caret is somewhere Enter cannot spawn, and says so with the button.
     expect(container.querySelectorAll("[data-selected]")).toHaveLength(0);
-    expect(screen.getByRole("button", { name: "Spawn Agent" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Spawn agent" })).toBeDisabled();
     fireEvent.keyDown(radios[6], { key: "Enter" });
     expect(state.spawnCalls).toEqual([]);
 

@@ -17,6 +17,7 @@ import { daemonCall, subscribeDaemon, type DaemonEvent } from "../ipc/rpc";
 import {
   createRetentionState,
   expectGone,
+  isUnconfirmed,
   laneKey,
   retainLanes,
   retainTerminals,
@@ -59,6 +60,9 @@ export interface FleetSnapshot {
   /// ledger): the store then keeps the figure it has. Null says the ledger has no figure.
   costToday?: number | null;
 }
+
+/// Waits between attempts to subscribe to daemon events after a refusal. The last one repeats.
+const SUBSCRIBE_RETRY_MS = [1000, 3000, 10_000];
 
 export interface FleetSource {
   /// `scope` is advice: a source that always returns everything is correct, only wasteful.
@@ -568,6 +572,14 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   const [loading, setLoading] = createSignal(false);
   const [synced, setSynced] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  // When the fleet on screen was last confirmed by the daemon, and how many loads in a row have
+  // failed since. Together they let the shell say "showing the fleet as of 14:32" instead of
+  // presenting an old snapshot as live.
+  const [lastSyncedAt, setLastSyncedAt] = createSignal<number | null>(null);
+  const [loadFailures, setLoadFailures] = createSignal(0);
+  // One line for the shell to show when the selected lane stopped being reported and its hold
+  // ran out. The selection goes Home, never to another lane, and this says why.
+  const [laneNotice, setLaneNotice] = createSignal<string | null>(null);
 
   let active = false;
   let stopPolling: (() => void) | undefined;
@@ -695,6 +707,8 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       const now = Date.now();
       // Hold what one snapshot merely failed to mention. Everything below, the selection
       // fallback included, works from the merged list so a brief gap moves nothing.
+      const firstSync = !synced();
+      const selectedBefore = unwrap(laneStore).find((lane) => lane.id === selectedLaneId());
       const lanes = retainLanes(unwrap(laneStore), snapshot.lanes, retention, now);
       if (snapshot.repos !== null) setRepoStore(reconcile(snapshot.repos, { key: "id" }));
       setLaneStore(reconcile(withSessionKeys(lanes), { key: "id" }));
@@ -715,6 +729,8 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       }
       setSynced(true);
       setError(null);
+      setLastSyncedAt(now);
+      setLoadFailures(0);
       failedLoads = 0;
       retryNotBefore = 0;
       const current = selectedLaneId();
@@ -722,15 +738,29 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       // in was just hidden.
       const selectable = lanes.filter((lane) => !lane.repo.hidden);
       if (!homeSelected() && (current === null || !selectable.some((lane) => lane.id === current))) {
-        // The repomind home is selectable (the pinned row selects it) but never the default:
-        // landing there on first sync would leave every repo group unhighlighted.
-        const ordinary = selectable.filter((lane) => !isControllerLane(lane));
-        setSelectedLaneIdRaw(sortByPriority(ordinary)[0]?.id ?? null);
+        if (firstSync) {
+          // The repomind home is selectable (the pinned row selects it) but never the default:
+          // landing there on first sync would leave every repo group unhighlighted.
+          const ordinary = selectable.filter((lane) => !isControllerLane(lane));
+          setSelectedLaneIdRaw(sortByPriority(ordinary)[0]?.id ?? null);
+        } else if (current !== null) {
+          // The lane in view is gone. Moving the operator into some other lane, possibly in
+          // another repository, reads as the app losing their place, so the only fallback after
+          // the first sync is Home. A lane that was being held (the daemon stopped reporting it
+          // and the hold ran out) gets one line saying so; a removal the operator asked for
+          // needs no explanation.
+          if (selectedBefore && isUnconfirmed(selectedBefore)) {
+            const name = selectedBefore.worktree.branch ?? selectedBefore.worktree.name;
+            setLaneNotice(`${selectedBefore.repo.label ?? selectedBefore.repo.name} / ${name} is no longer reported by the daemon.`);
+          }
+          selectHome();
+        }
       }
     } catch (cause) {
       if (active && token === loadToken) {
         setError(cause instanceof Error ? cause.message : String(cause));
         failedLoads += 1;
+        setLoadFailures(failedLoads);
         retryNotBefore = Date.now() + LOAD_BACKOFF_MS[Math.min(failedLoads, LOAD_BACKOFF_MS.length) - 1];
         // Whatever a failed full load was meant to pick up is still outstanding.
         if (scope === "full") slowDirty = true;
@@ -777,6 +807,7 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   }
 
   let subscriptionReady: Promise<void> = Promise.resolve();
+  let subscribeRetry: ReturnType<typeof setTimeout> | undefined;
   type UsageWait = {
     requestId?: number;
     early: Map<number, UsageRefreshed>;
@@ -889,13 +920,29 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     void refresh();
     // Heartbeat poll at 1.2s cadence to ensure fast UI updates without excessive overhead.
     stopPolling = startVisibilityPolling(autoRefresh, 1200);
-    subscriptionReady = source
+    subscriptionReady = subscribe(token);
+  }
+
+  /// Listen for daemon events, trying again for as long as the store runs. A subscription the
+  /// host refused once (its daemon connection was still coming up) used to be dropped for good,
+  /// which left the store on its heartbeat poll alone until the next reconnect.
+  function subscribe(token: number, attempt = 0): Promise<void> {
+    return source
       .subscribe(usageEvent)
       .then((stop) => {
-        if (active && token === loadToken) unsubscribe = stop;
-        else stop();
+        if (!active || token !== loadToken) return stop();
+        unsubscribe = stop;
+        // Whatever was announced while nobody was listening was missed: read it instead.
+        if (attempt > 0) void resync();
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!active || token !== loadToken) return;
+        const delay = SUBSCRIBE_RETRY_MS[Math.min(attempt, SUBSCRIBE_RETRY_MS.length - 1)];
+        subscribeRetry = setTimeout(() => {
+          subscribeRetry = undefined;
+          if (active && token === loadToken) subscriptionReady = subscribe(token, attempt + 1);
+        }, delay);
+      });
   }
 
   function stop() {
@@ -913,6 +960,8 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     if (usageWait) settleUsage(usageWait, undefined);
     stopPolling?.();
     stopPolling = undefined;
+    if (subscribeRetry !== undefined) clearTimeout(subscribeRetry);
+    subscribeRetry = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
   }
@@ -958,6 +1007,10 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     loading,
     synced,
     error,
+    lastSyncedAt,
+    loadFailures,
+    laneNotice,
+    dismissLaneNotice: () => setLaneNotice(null),
     sortMode,
     tabSortMode,
     dismissError: () => setError(null),

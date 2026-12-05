@@ -1,16 +1,40 @@
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use repomon_core::Config;
-use repomon_core::client::DaemonClient;
+use repomon_core::client::{CallFailure, DaemonClient};
 use repomon_core::launch::DaemonLaunchError;
+use repomon_core::transport::Endpoint;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::AppState;
 
 pub const CONNECTION_EVENT: &str = "connection-state";
+
+/// How often a healthy daemon is asked for its status.
+const PROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Status probes in a row that may go unanswered before a daemon that still holds its
+/// connection is reported as unreachable. Each one already waited out the client's call ceiling.
+const SLOW_PROBE_LIMIT: u32 = 3;
+
+/// Shown beside the connected state while probes go unanswered.
+const SLOW_MESSAGE: &str = "The daemon is slow to answer; still connected.";
+
+/// Delay between attempts while the daemon is unreachable: doubles from the first to the second.
+const RETRY_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(5);
+
+/// An unchanged snapshot is still sent this often. The webview reads the current state and
+/// registers its listener as two separate calls, so a change landing between them is only
+/// repaired by a later event.
+const UNCHANGED_EMIT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// When a snapshot last went to the webview.
+static LAST_EMIT: Mutex<Option<Instant>> = Mutex::new(None);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -37,6 +61,10 @@ pub struct ConnectionSnapshot {
     /// The daemon log to offer behind "Show log", when this failure has one.
     pub log_path: Option<String>,
     pub daemon: Option<DaemonStatus>,
+    /// Which daemon connection this is: 0 before the first, then one more for every reconnect.
+    /// Everything the daemon keeps per connection (subscriptions, watches, viewport claims)
+    /// started over when this changed. Filled in by [`publish`].
+    pub epoch: u64,
 }
 
 impl ConnectionSnapshot {
@@ -50,6 +78,18 @@ impl ConnectionSnapshot {
 
     pub fn connected(endpoint: impl Into<String>, daemon: DaemonStatus) -> Self {
         Self::new("connected", endpoint, None, Some(daemon))
+    }
+
+    /// Connected, with the last status the daemon gave, while it is not answering probes. The
+    /// phase stays `connected` on purpose: the frontend stops and later restarts every store on
+    /// a phase change, which is the last thing a daemon short of CPU needs.
+    pub fn slow(endpoint: impl Into<String>, last_known: DaemonStatus) -> Self {
+        Self::new(
+            "connected",
+            endpoint,
+            Some(SLOW_MESSAGE.into()),
+            Some(last_known),
+        )
     }
 
     pub fn retrying(endpoint: impl Into<String>, message: impl Into<String>) -> Self {
@@ -85,8 +125,76 @@ impl ConnectionSnapshot {
             hint: None,
             log_path: None,
             daemon,
+            epoch: 0,
         }
     }
+}
+
+/// What a failed status probe says about the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeFailure {
+    /// The request went out and no answer came back in time: busy or wedged, but there.
+    Slow,
+    /// The connection is broken or the answer was unusable.
+    Gone,
+}
+
+fn classify_probe_failure(error: &anyhow::Error) -> ProbeFailure {
+    match error.downcast_ref::<CallFailure>() {
+        Some(CallFailure::TimedOut { .. }) => ProbeFailure::Slow,
+        _ => ProbeFailure::Gone,
+    }
+}
+
+/// What to tell the webview after a failed probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// Keep the connected state. One slow answer must not tear the whole interface down.
+    StillConnected,
+    /// Report `retrying` and see whether a daemon needs starting.
+    Unreachable,
+}
+
+/// `failures` counts consecutive failed probes, this one included.
+fn judge_failed_probe(kind: ProbeFailure, failures: u32) -> Verdict {
+    match kind {
+        ProbeFailure::Slow if failures < SLOW_PROBE_LIMIT => Verdict::StillConnected,
+        _ => Verdict::Unreachable,
+    }
+}
+
+fn next_backoff(current: Duration) -> Duration {
+    (current * 2).clamp(RETRY_BACKOFF_MIN, RETRY_BACKOFF_MAX)
+}
+
+/// Whether two snapshots look the same on screen. Uptime is shown to the minute, so a poll that
+/// only moved it by seconds changed nothing the webview would draw.
+fn same_for_display(a: &ConnectionSnapshot, b: &ConnectionSnapshot) -> bool {
+    let shown = |snapshot: &ConnectionSnapshot| {
+        let mut shown = snapshot.clone();
+        if let Some(daemon) = shown.daemon.as_mut() {
+            daemon.uptime_secs /= 60;
+        }
+        shown
+    };
+    shown(a) == shown(b)
+}
+
+/// Decides whether this snapshot goes to the webview, and records it when it does.
+fn should_emit(changed: bool, last_emit: &mut Option<Instant>, now: Instant) -> bool {
+    let due = last_emit.is_none_or(|at| now.duration_since(at) >= UNCHANGED_EMIT_INTERVAL);
+    if changed || due {
+        *last_emit = Some(now);
+    }
+    changed || due
+}
+
+/// Is anything accepting connections at the daemon's endpoint? The stream is dropped at once,
+/// which closes it; unlike a `DaemonClient`, a bare stream leaves nothing running behind it.
+async fn endpoint_is_listening(socket: &Path) -> bool {
+    repomon_core::transport::connect(&Endpoint::from_path(socket))
+        .await
+        .is_ok()
 }
 
 pub async fn fetch_daemon_status(client: &DaemonClient) -> Result<DaemonStatus> {
@@ -143,12 +251,23 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
     let state = app.state::<AppState>();
     let _ = state.client.set(client);
 
+    let socket = socket_override
+        .clone()
+        .unwrap_or_else(|| repomon_core::config::socket_path(&config));
+    let mut failures: u32 = 0;
+    let mut last_status: Option<DaemonStatus> = None;
+    let mut backoff = RETRY_BACKOFF_MIN;
+
     loop {
         if app
             .state::<AppState>()
             .manual_stop
             .load(std::sync::atomic::Ordering::SeqCst)
         {
+            // Whatever starts next is a different daemon: forget what the old one last said.
+            failures = 0;
+            last_status = None;
+            backoff = RETRY_BACKOFF_MIN;
             publish(
                 &app,
                 ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
@@ -167,6 +286,9 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
 
         match fetch_daemon_status(&client).await {
             Ok(status) => {
+                failures = 0;
+                backoff = RETRY_BACKOFF_MIN;
+                last_status = Some(status.clone());
                 if !app
                     .state::<AppState>()
                     .manual_stop
@@ -174,7 +296,7 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
                 {
                     publish(&app, ConnectionSnapshot::connected(&endpoint, status)).await;
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(PROBE_INTERVAL).await;
             }
             Err(error) => {
                 if app
@@ -191,33 +313,69 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
                     continue;
                 }
 
+                failures = failures.saturating_add(1);
+                if judge_failed_probe(classify_probe_failure(&error), failures)
+                    == Verdict::StillConnected
+                {
+                    // Slow is not gone. Say so beside the connected state and ask again; no
+                    // launch attempt, and no phase change for the frontend to react to.
+                    if let Some(status) = last_status.clone() {
+                        publish(&app, ConnectionSnapshot::slow(&endpoint, status)).await;
+                    }
+                    tokio::time::sleep(PROBE_INTERVAL).await;
+                    continue;
+                }
+
                 publish(
                     &app,
                     ConnectionSnapshot::retrying(&endpoint, error.to_string()),
                 )
                 .await;
 
-                // The shared client reconnects on its next call; prefer a relaunch failure over the
-                // less specific socket error.
-                if let Err(launch_error) =
-                    repomon_core::launch::ensure_daemon(&config, socket_override.clone()).await
-                {
-                    publish(
-                        &app,
-                        ConnectionSnapshot::retrying_from_launch(&endpoint, &launch_error),
-                    )
-                    .await;
+                // Only try to start a daemon when none is listening. The shared client
+                // reconnects by itself on its next call, so a client handed back here is spare:
+                // close it, or its connection and keepalive outlive this loop iteration for as
+                // long as the daemon runs.
+                if !endpoint_is_listening(&socket).await {
+                    match repomon_core::launch::ensure_daemon(&config, socket_override.clone())
+                        .await
+                    {
+                        Ok(spare) => spare.shutdown(),
+                        // Prefer a relaunch failure over the less specific socket error.
+                        Err(launch_error) => {
+                            publish(
+                                &app,
+                                ConnectionSnapshot::retrying_from_launch(&endpoint, &launch_error),
+                            )
+                            .await;
+                        }
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(backoff).await;
+                backoff = next_backoff(backoff);
             }
         }
     }
 }
 
-pub async fn publish(app: &AppHandle, snapshot: ConnectionSnapshot) {
+/// Records `snapshot` as the current state and tells the webview when it has something new to
+/// draw. The poll runs every two seconds; most of the time nothing changed.
+pub async fn publish(app: &AppHandle, mut snapshot: ConnectionSnapshot) {
     let state = app.state::<AppState>();
-    *state.connection.write().unwrap() = snapshot.clone();
-    let _ = app.emit(CONNECTION_EVENT, snapshot);
+    snapshot.epoch = state.client.get().map_or(0, DaemonClient::connection_epoch);
+    // Stored and sent under one lock, so two publishers cannot store in one order and reach the
+    // webview in the other. With no periodic re-send, the last event has to be the true one.
+    let mut current = state.connection.write().unwrap();
+    let changed = !same_for_display(&current, &snapshot);
+    *current = snapshot.clone();
+    let emit = should_emit(
+        changed,
+        &mut LAST_EMIT.lock().unwrap_or_else(|e| e.into_inner()),
+        Instant::now(),
+    );
+    if emit {
+        let _ = app.emit(CONNECTION_EVENT, snapshot);
+    }
 }
 
 #[cfg(test)]
@@ -237,9 +395,162 @@ mod tests {
     use super::fetch_daemon_status;
     use std::path::PathBuf;
 
+    use std::time::{Duration, Instant};
+
+    use repomon_core::client::CallFailure;
     use repomon_core::launch::DaemonLaunchError;
 
-    use super::{ConnectionSnapshot, DaemonStatus};
+    use super::{
+        ConnectionSnapshot, DaemonStatus, ProbeFailure, RETRY_BACKOFF_MAX, RETRY_BACKOFF_MIN,
+        SLOW_PROBE_LIMIT, UNCHANGED_EMIT_INTERVAL, Verdict, classify_probe_failure,
+        judge_failed_probe, next_backoff, same_for_display, should_emit,
+    };
+
+    fn status(uptime_secs: u64) -> DaemonStatus {
+        DaemonStatus {
+            uptime_secs,
+            repos: 4,
+            lanes: 7,
+            db_size_bytes: 8192,
+            version: "0.5.0".into(),
+            protocol_revision: Some(2),
+            capabilities: vec!["terminal.checkpoint.v1".into()],
+        }
+    }
+
+    #[test]
+    fn only_an_unanswered_request_counts_as_slow() {
+        let timed_out: anyhow::Error = CallFailure::TimedOut {
+            method: "daemon.status".into(),
+        }
+        .into();
+        assert_eq!(classify_probe_failure(&timed_out), ProbeFailure::Slow);
+        // The type survives the context a caller may wrap around it.
+        assert_eq!(
+            classify_probe_failure(&timed_out.context("probing the daemon")),
+            ProbeFailure::Slow
+        );
+
+        let closed: anyhow::Error = CallFailure::Disconnected.into();
+        assert_eq!(classify_probe_failure(&closed), ProbeFailure::Gone);
+        let refused =
+            anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("reconnecting to daemon at /tmp/repomon.sock");
+        assert_eq!(classify_probe_failure(&refused), ProbeFailure::Gone);
+        // A message that merely says "timed out" is not the typed timeout.
+        let lookalike = anyhow::anyhow!("request 'daemon.status' timed out");
+        assert_eq!(classify_probe_failure(&lookalike), ProbeFailure::Gone);
+    }
+
+    #[test]
+    fn a_slow_daemon_stays_connected_until_the_limit_and_a_broken_one_never_does() {
+        assert_eq!(SLOW_PROBE_LIMIT, 3);
+        assert_eq!(
+            judge_failed_probe(ProbeFailure::Slow, 1),
+            Verdict::StillConnected
+        );
+        assert_eq!(
+            judge_failed_probe(ProbeFailure::Slow, 2),
+            Verdict::StillConnected
+        );
+        assert_eq!(
+            judge_failed_probe(ProbeFailure::Slow, 3),
+            Verdict::Unreachable
+        );
+        assert_eq!(
+            judge_failed_probe(ProbeFailure::Slow, 40),
+            Verdict::Unreachable
+        );
+        assert_eq!(
+            judge_failed_probe(ProbeFailure::Gone, 1),
+            Verdict::Unreachable
+        );
+    }
+
+    #[test]
+    fn a_slow_snapshot_keeps_the_connected_phase_and_the_last_status() {
+        let slow = ConnectionSnapshot::slow("/tmp/repomon-test.sock", status(75));
+        assert_eq!(slow.phase, "connected");
+        assert_eq!(slow.daemon, Some(status(75)));
+        assert!(
+            slow.message
+                .as_deref()
+                .is_some_and(|m| m.contains("still connected"))
+        );
+        // It differs from the healthy snapshot, so the webview is told once when it starts
+        // and once when it clears.
+        let healthy = ConnectionSnapshot::connected("/tmp/repomon-test.sock", status(75));
+        assert!(!same_for_display(&healthy, &slow));
+    }
+
+    #[test]
+    fn retry_backoff_doubles_to_its_ceiling() {
+        let mut delay = RETRY_BACKOFF_MIN;
+        let mut seen = vec![delay];
+        for _ in 0..8 {
+            delay = next_backoff(delay);
+            seen.push(delay);
+        }
+        assert_eq!(
+            &seen[..6],
+            &[250, 500, 1000, 2000, 4000, 5000].map(Duration::from_millis)
+        );
+        assert!(seen.iter().all(|d| *d <= RETRY_BACKOFF_MAX));
+        assert_eq!(*seen.last().unwrap(), RETRY_BACKOFF_MAX);
+    }
+
+    #[test]
+    fn uptime_only_counts_as_a_change_when_the_displayed_minute_moves() {
+        let endpoint = "/tmp/repomon-test.sock";
+        let at = |uptime| ConnectionSnapshot::connected(endpoint, status(uptime));
+        assert!(same_for_display(&at(61), &at(63)));
+        assert!(same_for_display(&at(61), &at(119)));
+        assert!(!same_for_display(&at(119), &at(120)));
+
+        // Everything else is a change: counts, phase, message, and a reconnect.
+        let mut more_lanes = at(61);
+        more_lanes.daemon.as_mut().unwrap().lanes = 8;
+        assert!(!same_for_display(&at(61), &more_lanes));
+        assert!(!same_for_display(
+            &at(61),
+            &ConnectionSnapshot::retrying(endpoint, "socket closed")
+        ));
+        let mut reconnected = at(61);
+        reconnected.epoch = 2;
+        assert!(!same_for_display(&at(61), &reconnected));
+        let stopped = ConnectionSnapshot::stopped(endpoint, "Daemon is stopped");
+        assert!(same_for_display(&stopped, &stopped.clone()));
+    }
+
+    #[test]
+    fn unchanged_snapshots_are_sent_once_and_then_only_as_a_slow_heartbeat() {
+        let start = Instant::now();
+        let mut last = None;
+        // The first snapshot always goes out.
+        assert!(should_emit(false, &mut last, start));
+        // The two-second poll with nothing new stays quiet.
+        for seconds in [2, 4, 28] {
+            assert!(!should_emit(
+                false,
+                &mut last,
+                start + Duration::from_secs(seconds)
+            ));
+        }
+        // A change goes out at once and restarts the heartbeat clock.
+        let changed_at = start + Duration::from_secs(29);
+        assert!(should_emit(true, &mut last, changed_at));
+        assert!(!should_emit(
+            false,
+            &mut last,
+            changed_at + UNCHANGED_EMIT_INTERVAL - Duration::from_secs(1)
+        ));
+        // The heartbeat repairs a webview that missed an event.
+        assert!(should_emit(
+            false,
+            &mut last,
+            changed_at + UNCHANGED_EMIT_INTERVAL
+        ));
+    }
 
     #[test]
     fn snapshots_keep_phase_endpoint_and_status_together() {
@@ -258,6 +569,12 @@ mod tests {
         assert_eq!(connecting.phase, "connecting");
         assert_eq!(connecting.endpoint, endpoint);
         assert!(connecting.daemon.is_none());
+        // No connection yet; `publish` fills in the client's epoch once there is one.
+        assert_eq!(connecting.epoch, 0);
+        assert_eq!(
+            serde_json::to_value(&connecting).unwrap()["epoch"],
+            serde_json::json!(0)
+        );
 
         let connected = ConnectionSnapshot::connected(endpoint, status.clone());
         assert_eq!(connected.phase, "connected");

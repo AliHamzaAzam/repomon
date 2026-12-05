@@ -1,14 +1,14 @@
 //! Reaps managed windows whose lane or working directory no longer matches registration, and
 //! detects loss of the backend session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use repomon_core::agent::backend::OwnerState;
 use repomon_core::agent::tmux::TmuxRuntime;
-use repomon_core::model::LaneId;
+use repomon_core::model::{LaneId, RepoId};
 use repomon_core::notify::send_native;
 
 use crate::Ctx;
@@ -18,20 +18,38 @@ use crate::Ctx;
 /// the slow cadence after that catches runtime churn without racing freshly-spawned windows.
 const TICK: Duration = Duration::from_secs(60);
 
-/// A managed tmux window as the reaper sees it: name, canonical pane cwd, and whether its agent
-/// is currently active (pane produced output within [`RUNNING_GRACE`]).
+/// A managed tmux window as the reaper sees it: name, pane cwd in comparable form, and whether
+/// its agent is currently active (pane produced output within [`RUNNING_GRACE`]).
 struct Win {
     name: String,
-    cwd: PathBuf,
+    /// `None` when the cwd could not be resolved this sweep. That is not evidence of anything.
+    cwd: Option<PathBuf>,
     active: bool,
 }
 
 /// Allow output silence long enough to protect brief pauses in a running agent.
 const RUNNING_GRACE: Duration = Duration::from_secs(300);
 
-/// Identify inactive managed windows missing a lane or matching worktree; this is only a candidate
-/// set, and the caller must require consecutive sightings before destructive teardown.
-fn orphan_lane_windows(windows: &[Win], lane_paths: &HashMap<LaneId, PathBuf>) -> Vec<String> {
+/// What one sweep knows about a lane that some window may claim to belong to. A lane with no
+/// entry at all is known to be gone: it left the store, or its repository listed without it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LaneFact {
+    /// Listed this sweep, with its worktree in the same comparable form as a window's cwd.
+    At(PathBuf),
+    /// Listed, but its worktree path could not be resolved right now.
+    Unresolved,
+    /// On record, but its repository did not list this sweep, so whether the lane still exists
+    /// is not known.
+    Unlisted,
+}
+
+/// Identify inactive managed windows whose lane is known to be gone, or known to live somewhere
+/// other than where the window sits. Anything this sweep could not establish is left alone:
+/// killing a window ends an agent's session, and an unanswered question is not a reason to.
+///
+/// This is only a candidate set, and the caller must require consecutive sightings before
+/// destructive teardown.
+fn orphan_lane_windows(windows: &[Win], lanes: &HashMap<LaneId, LaneFact>) -> Vec<String> {
     windows
         .iter()
         .filter_map(|w| {
@@ -39,17 +57,51 @@ fn orphan_lane_windows(windows: &[Win], lane_paths: &HashMap<LaneId, PathBuf>) -
                 return None; // a running agent is spared regardless of orphan status
             }
             let id = TmuxRuntime::lane_id_of(&w.name)?;
-            match lane_paths.get(&id) {
-                None => Some(w.name.clone()),
-                Some(path) if path != &w.cwd => Some(w.name.clone()),
+            match (lanes.get(&id), &w.cwd) {
+                (None, _) => Some(w.name.clone()),
+                (Some(LaneFact::At(path)), Some(cwd)) if path != cwd => Some(w.name.clone()),
                 _ => None,
             }
         })
         .collect()
 }
 
-fn canonical(p: &Path) -> PathBuf {
-    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+/// The one form both sides of the comparison are put in. `None` when the path cannot be resolved
+/// right now. Falling back to the path as written made a failure on one side alone read as "the
+/// window is somewhere else": the two spellings differ whenever a symlink is involved, and
+/// always on Windows, where git writes `C:/x` and the resolved form is `\\?\C:\x`.
+fn comparable(path: &Path) -> Option<PathBuf> {
+    path.canonicalize().ok()
+}
+
+/// Sort every lane a window might name into what this sweep knows about it.
+///
+/// `listed` is the fleet listing: the lanes of every repository whose worktrees were enumerated.
+/// `recorded` is every lane the store has, and `registered` every repository it has. A recorded
+/// lane missing from the listing is gone only if its repository did list; otherwise the listing
+/// failed for that repository and its lanes are unknown, not deleted.
+fn lane_facts(
+    listed: &[(LaneId, RepoId, Option<PathBuf>)],
+    recorded: &[(LaneId, RepoId)],
+    registered: &HashSet<RepoId>,
+) -> HashMap<LaneId, LaneFact> {
+    let mut facts: HashMap<LaneId, LaneFact> = listed
+        .iter()
+        .map(|(id, _, path)| {
+            let fact = match path {
+                Some(path) => LaneFact::At(path.clone()),
+                None => LaneFact::Unresolved,
+            };
+            (*id, fact)
+        })
+        .collect();
+    let listed_repos: HashSet<RepoId> = listed.iter().map(|(_, repo, _)| *repo).collect();
+    for (id, repo) in recorded {
+        if !facts.contains_key(id) && registered.contains(repo) && !listed_repos.contains(repo) {
+            facts.insert(*id, LaneFact::Unlisted);
+        }
+    }
+    facts
 }
 
 /// Require consecutive orphan observations so a single bad probe cannot kill a live window.
@@ -148,39 +200,61 @@ pub(crate) async fn kill_and_forget(ctx: &Ctx, window: &str) {
     ctx.prompt_cache.lock().await.remove(window);
     *ctx.live_cwds.lock().await = None;
     ctx.cwds_sticky.lock().await.clear();
+    // An empty backend right after a window was closed on purpose is the expected result, not a
+    // lost session. The next sweep that sees a window arms the alert again.
+    *ctx.saw_managed_windows.lock().await = false;
+    *ctx.session_loss_confirm.lock().await = 0;
     ctx.invalidate_overlay().await;
 }
 
 /// Confirms orphan candidates, kills their windows, and invalidates liveness caches.
 pub async fn reap_orphan_windows(ctx: &Ctx) {
+    // Any of these failing leaves the sweep without the facts it needs. Skip it: the next one
+    // is a minute away, and a window killed on a failed read does not come back.
     let Ok(lanes) = ctx.lanes.list().await else {
         return;
     };
-    let lane_paths: HashMap<LaneId, PathBuf> = lanes
-        .iter()
-        .map(|l| (l.id, canonical(&l.worktree.path)))
-        .collect();
+    let Ok(recorded) = ctx.store.list_lane_meta().await else {
+        return;
+    };
+    let Ok(repos) = ctx.store.list_repos().await else {
+        return;
+    };
+    let lane_count = lanes.len();
+    let recorded: Vec<(LaneId, RepoId)> = recorded.iter().map(|m| (m.id, m.repo_id)).collect();
+    let registered: HashSet<RepoId> = repos.iter().map(|r| r.id).collect();
 
     let tmux = ctx.backend.clone();
-    let raw = match tokio::task::spawn_blocking(move || tmux.list_windows_with_activity()).await {
-        Ok(Ok(w)) => w,
-        _ => return,
+    // Path resolution touches the disk for every lane and every window, so it shares the
+    // blocking task with the window probe instead of running on a runtime worker.
+    let probed = tokio::task::spawn_blocking(move || {
+        let raw = tmux.list_windows_with_activity().ok()?;
+        let listed: Vec<(LaneId, RepoId, Option<PathBuf>)> = lanes
+            .iter()
+            .map(|l| (l.id, l.repo.id, comparable(&l.worktree.path)))
+            .collect();
+        let now = chrono::Utc::now().timestamp();
+        let windows: Vec<Win> = raw
+            .into_iter()
+            .map(|w| Win {
+                name: w.name,
+                cwd: comparable(&w.cwd),
+                active: now.saturating_sub(w.last_activity) < RUNNING_GRACE.as_secs() as i64,
+            })
+            .collect();
+        Some((listed, windows))
+    })
+    .await;
+    let Ok(Some((listed, windows))) = probed else {
+        return;
     };
-    let now = chrono::Utc::now().timestamp();
-    let windows: Vec<Win> = raw
-        .into_iter()
-        .map(|w| Win {
-            name: w.name,
-            cwd: canonical(&w.cwd),
-            active: now.saturating_sub(w.last_activity) < RUNNING_GRACE.as_secs() as i64,
-        })
-        .collect();
+    let lane_facts = lane_facts(&listed, &recorded, &registered);
 
     // Only treat an empty backend as loss after this daemon has observed managed windows; a fresh
     // unpopulated boot is healthy.
     if windows.is_empty() {
         if *ctx.saw_managed_windows.lock().await {
-            note_possible_session_loss(ctx, lane_paths.len()).await;
+            note_possible_session_loss(ctx, lane_count).await;
         }
         return;
     }
@@ -197,7 +271,7 @@ pub async fn reap_orphan_windows(ctx: &Ctx) {
         .map(|state| state == OwnerState::Owned)
         .unwrap_or(false);
 
-    let orphans = orphan_lane_windows(&windows, &lane_paths);
+    let orphans = orphan_lane_windows(&windows, &lane_facts);
 
     // Update even an empty orphan set so a healthy observation immediately clears prior suspicion.
     let mut confirm = ctx.orphan_confirm.lock().await;
@@ -257,18 +331,23 @@ mod tests {
     fn idle(name: &str, cwd: &str) -> Win {
         Win {
             name: name.to_string(),
-            cwd: p(cwd),
+            cwd: Some(p(cwd)),
             active: false,
         }
+    }
+
+    /// Lanes that listed this sweep, each at a resolved path.
+    fn at(lanes: &[(LaneId, &str)]) -> HashMap<LaneId, LaneFact> {
+        lanes
+            .iter()
+            .map(|(id, path)| (*id, LaneFact::At(p(path))))
+            .collect()
     }
 
     #[test]
     fn flags_renumbered_and_unknown_lane_windows() {
         // Only current lane IDs with matching working directories survive orphan classification.
-        let lane_paths: HashMap<LaneId, PathBuf> =
-            [(1, p("/repo")), (35, p("/aaa")), (42, p("/sxx"))]
-                .into_iter()
-                .collect();
+        let lanes = at(&[(1, "/repo"), (35, "/aaa"), (42, "/sxx")]);
 
         let windows = vec![
             idle("lane-81", "/aaa"),
@@ -281,37 +360,122 @@ mod tests {
         ];
 
         assert_eq!(
-            orphan_lane_windows(&windows, &lane_paths),
+            orphan_lane_windows(&windows, &lanes),
             vec!["lane-81", "lane-81-2", "lane-42"]
         );
     }
 
     #[test]
     fn keeps_everything_when_all_windows_match() {
-        let lane_paths: HashMap<LaneId, PathBuf> =
-            [(1, p("/repo")), (2, p("/other"))].into_iter().collect();
+        let lanes = at(&[(1, "/repo"), (2, "/other")]);
         let windows = vec![
             idle("lane-1", "/repo"),
             idle("lane-1-2", "/repo"),
             idle("lane-2", "/other"),
         ];
-        assert!(orphan_lane_windows(&windows, &lane_paths).is_empty());
+        assert!(orphan_lane_windows(&windows, &lanes).is_empty());
     }
 
     #[test]
     fn spares_orphans_with_a_running_agent() {
         // An orphan whose agent is actively producing output is left alone (the user's
         // "don't reap a running agent" rule); the idle orphan beside it is still reaped.
-        let lane_paths: HashMap<LaneId, PathBuf> = HashMap::new(); // no current lanes -> all orphan
+        let lanes = HashMap::new(); // no current lanes -> all orphan
         let windows = vec![
             Win {
                 name: "lane-2".to_string(),
-                cwd: p("/Users/x/Developer/Work/SAAS"),
+                cwd: Some(p("/Users/x/Developer/Work/SAAS")),
                 active: true,
             },
             idle("lane-13", "/Users/x/Developer/Aven/flick"),
         ];
-        assert_eq!(orphan_lane_windows(&windows, &lane_paths), vec!["lane-13"]);
+        assert_eq!(orphan_lane_windows(&windows, &lanes), vec!["lane-13"]);
+    }
+
+    #[test]
+    fn a_window_whose_cwd_could_not_be_resolved_is_not_an_orphan() {
+        // The pane's directory did not resolve this sweep (a full file table, a network mount
+        // that is slow to answer, tmux returning no path at all). Where the window sits is then
+        // unknown, which is not the same as "somewhere else".
+        let lanes = at(&[(7, "/repo/wt/feat")]);
+        let unknown = Win {
+            name: "lane-7".to_string(),
+            cwd: None,
+            active: false,
+        };
+        assert!(orphan_lane_windows(&[unknown], &lanes).is_empty());
+    }
+
+    #[test]
+    fn a_lane_whose_worktree_could_not_be_resolved_keeps_its_windows() {
+        let lanes: HashMap<LaneId, LaneFact> = [(7, LaneFact::Unresolved)].into_iter().collect();
+        assert!(orphan_lane_windows(&[idle("lane-7", "/repo/wt/feat")], &lanes).is_empty());
+    }
+
+    #[test]
+    fn a_lane_whose_repository_did_not_list_keeps_its_windows() {
+        let lanes: HashMap<LaneId, LaneFact> = [(7, LaneFact::Unlisted)].into_iter().collect();
+        assert!(orphan_lane_windows(&[idle("lane-7", "/anywhere")], &lanes).is_empty());
+    }
+
+    #[test]
+    fn a_resolution_failure_never_compares_a_raw_path_against_a_resolved_one() {
+        // The path as written and the path as resolved differ whenever a symlink is involved,
+        // and always on Windows. A side that fails to resolve yields nothing to compare.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        assert_eq!(comparable(&real), Some(real.canonicalize().unwrap()));
+        assert_eq!(comparable(&dir.path().join("missing")), None);
+        assert_eq!(comparable(Path::new("")), None);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            // Both spellings of one directory compare equal once both are resolved.
+            assert_eq!(comparable(&link), comparable(&real));
+            let lanes: HashMap<LaneId, LaneFact> = [(3, LaneFact::At(comparable(&link).unwrap()))]
+                .into_iter()
+                .collect();
+            let window = Win {
+                name: "lane-3".to_string(),
+                cwd: comparable(&real),
+                active: false,
+            };
+            assert!(orphan_lane_windows(&[window], &lanes).is_empty());
+        }
+    }
+
+    #[test]
+    fn lane_facts_tell_a_deleted_lane_from_a_repository_that_did_not_list() {
+        // Repo 1 listed (lanes 10 and 11). Repo 2 is registered but did not list this sweep.
+        // Lane 12 is on record under repo 1 but absent from its listing: genuinely gone.
+        // Lane 20 is on record under repo 2: unknown. Lane 30's repo is no longer registered.
+        let listed = vec![(10, 1, Some(p("/r1"))), (11, 1, None)];
+        let recorded = vec![(10, 1), (11, 1), (12, 1), (20, 2), (30, 3)];
+        let registered: HashSet<RepoId> = [1, 2].into_iter().collect();
+
+        let facts = lane_facts(&listed, &recorded, &registered);
+
+        assert_eq!(facts.get(&10), Some(&LaneFact::At(p("/r1"))));
+        assert_eq!(facts.get(&11), Some(&LaneFact::Unresolved));
+        assert_eq!(facts.get(&12), None, "its repository listed without it");
+        assert_eq!(facts.get(&20), Some(&LaneFact::Unlisted));
+        assert_eq!(facts.get(&30), None, "its repository was removed");
+
+        let windows = vec![
+            idle("lane-10", "/r1"),
+            idle("lane-11", "/r1/wt"),
+            idle("lane-12", "/r1/old"),
+            idle("lane-20", "/r2"),
+            idle("lane-30", "/r3"),
+            idle("lane-99", "/nowhere"),
+        ];
+        assert_eq!(
+            orphan_lane_windows(&windows, &facts),
+            vec!["lane-12", "lane-30", "lane-99"]
+        );
     }
 
     #[test]
