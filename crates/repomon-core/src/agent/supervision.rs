@@ -1259,6 +1259,7 @@ mod tests {
             ],
             selected: Some(0),
             context: context.iter().map(|s| s.to_string()).collect(),
+            fingerprint: String::new(),
         }
     }
 

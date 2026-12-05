@@ -1006,6 +1006,7 @@ mod tests {
             options: Vec::new(),
             selected: None,
             context: Vec::new(),
+            fingerprint: String::new(),
         });
         let lanes = [test_lane(7, "repomind", Some("main"), vec![busy])];
 

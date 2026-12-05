@@ -53,6 +53,12 @@ pub struct PendingDialog {
     /// Context lines above the question (for boxless or boxed dialogs), capped at [`CONTEXT_MAX_LINES`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<String>,
+    /// A stable short hash of what the dialog asks (see [`PendingDialog::compute_fingerprint`]):
+    /// 32 lowercase hex characters. A client sends it back as `expect_fingerprint` so the daemon
+    /// answers only the dialog the user actually saw. Empty only for a dialog built by hand and
+    /// never sealed; [`detect_dialog`] always fills it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fingerprint: String,
 }
 
 /// One selectable dialog row: its printed number (if any) and its text.
@@ -126,6 +132,60 @@ impl PendingDialog {
     pub fn class(&self) -> PromptClass {
         classify_prompt(&self.summary())
     }
+
+    /// Hash the dialog's classified content: title, question, body, options and context. The
+    /// cursor position is left out on purpose, because moving the selection does not change what
+    /// is being asked. SHA-256 truncated to 128 bits, so an agent that controls part of the text
+    /// cannot cheaply make two different dialogs share a fingerprint. Every field is length
+    /// prefixed, so moving text from one field to another changes the hash.
+    pub fn compute_fingerprint(&self) -> String {
+        use sha2::{Digest, Sha256};
+        fn put(h: &mut Sha256, tag: u8, s: &str) {
+            h.update([tag]);
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        let mut h = Sha256::new();
+        h.update(b"repomon-dialog-v1");
+        match &self.title {
+            Some(t) => put(&mut h, b'T', t),
+            None => h.update([b'N']),
+        }
+        put(&mut h, b'Q', &self.question);
+        h.update((self.body.len() as u64).to_le_bytes());
+        for line in &self.body {
+            put(&mut h, b'B', line);
+        }
+        h.update((self.options.len() as u64).to_le_bytes());
+        for o in &self.options {
+            match o.number {
+                Some(n) => {
+                    h.update([b'#']);
+                    h.update(n.to_le_bytes());
+                }
+                None => h.update([b'-']),
+            }
+            put(&mut h, b'O', &o.text);
+            match &o.description {
+                Some(d) => put(&mut h, b'D', d),
+                None => h.update([b'n']),
+            }
+        }
+        h.update((self.context.len() as u64).to_le_bytes());
+        for line in &self.context {
+            put(&mut h, b'C', line);
+        }
+        h.finalize()[..16]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// Fill [`PendingDialog::fingerprint`] from the current content.
+    pub fn sealed(mut self) -> Self {
+        self.fingerprint = self.compute_fingerprint();
+        self
+    }
 }
 
 /// Parse dialog content, options, and cursor position using boxed-menu and footer-anchored boxless
@@ -135,6 +195,7 @@ pub fn detect_dialog(pane: &str) -> Option<PendingDialog> {
     let cleaned: Vec<String> = stripped.iter().map(|l| content(l).to_string()).collect();
     detect_boxed_dialog(&stripped, &cleaned)
         .or_else(|| detect_antigravity_dialog(&stripped, &cleaned))
+        .map(PendingDialog::sealed)
 }
 
 /// The box-drawing recognizer: a contiguous run of option rows under a question, as Claude Code
@@ -185,6 +246,7 @@ fn detect_boxed_dialog(stripped: &[String], cleaned: &[String]) -> Option<Pendin
                     options: opts,
                     selected,
                     context,
+                    fingerprint: String::new(),
                 });
             }
             // Hermes 0.19's dangerous-command panel has a title, command and numbered choices,
@@ -200,6 +262,7 @@ fn detect_boxed_dialog(stripped: &[String], cleaned: &[String]) -> Option<Pendin
                     options: opts,
                     selected,
                     context,
+                    fingerprint: String::new(),
                 });
             }
             // Recognize trust prompts by their distinctive option and confirmation footer when the
@@ -212,6 +275,7 @@ fn detect_boxed_dialog(stripped: &[String], cleaned: &[String]) -> Option<Pendin
                     options: opts,
                     selected,
                     context: Vec::new(),
+                    fingerprint: String::new(),
                 });
             }
             return None;
@@ -395,6 +459,7 @@ fn detect_antigravity_dialog(stripped: &[String], cleaned: &[String]) -> Option<
         options,
         selected,
         context,
+        fingerprint: String::new(),
     })
 }
 
@@ -1441,6 +1506,7 @@ mod tests {
             ],
             selected: Some(0),
             context: vec![],
+            fingerprint: String::new(),
         };
         assert_eq!(dialog_select_keys(&d, 2), vec!["Down", "Down", "Enter"]);
         assert_eq!(dialog_select_keys(&d, 0), vec!["Enter"]);
@@ -1471,6 +1537,7 @@ mod tests {
             ],
             selected: None,
             context: vec![],
+            fingerprint: String::new(),
         };
         assert_eq!(dialog_select_keys(&d, 1), vec!["2", "Enter"]);
     }
@@ -1816,5 +1883,55 @@ Do you want to proceed?
 ❯ 
 "#;
         assert_eq!(detect_subagent_running(pane), None);
+    }
+
+    #[test]
+    fn fingerprint_is_stable_and_tracks_what_is_asked() {
+        let pane = "╭──────────────────────────────╮\n\
+                    │ Bash command                 │\n\
+                    │                              │\n\
+                    │   ls                         │\n\
+                    │                              │\n\
+                    │ Do you want to proceed?      │\n\
+                    │ ❯ 1. Yes                     │\n\
+                    │   2. No                      │\n\
+                    ╰──────────────────────────────╯";
+        let a = detect_dialog(pane).unwrap();
+        assert_eq!(a.fingerprint.len(), 32);
+        assert!(
+            a.fingerprint
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        assert_eq!(a.fingerprint, a.compute_fingerprint());
+        // The same pane always gives the same fingerprint.
+        assert_eq!(detect_dialog(pane).unwrap().fingerprint, a.fingerprint);
+
+        // Same title and question, different command: a different dialog.
+        let b = detect_dialog(&pane.replace("  ls  ", "  id  ")).unwrap();
+        assert_eq!(a.summary(), b.summary());
+        assert_ne!(a.fingerprint, b.fingerprint);
+
+        // Moving the cursor does not change what is asked.
+        let mut moved = a.clone();
+        moved.selected = Some(1);
+        assert_eq!(moved.compute_fingerprint(), a.fingerprint);
+
+        // Text moved from one field into another changes it.
+        let mut shifted = a.clone();
+        shifted.body.clear();
+        shifted.context.push("ls".into());
+        assert_ne!(shifted.compute_fingerprint(), a.fingerprint);
+    }
+
+    #[test]
+    fn fingerprint_serializes_and_old_payloads_still_parse() {
+        let d = detect_dialog(include_str!("fixtures/claude_permission_prompt.txt")).unwrap();
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["fingerprint"], serde_json::json!(d.fingerprint));
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("fingerprint");
+        let back: PendingDialog = serde_json::from_value(old).unwrap();
+        assert_eq!(back.fingerprint, "");
     }
 }
