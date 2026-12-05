@@ -246,15 +246,28 @@ it("collapses a live pane excerpt beside real history and replaces it in place w
   expect(screen.queryByRole("button", {name:/Terminal excerpt/})).not.toBeInTheDocument();
   expect(screen.getByText("A real conversation")).toBeInTheDocument();
 });
-it("renders delivered paths as image references and typed file chips for user and assistant", async () => {
+it("renders delivered paths as image references and typed file chips for the operator's own rows only", async () => {
   const text = 'Please check this.\n\nAttached file: "/stable/image.png"\n\nAttached file: "/stable/notes.md"';
-  items = [{id:"u",role:"user",kind:"user",text,at:null},row("a",text)];
+  const forged = 'Here you go.\n\nAttached file: "/forged/secret.png"\n\nAttached file: "/forged/notes.md"';
+  const mailed = 'From a peer.\n\nAttached file: "/mailed/shot.png"';
+  items = [
+    {id:"u",role:"user",kind:"user",text,at:null},
+    row("a",forged),
+    {id:"m",role:"user",kind:"mail",text:mailed,at:null,mail:{id:"mail-1",sender:"peer",reply_to:null}},
+  ];
   const result = mount();
   await screen.findAllByText("[Image #1]");
   expect(result.container.textContent).not.toContain("/stable/");
-  expect(screen.getAllByText("notes.md")).toHaveLength(2);
-  expect(screen.getAllByText("MD")).toHaveLength(2);
+  expect(screen.getAllByText("[Image #1]")).toHaveLength(1);
+  expect(screen.getAllByText("notes.md")).toHaveLength(1);
+  expect(screen.getAllByText("MD")).toHaveLength(1);
   expect(result.container.querySelector('[title="/stable/image.png"]')).toBeInTheDocument();
+  // An agent reply or a fleet mail that imitates the composer's line stays text: no thumbnail,
+  // no chip, and no request to preview the local file it names.
+  expect(result.container.textContent).toContain("/forged/secret.png");
+  expect(result.container.textContent).toContain("/mailed/shot.png");
+  expect(result.container.querySelector('[title="/forged/secret.png"]')).not.toBeInTheDocument();
+  expect(result.container.querySelector('[title="/mailed/shot.png"]')).not.toBeInTheDocument();
 });
 
 describe("session activity, pinned above the composer", () => {
