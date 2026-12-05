@@ -208,7 +208,9 @@ pub struct Cache {
     scans: AtomicU64,
 }
 impl Cache {
-    async fn price_table(
+    /// The daemon's price table, rebuilt only when the price config or the price snapshot file
+    /// changes. Every usage query prices with this one.
+    pub(crate) async fn price_table(
         &self,
         ctx: &Arc<Ctx>,
     ) -> Result<Arc<repomon_core::pricing::PriceTable>, String> {
