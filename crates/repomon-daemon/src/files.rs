@@ -100,45 +100,85 @@ pub fn list_dir(root: &Path, dir: &Path) -> io::Result<FileListResult> {
     Ok(FileListResult { entries, truncated })
 }
 
-/// Batch-classifies ignored paths, returning no ignored entries on failure because this display
-/// hint does not enforce path containment.
-pub(crate) fn check_ignored(root: &Path, rel_paths: &[String]) -> HashSet<String> {
+/// How many paths one `git check-ignore` child is asked about.
+const CHECK_IGNORE_CHUNK: usize = 1000;
+
+/// Runs one `git check-ignore` over `payload`, which holds NUL-terminated relative paths.
+fn run_check_ignore(root: &Path, payload: Vec<u8>) -> io::Result<std::process::Output> {
     use std::io::Write;
     use std::process::Stdio;
 
-    if rel_paths.is_empty() {
-        return HashSet::new();
-    }
-    let mut result = HashSet::new();
-    for chunk in rel_paths.chunks(1000) {
-        let mut child = match background_command("git")
-            .arg("-C")
-            .arg(root)
-            .args(["check-ignore", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let payload = chunk.join("\n");
-            let _ = stdin.write_all(payload.as_bytes());
-            // `stdin` drops here, closing the pipe so `git check-ignore` sees EOF and exits.
+    // NOTE(deadline): this child has no ceiling yet. `process::output_with_deadline` nulls stdin,
+    // so switching needs either stdin support there or the paths passed another way.
+    let mut child = background_command("git")
+        .arg("-C")
+        .arg(root)
+        // `-z` on both sides: without it git quotes any path with a non-ASCII byte in its
+        // answer, which then never compares equal to the path that was asked about.
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let stdin = child.stdin.take();
+    // Feed stdin from its own thread while this one drains stdout. Writing the whole payload
+    // first deadlocks as soon as git has filled the stdout pipe and stopped reading: with a
+    // thousand long ignored paths both pipes are full and neither side can move.
+    std::thread::scope(|scope| {
+        if let Some(mut stdin) = stdin {
+            scope.spawn(move || {
+                let _ = stdin.write_all(&payload);
+                // Dropping `stdin` closes the pipe, which is how git learns the list has ended.
+            });
         }
-        let Ok(out) = child.wait_with_output() else {
-            continue;
-        };
-        // Exit code 1 means "nothing matched" (not a failure, an empty result); a higher exit code
-        // is a real error, but any stdout it did produce is still safe to use, for the same
-        // fail-open reasoning as above.
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            result.insert(line.to_string());
+        child.wait_with_output()
+    })
+}
+
+/// One chunk's ignored paths, and whether git answered normally (exit 0 or 1; 1 only means
+/// nothing matched).
+fn ignored_in_chunk(root: &Path, chunk: &[String]) -> io::Result<(HashSet<String>, bool)> {
+    let mut payload = Vec::with_capacity(chunk.iter().map(|p| p.len() + 1).sum());
+    for path in chunk {
+        payload.extend_from_slice(path.as_bytes());
+        payload.push(0);
+    }
+    let out = run_check_ignore(root, payload)?;
+    let ignored = out
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    Ok((ignored, matches!(out.status.code(), Some(0 | 1))))
+}
+
+/// Batch-classifies ignored paths, returning no ignored entries on failure because this display
+/// hint does not enforce path containment.
+pub(crate) fn check_ignored(root: &Path, rel_paths: &[String]) -> HashSet<String> {
+    let mut result = HashSet::new();
+    for chunk in rel_paths.chunks(CHECK_IGNORE_CHUNK) {
+        // A failed spawn skips the chunk. A failing exit code is a real error too, but whatever
+        // it did print is still safe to use, for the same fail-open reasoning as above.
+        if let Ok((ignored, _)) = ignored_in_chunk(root, chunk) {
+            result.extend(ignored);
         }
     }
     result
+}
+
+/// [`check_ignored`] for a caller that remembers the answer: an error here means git did not
+/// answer, which must never be remembered as "none of these are ignored".
+pub(crate) fn try_check_ignored(root: &Path, rel_paths: &[String]) -> io::Result<HashSet<String>> {
+    let mut result = HashSet::new();
+    for chunk in rel_paths.chunks(CHECK_IGNORE_CHUNK) {
+        let (ignored, answered) = ignored_in_chunk(root, chunk)?;
+        if !answered {
+            return Err(io::Error::other("git check-ignore did not answer"));
+        }
+        result.extend(ignored);
+    }
+    Ok(result)
 }
 
 /// Cap on recursive file indexing for `file.index`. Past this the walk stops and sets truncated.
