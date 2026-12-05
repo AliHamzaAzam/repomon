@@ -9205,6 +9205,11 @@ fn build_antigravity_orchestrator_command(
             shell_quote(&socket.to_string_lossy())
         ),
         format!("REPOMON_MCP_AUTONOMY={}", shell_quote(autonomy)),
+        // The bridge serves the full catalog only when told to: unset is the worker surface.
+        format!(
+            "REPOMON_MCP_MODE={}",
+            shell_quote(repomon_mcp::MCP_MODE_ORCHESTRATOR)
+        ),
     ];
     if let Some(n) = max_agents {
         env_parts.push(format!(
@@ -9247,7 +9252,11 @@ fn build_opencode_orchestrator_command(
     prompt: &Option<String>,
     boot: Option<&Path>,
 ) -> Result<String, String> {
-    let mut env_var_names = vec!["REPOMON_MCP_SOCKET", "REPOMON_MCP_AUTONOMY"];
+    let mut env_var_names = vec![
+        "REPOMON_MCP_SOCKET",
+        "REPOMON_MCP_AUTONOMY",
+        "REPOMON_MCP_MODE",
+    ];
     if max_agents.is_some() {
         env_var_names.push("REPOMON_MCP_MAX_AGENTS");
     }
@@ -9261,6 +9270,11 @@ fn build_opencode_orchestrator_command(
             shell_quote(&socket.to_string_lossy())
         ),
         format!("REPOMON_MCP_AUTONOMY={}", shell_quote(autonomy)),
+        // The bridge serves the full catalog only when told to: unset is the worker surface.
+        format!(
+            "REPOMON_MCP_MODE={}",
+            shell_quote(repomon_mcp::MCP_MODE_ORCHESTRATOR)
+        ),
     ];
     if let Some(n) = max_agents {
         env_parts.push(format!(
@@ -11756,8 +11770,8 @@ mod tests {
         assert!(cmd.contains("REPOMON_MCP_AUTONOMY='autonomous'"), "{cmd}");
         assert!(cmd.contains("REPOMON_MCP_MAX_AGENTS='4'"), "{cmd}");
         assert!(
-            !cmd.contains("REPOMON_MCP_MODE"),
-            "orchestrator must not set agent mode: {cmd}"
+            cmd.contains("REPOMON_MCP_MODE='orchestrator'"),
+            "an orchestrator names its mode: {cmd}"
         );
         assert!(cmd.contains("agy"), "{cmd}");
         assert!(
@@ -11830,8 +11844,8 @@ mod tests {
         assert!(cmd.contains("REPOMON_MCP_AUTONOMY='autonomous'"), "{cmd}");
         assert!(cmd.contains("REPOMON_MCP_MAX_AGENTS='4'"), "{cmd}");
         assert!(
-            !cmd.contains("REPOMON_MCP_MODE"),
-            "orchestrator must not set agent mode: {cmd}"
+            cmd.contains("REPOMON_MCP_MODE='orchestrator'"),
+            "an orchestrator names its mode: {cmd}"
         );
         assert!(cmd.contains("opencode"), "{cmd}");
         assert!(cmd.contains(" --prompt "), "{cmd}");
@@ -11945,7 +11959,7 @@ mod tests {
         );
         assert!(
             orch_env.get("REPOMON_MCP_MODE").is_none(),
-            "orchestrator config must not set REPOMON_MCP_MODE"
+            "only the variables asked for are forwarded"
         );
     }
 

@@ -117,7 +117,8 @@ fn spawn_mcp_child(sock: &std::path::Path, extra_env: &[(&str, &str)]) -> Child 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    cmd.env_remove("REPOMON_MCP_MODE");
+    // The full catalog unless a test asks otherwise: only an explicit `orchestrator` opens it.
+    cmd.env("REPOMON_MCP_MODE", "orchestrator");
     cmd.env_remove("REPOMON_MCP_IDENTITY_TOKEN");
     for (k, v) in extra_env {
         cmd.env(k, v);
