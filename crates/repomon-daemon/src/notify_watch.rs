@@ -362,7 +362,7 @@ async fn legacy_rule_auto_approve(
     };
     let outcome = inject::verified_send(
         ctx,
-        Expectation::DialogSummary(dialog.summary()),
+        Expectation::Dialog(Box::new(dialog.clone())),
         Payload::Keys(vec!["Enter".into()]),
         seed,
     )

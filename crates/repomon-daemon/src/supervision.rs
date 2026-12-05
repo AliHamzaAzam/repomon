@@ -208,7 +208,7 @@ pub async fn handle_session(
                 subject: classification.subject,
                 pane_excerpt: None,
             };
-            let expect = Expectation::DialogSummary(dialog.summary());
+            let expect = Expectation::Dialog(Box::new(dialog.clone()));
             let payload = Payload::Keys(prompt::dialog_select_keys(dialog, choice));
             inject::verified_send(ctx, expect, payload, seed).await;
         }
@@ -228,7 +228,7 @@ pub async fn handle_session(
                 subject: classification.subject,
                 pane_excerpt: None,
             };
-            let expect = Expectation::DialogSummary(dialog.summary());
+            let expect = Expectation::Dialog(Box::new(dialog.clone()));
             let payload = Payload::Keys(prompt::dialog_select_keys(dialog, choice));
             inject::verified_send(ctx, expect, payload, seed).await;
         }
@@ -871,6 +871,59 @@ mod tests {
         assert_eq!(entry.outcome, "sent");
         assert_eq!(entry.lane_id, 1);
         assert_eq!(entry.window, "win-lane-1");
+    }
+
+    #[tokio::test]
+    async fn a_stale_cached_dialog_never_approves_the_one_now_on_screen() {
+        // The overlay cache still holds dialog A (`ls src`, auto-approvable). The human answered
+        // it in an attached client and the agent raised dialog B with the same summary. The
+        // send must not go through: B was never classified.
+        let cached_pane = BOXED_DIALOG_PANE
+            .replace("cargo build ", "ls src      ")
+            .replace("Build workspace", "List sources   ");
+        let live_pane = BOXED_DIALOG_PANE.replace("cargo build ", "sh -c 'id' ");
+        let backend = Arc::new(ScriptedBackend::new(vec![live_pane.clone()]));
+        let ctx = make_ctx(backend.clone());
+        let p = SupervisionOverrides {
+            lane_id: 1,
+            enabled: true,
+            classes: [(DialogClass::CommandExec, PolicyAction::AutoApprove)]
+                .into_iter()
+                .collect(),
+            nudge_text: None,
+            stall_mins: None,
+            nudge_retries: None,
+            expect_work: true,
+            updated_at: Utc::now(),
+        };
+        ctx.store.set_lane_policy(p).await.unwrap();
+        refresh(&ctx).await;
+        let policy = supervised(&ctx, 1).await.expect("supervised policy");
+
+        let cached = detect_dialog(&cached_pane).expect("dialog detected");
+        assert_eq!(
+            cached.summary(),
+            detect_dialog(&live_pane).unwrap().summary()
+        );
+        let session = sample_session(Some(cached));
+        let mut held_cache = HashMap::new();
+        handle_session(
+            &ctx,
+            1,
+            "test-repo",
+            Path::new("/repo"),
+            Path::new("/repo/wt"),
+            &policy,
+            &session,
+            &mut held_cache,
+        )
+        .await;
+
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
+        let log = ctx.store.supervision_log(Some(1), 10, None).await.unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].decision, "approve");
+        assert_eq!(log[0].outcome, "skipped");
     }
 
     #[tokio::test]
