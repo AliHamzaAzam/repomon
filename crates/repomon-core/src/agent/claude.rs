@@ -215,9 +215,22 @@ pub fn encode_project_dir(cwd: &Path) -> String {
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Directories this thread has listed, so tests can assert what a lookup cost.
+    static DIRS_LISTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one directory listing. Compiled out outside tests.
+fn note_dir_listed() {
+    #[cfg(test)]
+    DIRS_LISTED.with(|total| total.set(total.get() + 1));
+}
+
 /// The newest `*.jsonl` transcript in a directory, by modification time.
 pub fn newest_transcript_in(dir: &Path) -> Option<PathBuf> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    note_dir_listed();
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
@@ -684,20 +697,179 @@ pub fn summary_for_root(root: &Path, cwd: &Path) -> Option<TranscriptSummary> {
     rescan_by_cwd(root, cwd)
 }
 
-/// Scan recorded working directories when the lossy encoded path lookup cannot identify the
-/// session.
+/// How long an index goes between sweeps of its root when the root's own stamp has not moved.
+const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long an index goes between re-examining every project directory regardless of stamps.
+const REBUILD_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What one project directory was last seen to record.
+struct ProjectDir {
+    /// The directory's own stamp when it was examined, and whether that stamp had settled. A new
+    /// transcript file moves it; an append to an existing one does not.
+    stamp: Option<SystemTime>,
+    settled: bool,
+    /// The canonical working directory recorded by the newest transcript, once it records one.
+    cwd: Option<PathBuf>,
+    /// The newest transcript and its stamp and length while it records no working directory yet.
+    /// A session's first lines can precede the one that names its cwd, and that arrival moves
+    /// only this file, so it is checked on every sweep until it resolves.
+    pending: Option<(PathBuf, Option<SystemTime>, u64)>,
+}
+
+/// Which project directories under one projects root record which working directory.
+///
+/// A lane whose encoded directory is missing used to list every project directory, and stat and
+/// summarise the newest transcript in each, on every fleet refresh. This remembers the answer per
+/// directory instead, so a lookup costs one `stat` of the root between sweeps and a lane with no
+/// session costs nothing more. It is a cache of *where to look* only: a matching directory is
+/// listed and its transcript summarised afresh on every lookup, so status is never served from
+/// here.
+///
+/// Invalidation, from fastest to slowest:
+///
+/// - The root is re-listed on the next lookup whenever its own stamp differs from the one
+///   recorded, or was too fresh to trust when recorded ([`crate::fs_stamp`]). Creating, removing
+///   or renaming a project directory moves that stamp, so a new project is seen at once. The
+///   comparison is for equality, so a clock stepped backwards also re-lists.
+/// - Otherwise the root is re-listed every [`SWEEP_EVERY`]. A listing re-examines a directory
+///   only if it is new, its stamp moved or was unsettled (a transcript was created in it), or its
+///   newest transcript had no cwd yet and has since changed.
+/// - Every [`REBUILD_EVERY`] each directory is re-examined regardless. This bounds the one change
+///   no stamp above reveals: a directory shared by two working directories (the encoding is
+///   lossy) whose older transcript is appended to and so becomes its newest.
+/// - A directory that vanished from the listing is dropped, and an unreadable root empties the
+///   index so the next lookup starts over.
+#[derive(Default)]
+struct CwdIndex {
+    root_stamp: Option<(SystemTime, bool)>,
+    swept_at: Option<std::time::Instant>,
+    rebuilt_at: Option<std::time::Instant>,
+    dirs: HashMap<PathBuf, ProjectDir>,
+}
+
+impl CwdIndex {
+    fn examine(dir: &Path, stamp: Option<SystemTime>, observed_at: SystemTime) -> ProjectDir {
+        let newest = newest_transcript_in(dir);
+        let cwd = newest
+            .as_deref()
+            .and_then(parse_transcript)
+            .and_then(|summary| summary.cwd)
+            .map(|cwd| canonical(&cwd));
+        let pending = newest.filter(|_| cwd.is_none()).map(|path| {
+            let meta = std::fs::metadata(&path).ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            (path, modified, meta.map_or(0, |m| m.len()))
+        });
+        ProjectDir {
+            stamp,
+            settled: stamp.is_some_and(|stamp| crate::fs_stamp::is_settled(stamp, observed_at)),
+            cwd,
+            pending,
+        }
+    }
+
+    /// Bring the index up to date with `root` if any of the rules on [`CwdIndex`] say it may not
+    /// be, and otherwise do nothing beyond one `stat`.
+    fn refresh(&mut self, root: &Path) {
+        let now = std::time::Instant::now();
+        // Read before the listing below, never after; see `fs_stamp::is_settled`.
+        let observed_at = SystemTime::now();
+        let root_stamp = std::fs::metadata(root).and_then(|m| m.modified()).ok();
+        let root_moved = match (self.root_stamp, root_stamp) {
+            (Some((recorded, settled)), Some(current)) => recorded != current || !settled,
+            _ => true,
+        };
+        let due = |last: Option<std::time::Instant>, every| {
+            last.is_none_or(|last| now.saturating_duration_since(last) >= every)
+        };
+        let rebuild = due(self.rebuilt_at, REBUILD_EVERY);
+        if !(root_moved || rebuild || due(self.swept_at, SWEEP_EVERY)) {
+            return;
+        }
+        note_dir_listed();
+        let Ok(listing) = std::fs::read_dir(root) else {
+            *self = Self::default();
+            return;
+        };
+        let mut present = std::collections::HashSet::new();
+        for entry in listing.flatten() {
+            let path = entry.path();
+            // Follows symlinks, as the directory test here always has.
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let stamp = meta.modified().ok();
+            let current = self.dirs.get(&path).is_some_and(|known| {
+                known.stamp == stamp
+                    && known.settled
+                    && known.pending.as_ref().is_none_or(|(file, modified, len)| {
+                        std::fs::metadata(file)
+                            .is_ok_and(|m| m.modified().ok() == *modified && m.len() == *len)
+                    })
+            });
+            if rebuild || !current {
+                self.dirs
+                    .insert(path.clone(), Self::examine(&path, stamp, observed_at));
+            }
+            present.insert(path);
+        }
+        self.dirs.retain(|path, _| present.contains(path));
+        self.root_stamp =
+            root_stamp.map(|stamp| (stamp, crate::fs_stamp::is_settled(stamp, observed_at)));
+        self.swept_at = Some(now);
+        if rebuild {
+            self.rebuilt_at = Some(now);
+        }
+    }
+
+    /// The project directories whose newest transcript records `want`.
+    fn dirs_for(&self, want: &Path) -> Vec<PathBuf> {
+        self.dirs
+            .iter()
+            .filter(|(_, dir)| dir.cwd.as_deref() == Some(want))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+}
+
+/// The index for `root`, created on first use. Each root has its own lock, held while that root
+/// is listed but never while a lookup reads the transcripts it was pointed at.
+fn cwd_index(root: &Path) -> std::sync::Arc<Mutex<CwdIndex>> {
+    type Indexes = Mutex<HashMap<PathBuf, std::sync::Arc<Mutex<CwdIndex>>>>;
+    static INDEXES: OnceLock<Indexes> = OnceLock::new();
+    let mut indexes = INDEXES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Roots are the handful of Claude config directories; this only bounds a pathological caller.
+    if indexes.len() >= 64 && !indexes.contains_key(root) {
+        indexes.clear();
+    }
+    indexes.entry(root.to_path_buf()).or_default().clone()
+}
+
+/// Find the session whose transcript records `cwd` when the lossy encoded path lookup cannot
+/// identify it. [`CwdIndex`] remembers which project directories to look in; the transcript
+/// itself is read on every call.
 fn rescan_by_cwd(root: &Path, cwd: &Path) -> Option<TranscriptSummary> {
     let want = canonical(cwd);
+    let candidates = {
+        let index = cwd_index(root);
+        let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
+        index.refresh(root);
+        index.dirs_for(&want)
+    };
     let mut best: Option<TranscriptSummary> = None;
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
-        if !entry.path().is_dir() {
-            continue;
-        }
-        let Some(t) = newest_transcript_in(&entry.path()) else {
+    for dir in candidates {
+        let Some(t) = newest_transcript_in(&dir) else {
             continue;
         };
         if let Some(s) = parse_transcript(&t) {
-            if s.cwd.as_deref().map(canonical) == Some(want.clone())
+            // Checked again: the directory's newest transcript may no longer be the one indexed.
+            if s.cwd.as_deref().map(canonical).as_deref() == Some(want.as_path())
                 && best
                     .as_ref()
                     .map(|b| s.last_activity > b.last_activity)
@@ -1612,6 +1784,288 @@ mod tests {
         append_record(&path, 4);
         assert_eq!(parse_transcript(&path).unwrap().tool_call_count, 5);
         assert_eq!(with_entry(&path, |entry| entry.state.tool_call_count), 5);
+    }
+
+    #[cfg(unix)]
+    fn dirs_listed() -> u64 {
+        DIRS_LISTED.with(|total| total.get())
+    }
+
+    /// Backdate a directory's stamp so it reads as settled, as any long-lived one does.
+    #[cfg(unix)]
+    fn settle(dir: &Path) {
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(60))
+            .unwrap();
+    }
+
+    /// A projects root with `count` settled project directories, none recording `/code/absent`.
+    #[cfg(unix)]
+    fn projects_root(count: usize) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        for i in 0..count {
+            let dir = root.path().join(format!("project-{i}"));
+            let line =
+                format!(r#"{{"type":"user","cwd":"/code/other-{i}","message":{{"content":"x"}}}}"#);
+            write_complete_transcript(&dir, "sess.jsonl", &[&line]);
+            settle(&dir);
+        }
+        settle(root.path());
+        root
+    }
+
+    #[cfg(unix)]
+    fn with_index<R>(root: &Path, f: impl FnOnce(&mut CwdIndex) -> R) -> R {
+        f(&mut cwd_index(root).lock().unwrap())
+    }
+
+    /// The steady state for a lane with no Claude session: after the first lookup has indexed
+    /// the root, further lookups list no directory at all, however many projects there are.
+    #[cfg(unix)]
+    #[test]
+    fn a_lane_with_no_session_stops_walking_every_project_directory() {
+        let root = projects_root(40);
+        let absent = Path::new("/code/absent");
+
+        let start = dirs_listed();
+        assert!(summary_for_root(root.path(), absent).is_none());
+        // The root, and each project once.
+        assert_eq!(dirs_listed() - start, 41);
+
+        let start = dirs_listed();
+        for _ in 0..10 {
+            assert!(summary_for_root(root.path(), absent).is_none());
+        }
+        assert_eq!(
+            dirs_listed() - start,
+            0,
+            "the index answers from one stat of the root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_project_directory_is_noticed_on_the_very_next_lookup() {
+        let root = projects_root(5);
+        let cwd = Path::new("/code/new-project");
+        assert!(summary_for_root(root.path(), cwd).is_none());
+
+        write_complete_transcript(
+            &root.path().join("named-unlike-the-encoding"),
+            "sess.jsonl",
+            &[r#"{"type":"user","cwd":"/code/new-project","message":{"content":"x"}}"#],
+        );
+        assert!(
+            summary_for_root(root.path(), cwd).is_some(),
+            "creating a project directory moves the root's stamp, which every lookup checks"
+        );
+    }
+
+    /// A root whose stamp went backwards (a stepped clock) is as changed as one that went forwards.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_stamp_that_moves_backwards_still_invalidates_the_index() {
+        let root = projects_root(5);
+        let cwd = Path::new("/code/back-in-time");
+        assert!(summary_for_root(root.path(), cwd).is_none());
+
+        let dir = root.path().join("named-unlike-the-encoding");
+        write_complete_transcript(
+            &dir,
+            "sess.jsonl",
+            &[r#"{"type":"user","cwd":"/code/back-in-time","message":{"content":"x"}}"#],
+        );
+        std::fs::File::open(root.path())
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(86_400))
+            .unwrap();
+        assert!(summary_for_root(root.path(), cwd).is_some());
+    }
+
+    /// A stamp from the future never settles, so such a root is listed on every lookup rather
+    /// than trusted. It is slower, never stale.
+    #[cfg(unix)]
+    #[test]
+    fn a_root_stamped_in_the_future_is_listed_on_every_lookup() {
+        let root = projects_root(3);
+        std::fs::File::open(root.path())
+            .unwrap()
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(3600))
+            .unwrap();
+        let absent = Path::new("/code/absent");
+        assert!(summary_for_root(root.path(), absent).is_none());
+        let start = dirs_listed();
+        assert!(summary_for_root(root.path(), absent).is_none());
+        assert_eq!(
+            dirs_listed() - start,
+            1,
+            "the root, but no settled project directory"
+        );
+    }
+
+    /// A transcript created inside a directory the index already knows moves that directory's
+    /// stamp but not the root's, so it is found at the next sweep rather than at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_transcript_in_a_known_directory_is_noticed_at_the_next_sweep() {
+        let root = projects_root(5);
+        let cwd = Path::new("/code/shared-directory");
+        assert!(summary_for_root(root.path(), cwd).is_none());
+
+        write_complete_transcript(
+            &root.path().join("project-3"),
+            "newer.jsonl",
+            &[r#"{"type":"user","cwd":"/code/shared-directory","message":{"content":"x"}}"#],
+        );
+        // Creating the file must not move the root, or this would test the wrong rule.
+        assert!(with_index(root.path(), |index| {
+            index.root_stamp.map(|(stamp, _)| stamp)
+                == std::fs::metadata(root.path()).unwrap().modified().ok()
+        }));
+        assert!(
+            summary_for_root(root.path(), cwd).is_none(),
+            "between sweeps the index is not consulted again"
+        );
+        with_index(root.path(), |index| index.swept_at = None);
+        assert!(summary_for_root(root.path(), cwd).is_some());
+    }
+
+    /// A session whose first lines carry no cwd is indexed as pending and rechecked by its own
+    /// stamp, since the line that names the cwd moves the file and nothing above it.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_is_found_once_its_transcript_first_records_a_cwd() {
+        use std::io::Write;
+        let root = projects_root(3);
+        let cwd = Path::new("/code/late-cwd");
+        let dir = root.path().join("named-unlike-the-encoding");
+        let path = write_complete_transcript(
+            &dir,
+            "sess.jsonl",
+            &[r#"{"type":"summary","summary":"resumed"}"#],
+        );
+        settle(&dir);
+        settle(root.path());
+        assert!(summary_for_root(root.path(), cwd).is_none());
+        assert!(with_index(root.path(), |index| index.dirs[&dir]
+            .pending
+            .is_some()));
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(
+                b"{\"type\":\"user\",\"cwd\":\"/code/late-cwd\",\"message\":{\"content\":\"x\"}}\n",
+            )
+            .unwrap();
+        with_index(root.path(), |index| index.swept_at = None);
+        assert!(summary_for_root(root.path(), cwd).is_some());
+    }
+
+    /// The one change no stamp reveals: in a directory two working directories share, the older
+    /// transcript is appended to and becomes the newest. The periodic rebuild bounds it.
+    #[cfg(unix)]
+    #[test]
+    fn a_resumed_older_transcript_is_found_at_the_rebuild() {
+        use std::io::Write;
+        let root = projects_root(2);
+        let dir = root.path().join("shared");
+        let older = write_complete_transcript(
+            &dir,
+            "older.jsonl",
+            &[r#"{"type":"user","cwd":"/code/first","message":{"content":"x"}}"#],
+        );
+        set_mtime(
+            &older,
+            SystemTime::now() - std::time::Duration::from_secs(600),
+        );
+        write_complete_transcript(
+            &dir,
+            "newer.jsonl",
+            &[r#"{"type":"user","cwd":"/code/second","message":{"content":"x"}}"#],
+        );
+        settle(&dir);
+        settle(root.path());
+        let first = Path::new("/code/first");
+        assert!(summary_for_root(root.path(), first).is_none());
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&older)
+            .unwrap()
+            .write_all(b"{\"type\":\"user\",\"message\":{\"content\":\"again\"}}\n")
+            .unwrap();
+        set_mtime(
+            &older,
+            SystemTime::now() + std::time::Duration::from_secs(5),
+        );
+        with_index(root.path(), |index| index.swept_at = None);
+        assert!(
+            summary_for_root(root.path(), first).is_none(),
+            "a sweep sees no stamp move, so this waits for the rebuild"
+        );
+        with_index(root.path(), |index| index.rebuilt_at = None);
+        assert!(summary_for_root(root.path(), first).is_some());
+    }
+
+    /// The index says where to look, never what is there: a matched session's transcript is
+    /// read on every lookup, so its status is as fresh as it was before the index existed.
+    #[cfg(unix)]
+    #[test]
+    fn a_matched_session_is_read_afresh_on_every_lookup() {
+        use std::io::Write;
+        let root = projects_root(20);
+        let cwd = Path::new("/code/drifted");
+        let dir = root.path().join("named-unlike-the-encoding");
+        let path = write_complete_transcript(
+            &dir,
+            "sess.jsonl",
+            &[r#"{"type":"user","cwd":"/code/drifted","message":{"content":"go"}}"#],
+        );
+        settle(&dir);
+        settle(root.path());
+        assert_eq!(
+            summary_for_root(root.path(), cwd).unwrap().status,
+            AgentStatus::Running
+        );
+
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(
+                b"{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n",
+            )
+            .unwrap();
+        let start = dirs_listed();
+        assert_eq!(
+            summary_for_root(root.path(), cwd).unwrap().status,
+            AgentStatus::Waiting,
+            "the new record must show at once, with no sweep in between"
+        );
+        assert_eq!(
+            dirs_listed() - start,
+            1,
+            "the one matched directory, not the root and all twenty-one"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removed_project_directory_or_root_leaves_nothing_behind() {
+        let root = projects_root(3);
+        let cwd = Path::new("/code/other-1");
+        assert!(summary_for_root(root.path(), cwd).is_some());
+
+        std::fs::remove_dir_all(root.path().join("project-1")).unwrap();
+        assert!(summary_for_root(root.path(), cwd).is_none());
+
+        let gone = root.path().to_path_buf();
+        drop(root);
+        assert!(summary_for_root(&gone, Path::new("/code/other-0")).is_none());
+        assert!(with_index(&gone, |index| index.dirs.is_empty()));
     }
 
     #[test]
