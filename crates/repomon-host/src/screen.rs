@@ -1,8 +1,15 @@
 //! Maintains the authoritative vt100 screen and scrollback for capture, cursor, size, and initial
 //! byte-stream replay.
 
-/// Scrollback depth, parity with tmux `configure()`'s `history-limit 50000`.
-pub const HISTORY_LIMIT: usize = 50_000;
+/// Scrollback depth. vt100 keeps every history row at the pane's full width, about 36 bytes per
+/// cell, so the 50,000 rows tmux keeps came to some 400 MB per agent at 220 columns. The deepest
+/// reader asks for 2,000 lines (the TUI's scrollback view and the spawn checks), so this keeps
+/// two and a half times that, about 40 MB at 220 columns.
+pub const HISTORY_LIMIT: usize = 5_000;
+
+/// The most scrollback any caller requests through `capture`.
+#[cfg(test)]
+const DEEPEST_CAPTURE: usize = 2_000;
 
 /// Stores the terminal screen with protocol-order geometry (columns before rows), adapting vt100’s
 /// opposite order internally.
@@ -114,8 +121,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn history_limit_matches_tmux_configure() {
-        assert_eq!(HISTORY_LIMIT, 50_000);
+    fn history_limit_covers_the_deepest_capture_with_room_to_spare() {
+        const { assert!(HISTORY_LIMIT >= 2 * DEEPEST_CAPTURE) };
+    }
+
+    /// The deepest capture still gets all it asks for, and what is kept stops at the limit.
+    #[test]
+    fn scrollback_is_capped_but_still_serves_the_deepest_capture() {
+        // As tall as the history: vt100 0.15.2 subtracts the scrollback offset from the row
+        // count when rendering, which overflows in a debug build once the offset passes the
+        // pane height. Release builds wrap and render correctly; this keeps the test about the
+        // limit rather than about that.
+        let rows = HISTORY_LIMIT as u16;
+        let mut s = Screen::new(40, rows);
+        for i in 0..2 * HISTORY_LIMIT + 1_000 {
+            s.process(format!("line {i}\r\n").as_bytes());
+        }
+        let deep = s.capture(Some(DEEPEST_CAPTURE as u32));
+        assert_eq!(deep.split('\n').count(), DEEPEST_CAPTURE + HISTORY_LIMIT);
+        let all = s.capture(Some(u32::MAX));
+        assert_eq!(all.split('\n').count(), 2 * HISTORY_LIMIT);
     }
 
     #[test]
