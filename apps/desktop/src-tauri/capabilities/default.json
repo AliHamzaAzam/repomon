@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window",
+  "description": "Capability for the main window: the plugin commands it uses and the app's own commands",
   "windows": ["main"],
   "permissions": [
     "core:default",
@@ -13,9 +13,35 @@
     "core:window:allow-minimize",
     "dialog:default",
     "notification:default",
-    "opener:allow-open-url",
-    "opener:allow-default-urls",
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://*" }, { "url": "http://*" }, { "url": "mailto:*" }]
+    },
     "process:allow-restart",
-    "updater:default"
+    "updater:default",
+    "allow-connection-status",
+    "allow-save-chat-attachment",
+    "allow-allow-chat-attachment-preview",
+    "allow-allow-worktree-assets",
+    "allow-daemon-boot-check",
+    "allow-daemon-diagnostics",
+    "allow-open-daemon-log",
+    "allow-cli-install",
+    "allow-cli-status",
+    "allow-cli-uninstall",
+    "allow-daemon-service-info",
+    "allow-daemon-stop",
+    "allow-daemon-start",
+    "allow-daemon-restart",
+    "allow-record-chat-latency-event",
+    "allow-open-worktree-file",
+    "allow-reveal-worktree-path",
+    "allow-daemon-call",
+    "allow-daemon-subscribe",
+    "allow-load-remote-image",
+    "allow-term-watch",
+    "allow-term-unwatch",
+    "allow-mark-daemon-update",
+    "allow-clear-daemon-update"
   ]
 }

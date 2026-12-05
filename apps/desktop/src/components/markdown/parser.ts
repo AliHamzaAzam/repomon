@@ -1,3 +1,5 @@
+import { resolveLink } from "./links";
+
 export type Alignment = "left" | "center" | "right" | null;
 
 export interface HeadingNode {
@@ -153,17 +155,15 @@ export function findNearestHeading(headings: HeadingNode[], currentLine: number)
   return nearest.slug;
 }
 
+/**
+ * The address a markdown link may carry: a web or mail address, or `#heading`. Anything else
+ * becomes the inert `#`. The decision is made on the parsed address, not on how it was spelled,
+ * so `java\nscript:` and friends do not slip past a prefix check. The text is returned as
+ * written; the renderer parses it again and opens only the parsed form.
+ */
 export function sanitizeUrl(url: string): string {
   const trimmed = url.trim();
-  const lower = trimmed.toLowerCase();
-  if (
-    lower.startsWith("javascript:") ||
-    lower.startsWith("vbscript:") ||
-    lower.startsWith("data:text/html")
-  ) {
-    return "#";
-  }
-  return trimmed;
+  return resolveLink(trimmed).kind === "blocked" ? "#" : trimmed;
 }
 
 export function parseInline(text: string): InlineNode[] {
@@ -215,7 +215,9 @@ export function parseInline(text: string): InlineNode[] {
             src = titleMatch[1];
             title = titleMatch[2];
           }
-          nodes.push({ type: "image", src: sanitizeUrl(src), alt, title });
+          // The address is kept as written. The renderer decides what it may load, and a relative
+          // path here is a file in the lane, which the link rules above would refuse.
+          nodes.push({ type: "image", src: src.trim(), alt, title });
           i = parenClose + 1;
           continue;
         }
