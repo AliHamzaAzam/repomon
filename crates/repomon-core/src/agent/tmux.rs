@@ -164,6 +164,19 @@ pub fn resolved_tmux() -> Option<ResolvedTmux> {
     CACHE.get_or_init(resolve_tmux_uncached).clone()
 }
 
+/// `send-keys` arguments that type `text` literally. The `--` ends option parsing: without it
+/// text that begins with a dash is read as flags, so `-R` reset the pane's terminal state and
+/// ordinary input such as `-v` failed outright.
+fn send_literal_args<'a>(target: &'a str, text: &'a str) -> [&'a str; 6] {
+    ["send-keys", "-t", target, "-l", "--", text]
+}
+
+/// `send-keys` arguments that press one named key, with the same `--` guard: a key name is
+/// caller supplied and must never be taken for an option.
+fn send_key_args<'a>(target: &'a str, key: &'a str) -> [&'a str; 5] {
+    ["send-keys", "-t", target, "--", key]
+}
+
 /// The program path to invoke for tmux commands.
 pub fn tmux_program() -> PathBuf {
     resolved_tmux()
@@ -1076,7 +1089,7 @@ impl TmuxRuntime {
         if text.len() >= 1024 || text.contains('\n') {
             return self.paste_text_named(window, text);
         }
-        self.run(&["send-keys", "-t", &self.exact_target(window), "-l", text])?;
+        self.run(&send_literal_args(&self.exact_target(window), text))?;
         Ok(())
     }
 
@@ -1154,7 +1167,7 @@ impl TmuxRuntime {
 
     pub fn send_key_named(&self, window: &str, key: &str) -> Result<()> {
         tracing::debug!(target: "repomon::tmuxwrite", window = %window, op = "send-key", key = %key, "tmux write");
-        self.run(&["send-keys", "-t", &self.exact_target(window), key])?;
+        self.run(&send_key_args(&self.exact_target(window), key))?;
         Ok(())
     }
 
@@ -3429,6 +3442,50 @@ while True:
             Some("lane-1"),
             "a terminal window stole the session's active window"
         );
+    }
+
+    #[test]
+    fn send_keys_payloads_follow_an_option_terminator() {
+        assert_eq!(
+            send_literal_args("s:=lane-1", "-R"),
+            ["send-keys", "-t", "s:=lane-1", "-l", "--", "-R"]
+        );
+        assert_eq!(
+            send_key_args("s:=lane-1", "-X"),
+            ["send-keys", "-t", "s:=lane-1", "--", "-X"]
+        );
+    }
+
+    /// Input that begins with a dash is input. Before the terminator, tmux read `-R` as its own
+    /// reset flag and rejected `--version` as an unknown option, so neither reached the agent.
+    #[test]
+    #[cfg(unix)]
+    fn text_that_starts_with_a_dash_reaches_the_pane_as_typed() {
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let rt = TmuxRuntime::isolated(format!("repomon-dash-input-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        rt.spawn_named("lane-1", dir.path(), "cat").unwrap();
+        rt.send_literal_named("lane-1", "-R").unwrap();
+        rt.send_literal_named("lane-1", " --version ").unwrap();
+        // The key path is guarded the same way: a name tmux does not know is typed as text,
+        // never taken for one of its own flags.
+        rt.send_key_named("lane-1", "-R").unwrap();
+        rt.send_key_named("lane-1", "Enter").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let pane = rt.capture_named("lane-1", None).unwrap();
+            if pane.contains("-R --version -R") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dashed text never arrived: {pane:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        rt.kill_named("lane-1").unwrap();
     }
 
     #[test]
