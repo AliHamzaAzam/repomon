@@ -112,6 +112,11 @@ daemon restart).
   orchestrator's `start`/`stop`/`watch`/`resize` (spawning/killing repomind and its pane geometry stay
   local), and credential minting (`remote.*`). Anything else answers `-32601` `"not permitted over remote
   bridge"`.
+- **Windows a remote call may address.** Every `agent.*` call that names a `window`, and `supervision.nudge`,
+  must name one of `lane_id`'s own agent windows (`lane-<id>` or `lane-<id>-<slot>`); anything else is
+  `invalid_params`. A plain shell window (`term-<id>-<n>`) is accepted only on the local socket, and
+  `viewport.set` drops `windows` entries from a remote connection, so a paired device cannot read, type into
+  or stop a terminal. A remote `agent.spawn` into the controller lane is refused like `orchestrator.start`.
 - **Per-connection viewports and byte watches.** Each connection (Unix socket or WebSocket) owns its own
   `viewport.set` state and its own `agent.watch_bytes` windows - an iPhone, an iPad, and the Mac TUI can
   each hold a different view (or watch the same window) at once without clobbering one another. The
