@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo } from "solid-js";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Lane } from "../bindings";
 import { agentStateIn, agentStateReason, stateIndicator } from "../stores/fleet";
+import { stateLabel } from "../stores/home";
 import { pullRequests, refreshPullRequests } from "../stores/pullRequests";
 import { IconGitBranch, IconChevronRight, AgentIcon } from "./icons";
 
@@ -42,7 +43,7 @@ export default function ConversationContext(props: { lane: Lane; visible: boolea
         const body = <>
           <span class={`context-agent-dot ${agentDotClass(stateIndicator(agentStateIn(props.lane, session)).tone)}`} aria-hidden="true" />
           <AgentIcon agent={session.agent} size={16} />
-          <div><p>{label()}</p><span>{agentStateIn(props.lane, session).replace(/-/g, " ")}</span><Show when={session.subagent_running}><p class="text-xs text-muted">{session.subagent_running}</p></Show></div>
+          <div><p>{label()}</p><span>{stateLabel(agentStateIn(props.lane, session))}</span><Show when={session.subagent_running}><p class="text-xs text-muted">{session.subagent_running}</p></Show></div>
         </>;
         return interactive()
           ? <button type="button" class="context-agent context-agent-interactive focus-ring" title={agentStateReason(session) ?? undefined} aria-label={`Focus ${label()}'s pane`} onClick={() => props.onFocusAgent?.(session.tmux_window!)}>{body}</button>

@@ -1,15 +1,19 @@
-//! Polls daemon overlays and wakes waiters when the compact fleet snapshot changes.
+//! Keeps a compact fleet snapshot and wakes waiters when it meaningfully changes.
+//!
+//! Every managed agent runs one of these bridges, so what a bridge does at rest is multiplied by
+//! the size of the fleet. It polls at the fast cadence only while something is asking, refreshes
+//! on demand otherwise, and backs off on one connection while the daemon is failing.
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use repomon_core::client::DaemonClient;
 use repomon_core::model::{AgentSession, AgentStatus, Lane};
 use repomon_core::protocol::Notification;
 use serde::Serialize;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, Notify, broadcast, watch};
 
 // The attention taxonomy grew out of this module and now lives in core, shared with the TUI's
 // badges and the daemon's notifications; re-exported so orchestrator-side callers don't churn.
@@ -102,51 +106,188 @@ pub struct FleetSnapshot {
     pub lanes: Vec<LaneDigest>,
 }
 
+/// The cadences the poller runs at. A value rather than constants so tests can shrink them.
+#[derive(Debug, Clone, Copy)]
+struct Tuning {
+    /// Poll interval while something is asking about the fleet.
+    active_poll: Duration,
+    /// Poll interval once nothing has asked for [`Tuning::demand_window`].
+    idle_poll: Duration,
+    /// How long after the last question the poller stays at the active cadence.
+    demand_window: Duration,
+    /// A snapshot older than this is refreshed before it answers a question.
+    fresh_for: Duration,
+    /// The longest a question waits for that refresh before it is answered from what is held.
+    refresh_limit: Duration,
+    /// Ceiling on the wait between attempts while the daemon is failing.
+    max_backoff: Duration,
+}
+
+impl Tuning {
+    const DEFAULT: Tuning = Tuning {
+        active_poll: Duration::from_millis(1500),
+        idle_poll: Duration::from_secs(30),
+        demand_window: Duration::from_secs(10),
+        fresh_for: Duration::from_secs(3),
+        refresh_limit: Duration::from_secs(4),
+        max_backoff: Duration::from_secs(30),
+    };
+
+    /// How long to wait after `failures` consecutive failed polls: doubling from twice the active
+    /// interval, capped. A daemon that is slow to answer is not helped by being asked more often.
+    fn backoff(&self, failures: u32) -> Duration {
+        let doubled = self
+            .active_poll
+            .saturating_mul(1u32 << failures.clamp(1, 16));
+        doubled.min(self.max_backoff)
+    }
+
+    /// The interval to the next poll after a successful one.
+    fn cadence(&self, waiters: usize, since_demand: Duration) -> Duration {
+        if waiters > 0 || since_demand < self.demand_window {
+            self.active_poll
+        } else {
+            self.idle_poll
+        }
+    }
+}
+
+/// The snapshot with what is needed to tell whether a new listing changed it.
+#[derive(Default)]
+struct State {
+    snapshot: FleetSnapshot,
+    fingerprint: u64,
+    refreshed: Option<Instant>,
+}
+
+/// What the handles and the poller share.
+struct Shared {
+    client: DaemonClient,
+    tuning: Tuning,
+    state: Mutex<State>,
+    /// Serializes refreshes so a question arriving mid-poll waits for that poll instead of
+    /// issuing a second `lane.list`.
+    refreshing: Mutex<()>,
+    gen_tx: watch::Sender<u64>,
+    last_demand: std::sync::Mutex<Instant>,
+    /// Wakes the poller out of its idle sleep when something asks again.
+    demand: Notify,
+}
+
+impl Shared {
+    fn note_demand(&self) {
+        *self.last_demand.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.demand.notify_one();
+    }
+
+    fn since_demand(&self) -> Duration {
+        self.last_demand
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .elapsed()
+    }
+
+    /// Fetch the fleet once and fold it into the snapshot, bumping the generation on a
+    /// meaningful change. A snapshot refreshed within `fresh_for` (including one a concurrent
+    /// refresh produced while this call waited its turn) is left alone.
+    async fn refresh(&self, fresh_for: Duration) -> anyhow::Result<()> {
+        let _flight = self.refreshing.lock().await;
+        let fresh = self
+            .state
+            .lock()
+            .await
+            .refreshed
+            .is_some_and(|at| at.elapsed() < fresh_for);
+        if fresh {
+            return Ok(());
+        }
+        let lanes = self
+            .client
+            .call_typed::<Vec<Lane>>("lane.list", None)
+            .await?;
+        let now = Utc::now();
+        let digests: Vec<LaneDigest> = lanes.iter().map(|l| project_lane(l, now)).collect();
+        let fingerprint = fingerprint(&digests);
+        let changed = {
+            let mut state = self.state.lock().await;
+            // The first listing is generation 1 whatever it holds, as it always was.
+            let changed = state.refreshed.is_none() || fingerprint != state.fingerprint;
+            if changed {
+                state.fingerprint = fingerprint;
+                state.snapshot.generation += 1;
+            }
+            state.snapshot.lanes = digests;
+            state.snapshot.stamp = Some(now);
+            state.refreshed = Some(Instant::now());
+            changed.then_some(state.snapshot.generation)
+        };
+        if let Some(generation) = changed {
+            let _ = self.gen_tx.send(generation);
+        }
+        Ok(())
+    }
+}
+
 /// A handle to the live fleet: read the current snapshot, or watch for changes.
 #[derive(Clone)]
 pub struct Fleet {
-    snapshot: Arc<Mutex<FleetSnapshot>>,
+    shared: Arc<Shared>,
     gen_rx: watch::Receiver<u64>,
 }
 
 impl Fleet {
     /// Connect the poller and return a handle. Does one inline poll so the first `fleet_status`
     /// isn't empty, then spawns the background loop.
-    pub async fn start(client: DaemonClient, socket: PathBuf) -> Fleet {
-        let snapshot = Arc::new(Mutex::new(FleetSnapshot::default()));
+    ///
+    /// `_socket` is no longer used: the client reconnects underneath by itself, and opening a
+    /// second client per failed poll left the first one connected for good.
+    pub async fn start(client: DaemonClient, _socket: PathBuf) -> Fleet {
+        Self::start_with(client, Tuning::DEFAULT).await
+    }
+
+    async fn start_with(client: DaemonClient, tuning: Tuning) -> Fleet {
         let (gen_tx, gen_rx) = watch::channel(0u64);
-
-        let mut last_fp = 0u64;
-        if let Ok(lanes) = client.call_typed::<Vec<Lane>>("lane.list", None).await {
-            let now = Utc::now();
-            let digests: Vec<LaneDigest> = lanes.iter().map(|l| project_lane(l, now)).collect();
-            last_fp = fingerprint(&digests);
-            let mut s = snapshot.lock().await;
-            s.lanes = digests;
-            s.stamp = Some(now);
-            s.generation = 1;
-        }
-
-        tokio::spawn(run_poller(
+        let shared = Arc::new(Shared {
             client,
-            socket,
-            snapshot.clone(),
+            tuning,
+            state: Mutex::new(State::default()),
+            refreshing: Mutex::new(()),
             gen_tx,
-            last_fp,
-        ));
-        Fleet { snapshot, gen_rx }
+            last_demand: std::sync::Mutex::new(Instant::now()),
+            demand: Notify::new(),
+        });
+        let _ = shared.refresh(Duration::ZERO).await;
+        tokio::spawn(run_poller(shared.clone()));
+        Fleet { shared, gen_rx }
     }
 
     /// The current generation and a clone of the lane digests.
+    ///
+    /// Asking is what keeps the poller at its fast cadence. If the snapshot has gone stale while
+    /// nothing was asking, it is refreshed first, for a bounded time; a daemon too slow to answer
+    /// within that gets the question answered from the snapshot already held.
     pub async fn current(&self) -> (u64, Vec<LaneDigest>) {
-        let s = self.snapshot.lock().await;
-        (s.generation, s.lanes.clone())
+        self.shared.note_demand();
+        let tuning = self.shared.tuning;
+        let _ =
+            tokio::time::timeout(tuning.refresh_limit, self.shared.refresh(tuning.fresh_for)).await;
+        let state = self.shared.state.lock().await;
+        (state.snapshot.generation, state.snapshot.lanes.clone())
     }
 
-    /// A receiver that fires when the generation bumps.
+    /// A receiver that fires when the generation bumps. While one is held the poller keeps its
+    /// fast cadence, since a waiter cannot ask again until it is told something changed.
     pub fn watch(&self) -> watch::Receiver<u64> {
+        self.shared.note_demand();
         self.gen_rx.clone()
     }
+}
+
+/// How many receivers are waiting on the generation beyond the one each [`Fleet`] handle holds.
+/// The poller's own reference to `shared` is the one that is not a handle.
+fn waiters(shared: &Arc<Shared>) -> usize {
+    let handles = Arc::strong_count(shared).saturating_sub(1);
+    shared.gen_tx.receiver_count().saturating_sub(handles)
 }
 
 /// Finds an active managed agent for one-shot callers that must avoid duplicate spawns, without
@@ -265,57 +406,50 @@ fn fingerprint(lanes: &[LaneDigest]) -> u64 {
     h.finish()
 }
 
-async fn run_poller(
-    mut client: DaemonClient,
-    socket: PathBuf,
-    snapshot: Arc<Mutex<FleetSnapshot>>,
-    gen_tx: watch::Sender<u64>,
-    mut last_fp: u64,
-) {
-    let _ = client.call("subscribe", None).await;
-    let mut events = client.subscribe();
-    let mut interval = tokio::time::interval(Duration::from_millis(1500));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+async fn run_poller(shared: Arc<Shared>) {
+    let _ = shared.client.call("subscribe", None).await;
+    let mut events = shared.client.subscribe();
+    let mut failures: u32 = 0;
 
     loop {
-        match client.call_typed::<Vec<Lane>>("lane.list", None).await {
-            Ok(lanes) => {
-                let now = Utc::now();
-                let digests: Vec<LaneDigest> = lanes.iter().map(|l| project_lane(l, now)).collect();
-                let fp = fingerprint(&digests);
-                let changed = fp != last_fp;
-                let g = {
-                    let mut s = snapshot.lock().await;
-                    if changed {
-                        last_fp = fp;
-                        s.generation += 1;
-                    }
-                    s.lanes = digests;
-                    s.stamp = Some(now);
-                    s.generation
-                };
-                if changed {
-                    let _ = gen_tx.send(g);
-                }
-            }
-            Err(e) => {
-                tracing::warn!("mcp poller: lane.list failed: {e}; attempting reconnect");
-                if let Ok(c) = DaemonClient::connect(&socket).await {
-                    let _ = c.call("subscribe", None).await;
-                    events = c.subscribe();
-                    client = c;
-                } else {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                }
-            }
+        // The wait runs from the end of a poll, so a daemon that takes a long time to answer is
+        // asked proportionally less often.
+        let (wait, idle) = {
+            let waiting = waiters(&shared);
+            let wait = match failures {
+                0 => shared.tuning.cadence(waiting, shared.since_demand()),
+                n => shared.tuning.backoff(n),
+            };
+            (wait, failures == 0 && wait > shared.tuning.active_poll)
+        };
+
+        // Re-poll on the cadence, or at once when a lane is created/deleted (structural changes
+        // the orchestrator wants to see fast). Non-structural events (agent output) are ignored
+        // here so they don't drive a tight poll loop. A question arriving during the idle wait
+        // ends it; one arriving during a failure backoff does not, or asking would undo it.
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = wait_structural(&mut events) => {}
+            _ = shared.demand.notified(), if idle => {}
         }
 
-        // Re-poll on the cadence, or immediately when a lane is created/deleted (structural
-        // changes the orchestrator wants to see fast). Non-structural events (agent output) are
-        // ignored here so they don't drive a tight poll loop.
-        tokio::select! {
-            _ = interval.tick() => {}
-            _ = wait_structural(&mut events) => {}
+        // Half an interval of slack: a question that just refreshed the snapshot itself (which
+        // is also what woke this loop) is not followed by a second identical request.
+        match shared.refresh(shared.tuning.active_poll / 2).await {
+            Ok(()) => {
+                if failures > 0 {
+                    tracing::info!(failures, "mcp poller: lane.list recovered");
+                }
+                failures = 0;
+            }
+            Err(e) => {
+                // No new connection: the client reconnects by itself on the next call, and a
+                // timeout is a slow daemon, not a closed socket. Say so once per outage.
+                if failures == 0 {
+                    tracing::warn!("mcp poller: lane.list failed: {e}; backing off");
+                }
+                failures = failures.saturating_add(1);
+            }
         }
     }
 }
@@ -328,7 +462,7 @@ async fn wait_structural(events: &mut broadcast::Receiver<Notification>) {
             }
             Ok(_) => continue,
             Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            // The client died; let the interval drive polling (the poll error path reconnects).
+            // Every client handle is gone; let the timer drive what polling is left.
             Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
         }
     }
@@ -372,6 +506,169 @@ mod tests {
             status_reason: None,
             attention_kind: None,
         }
+    }
+
+    use repomon_core::protocol::{Request, Response, RpcError, read_frame, write_message};
+    use repomon_core::transport::{self, Endpoint};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A daemon that answers `subscribe` and `ping`, fails the first `failing` `lane.list` calls
+    /// and answers the rest with an empty fleet, counting connections and listings as it goes.
+    struct FakeDaemon {
+        socket: PathBuf,
+        connections: Arc<AtomicUsize>,
+        listings: Arc<AtomicUsize>,
+    }
+
+    impl FakeDaemon {
+        async fn start(tag: &str, failing: usize) -> FakeDaemon {
+            let socket = std::env::temp_dir()
+                .join(format!("repomon-fleet-{tag}-{}.sock", std::process::id()));
+            let _ = std::fs::remove_file(&socket);
+            let mut listener = transport::listen(&Endpoint::from_path(&socket))
+                .await
+                .unwrap();
+            let connections = Arc::new(AtomicUsize::new(0));
+            let listings = Arc::new(AtomicUsize::new(0));
+            let (conns, lists) = (connections.clone(), listings.clone());
+            tokio::spawn(async move {
+                while let Ok(stream) = listener.accept().await {
+                    conns.fetch_add(1, Ordering::SeqCst);
+                    let lists = lists.clone();
+                    tokio::spawn(async move {
+                        let (mut rd, mut wr) = tokio::io::split(stream);
+                        while let Ok(Some(frame)) = read_frame(&mut rd).await {
+                            let Ok(req) = serde_json::from_slice::<Request>(&frame) else {
+                                continue;
+                            };
+                            let response = if req.method == "lane.list" {
+                                let nth = lists.fetch_add(1, Ordering::SeqCst);
+                                if nth < failing {
+                                    Response::err(req.id, RpcError::new(-32000, "busy"))
+                                } else {
+                                    Response::ok(req.id, serde_json::json!([]))
+                                }
+                            } else {
+                                Response::ok(req.id, serde_json::Value::Null)
+                            };
+                            if write_message(&mut wr, &response).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+            FakeDaemon {
+                socket,
+                connections,
+                listings,
+            }
+        }
+    }
+
+    impl Drop for FakeDaemon {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    fn quick() -> Tuning {
+        Tuning {
+            active_poll: Duration::from_millis(20),
+            idle_poll: Duration::from_secs(60),
+            demand_window: Duration::from_secs(60),
+            fresh_for: Duration::from_millis(10),
+            refresh_limit: Duration::from_secs(2),
+            max_backoff: Duration::from_millis(200),
+        }
+    }
+
+    #[test]
+    fn backoff_doubles_from_twice_the_poll_interval_up_to_its_ceiling() {
+        let tuning = Tuning::DEFAULT;
+        assert_eq!(tuning.backoff(1), Duration::from_secs(3));
+        assert_eq!(tuning.backoff(2), Duration::from_secs(6));
+        assert_eq!(tuning.backoff(3), Duration::from_secs(12));
+        assert_eq!(tuning.backoff(4), Duration::from_secs(24));
+        assert_eq!(tuning.backoff(5), Duration::from_secs(30));
+        assert_eq!(tuning.backoff(u32::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn the_fast_cadence_is_only_for_when_something_is_asking() {
+        let tuning = Tuning::DEFAULT;
+        let long_ago = Duration::from_secs(3600);
+        // Nothing asked recently and nothing is waiting: the slow cadence.
+        assert_eq!(tuning.cadence(0, long_ago), Duration::from_secs(30));
+        // A recent question keeps it fast for the demand window.
+        assert_eq!(
+            tuning.cadence(0, Duration::from_secs(2)),
+            Duration::from_millis(1500)
+        );
+        // A held `wait_for_change` receiver keeps it fast however long ago it was taken.
+        assert_eq!(tuning.cadence(1, long_ago), Duration::from_millis(1500));
+    }
+
+    #[tokio::test]
+    async fn a_failing_daemon_is_retried_on_the_one_connection() {
+        let daemon = FakeDaemon::start("backoff", 3).await;
+        let client = DaemonClient::connect(&daemon.socket).await.unwrap();
+        let fleet = Fleet::start_with(client, quick()).await;
+
+        // Read the snapshot directly: asking through `current()` would refresh it too.
+        let recovered = async {
+            while fleet.shared.state.lock().await.snapshot.generation == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), recovered)
+            .await
+            .expect("the poller recovers once the daemon answers");
+
+        assert!(daemon.listings.load(Ordering::SeqCst) >= 4);
+        assert_eq!(
+            daemon.connections.load(Ordering::SeqCst),
+            1,
+            "a failed poll must not open another connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_idle_bridge_stops_polling_and_a_question_still_gets_a_fresh_answer() {
+        let daemon = FakeDaemon::start("idle", 0).await;
+        let client = DaemonClient::connect(&daemon.socket).await.unwrap();
+        let tuning = Tuning {
+            demand_window: Duration::from_millis(50),
+            ..quick()
+        };
+        let fleet = Fleet::start_with(client, tuning).await;
+
+        // Past the demand window the poller is on its 60 s cadence: no listing in a whole second.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let settled = daemon.listings.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(daemon.listings.load(Ordering::SeqCst), settled);
+
+        // Asking refreshes before it answers, rather than serving a snapshot two seconds old.
+        let (generation, lanes) = fleet.current().await;
+        assert_eq!(generation, 1);
+        assert!(lanes.is_empty());
+        assert!(daemon.listings.load(Ordering::SeqCst) > settled);
+    }
+
+    #[tokio::test]
+    async fn a_held_change_receiver_counts_as_a_waiter_and_a_handle_does_not() {
+        let daemon = FakeDaemon::start("waiters", 0).await;
+        let client = DaemonClient::connect(&daemon.socket).await.unwrap();
+        let fleet = Fleet::start_with(client, quick()).await;
+        let second_handle = fleet.clone();
+        assert_eq!(waiters(&fleet.shared), 0);
+        let receiver = fleet.watch();
+        assert_eq!(waiters(&fleet.shared), 1);
+        drop(receiver);
+        assert_eq!(waiters(&fleet.shared), 0);
+        drop(second_handle);
+        assert_eq!(waiters(&fleet.shared), 0);
     }
 
     // `agent_attention`'s own unit tests moved to core with the taxonomy

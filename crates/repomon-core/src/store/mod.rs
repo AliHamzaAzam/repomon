@@ -184,16 +184,28 @@ impl Store {
                     return;
                 }
                 let _ = init_tx.send(Ok(()));
+                let exit_guard = StoreThreadExit;
                 while let Ok(job) = rx.recv() {
-                    job(&mut conn);
+                    run_job(job, &mut conn);
                     worker_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                // Every handle is gone: an orderly shutdown, not a failure.
+                std::mem::forget(exit_guard);
             })
             .map_err(Error::Io)?;
         init_rx
             .recv()
             .map_err(|_| Error::Other("store thread exited during init".into()))??;
         Ok(Store { tx, depth, running })
+    }
+
+    /// Run a job on the store thread and wait for it, discarding nothing: used by tests to drive
+    /// the worker with a job that misbehaves.
+    #[cfg(test)]
+    fn run_raw(&self, job: Job) {
+        self.depth
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tx.send(job).expect("store thread is running");
     }
 
     /// FIRST-CHAT-OPEN INSTRUMENTATION. How many jobs are waiting for the single store worker
@@ -2350,9 +2362,55 @@ impl Store {
     }
 }
 
+/// Runs one job, containing a panic inside it.
+///
+/// Every read and write in the daemon goes through this one thread. A panic that unwound out of
+/// the loop ended the thread, after which every store call failed for the life of the process
+/// while the socket kept accepting connections: a daemon that looks alive and can do nothing.
+/// The job's caller sees its reply channel close and gets an error; everyone else carries on.
+///
+/// A panic part way through a transaction leaves it open on the shared connection, where it
+/// would swallow every later write. It is rolled back before the next job runs.
+fn run_job(job: Job, conn: &mut Connection) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(conn)));
+    if let Err(panic) = outcome {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        tracing::error!(%message, "store job panicked; the store thread continues");
+        if !conn.is_autocommit() {
+            if let Err(error) = conn.execute_batch("ROLLBACK") {
+                tracing::error!(%error, "could not roll back the panicked job's transaction");
+            }
+        }
+    }
+}
+
+/// Dropped only if the store thread leaves its loop by unwinding, which [`run_job`] is there to
+/// prevent. Without a store the daemon cannot serve anything it holds, and it would not say so:
+/// the socket stays up and every request fails. Exit instead, loudly, so whatever supervises the
+/// process starts a working one.
+struct StoreThreadExit;
+
+impl Drop for StoreThreadExit {
+    fn drop(&mut self) {
+        tracing::error!("store thread died; exiting so the daemon can be restarted");
+        eprintln!("repomon: store thread died; exiting so the daemon can be restarted");
+        std::process::exit(70);
+    }
+}
+
 fn init(conn: &mut Connection) -> Result<()> {
+    // `synchronous = NORMAL` under WAL syncs at checkpoints instead of on every commit. A commit
+    // still cannot corrupt the database; a power cut can lose the last few transactions, which
+    // for this store means a cursor or a label written twice. What it buys is that a commit no
+    // longer waits on a disk flush on the one thread that also serves every read: on a machine
+    // whose disk is busy, that flush is what `lane.list` and the liveness probe queued behind.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
@@ -3128,6 +3186,63 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_job_does_not_end_the_store_thread() {
+        let s = Store::open_in_memory().unwrap();
+        s.run_raw(Box::new(|_conn| {
+            panic!("a store job panicked (expected in this test)")
+        }));
+        // Every later call used to fail with "store thread closed" for the life of the process.
+        assert!(s.list_repos().await.unwrap().is_empty());
+        s.add_repo(PathBuf::from("/after"), "after".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.list_repos().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_panics_mid_transaction_does_not_leave_it_open() {
+        let s = Store::open_in_memory().unwrap();
+        s.run_raw(Box::new(|conn| {
+            conn.execute_batch("BEGIN").unwrap();
+            conn.execute(
+                "INSERT INTO repos(path, name, added_at) VALUES('/ghost', 'ghost', '2024-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            panic!("a store job panicked inside a transaction (expected in this test)");
+        }));
+
+        // Left open, that transaction would swallow every later write on the one connection.
+        assert!(s.call(|c| Ok(c.is_autocommit())).await.unwrap());
+        s.add_repo(PathBuf::from("/real"), "real".into(), None)
+            .await
+            .unwrap();
+        let repos = s.list_repos().await.unwrap();
+        assert_eq!(
+            repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["real"],
+            "the half-finished write is rolled back, the later one commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_store_runs_wal_with_normal_synchronous() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("store.db")).unwrap();
+        let (journal, synchronous) = s
+            .call(|c| {
+                let journal: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+                let synchronous: i64 = c.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+                Ok((journal, synchronous))
+            })
+            .await
+            .unwrap();
+        assert_eq!(journal, "wal");
+        // 1 is NORMAL: commits no longer wait on a disk flush on the thread that serves reads.
+        assert_eq!(synchronous, 1);
+    }
     use crate::agent::supervision::{DialogClass, PolicyAction, PolicySource};
 
     fn oid(n: u8) -> gix::ObjectId {

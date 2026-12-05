@@ -1,7 +1,7 @@
 //! Detects quota holds from managed panes and schedules continuation at the reset deadline. It runs
 //! without a desktop connection and never sends keys to external windows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,6 +24,10 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 // Require consecutive misses so a transient redraw does not clear a quota hold and re-fire
 // notifications.
 const CLEAR_AFTER_MISSES: u8 = 2;
+// How many listings in a row must leave a tracked window out before its pause is forgotten. One
+// empty or partial listing is what a busy backend looks like, and forgetting a pause loses its
+// reset time, its give-up horizon and the fact that the menu was already answered.
+const FORGET_AFTER_ABSENCES: u8 = 3;
 
 /// The public view of one agent window's rate-limit pause, read by `overlay_agents` for the TUI.
 #[derive(Debug, Clone)]
@@ -156,10 +160,46 @@ fn managed_windows(names: Vec<String>) -> Vec<(String, LaneId)> {
     windows
 }
 
+/// Count one listing against every tracked window and return those whose absence is now
+/// confirmed. A window that is listed has its count cleared; one that is not must be missing
+/// from [`FORGET_AFTER_ABSENCES`] listings in a row before it is believed gone.
+fn confirm_absent(
+    absences: &mut HashMap<String, u8>,
+    tracked: &HashSet<String>,
+    listed: &HashSet<&str>,
+) -> Vec<String> {
+    absences.retain(|window, _| tracked.contains(window) && !listed.contains(window.as_str()));
+    let mut gone = Vec::new();
+    for window in tracked {
+        if listed.contains(window.as_str()) {
+            continue;
+        }
+        let count = absences.entry(window.clone()).or_insert(0);
+        *count = count.saturating_add(1);
+        if *count >= FORGET_AFTER_ABSENCES {
+            gone.push(window.clone());
+        }
+    }
+    for window in &gone {
+        absences.remove(window);
+    }
+    gone.sort_unstable();
+    gone
+}
+
+/// A capture as this watcher may read it. A backend answers with zero bytes for a target it
+/// could not find, while a live pane always renders at least its rows, so an empty capture says
+/// nothing about what is on screen and must not count as "the limit message is gone".
+fn readable(pane: String) -> Option<String> {
+    (!pane.is_empty()).then_some(pane)
+}
+
 /// Background loop: scan managed agents and auto-continue any paused on a usage limit.
 pub async fn auto_continue_watcher(ctx: Arc<Ctx>) {
     // Keyed by WINDOW, not lane: each slot pauses and resumes independently.
     let mut sched: HashMap<String, Sched> = HashMap::new();
+    // Consecutive listings each tracked window has been missing from.
+    let mut absences: HashMap<String, u8> = HashMap::new();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -169,21 +209,53 @@ pub async fn auto_continue_watcher(ctx: Arc<Ctx>) {
             let cfg = ctx.config.read().await;
             (cfg.auto_continue, cfg.auto_continue_message.clone())
         };
+        let now = Utc::now();
+
+        if !global_on {
+            // Switched off: nothing may be sent, so there is nothing to look for. Release any
+            // pause still tracked (it shows as its natural status again) and probe nothing.
+            let tracked: Vec<String> = sched.keys().cloned().collect();
+            for window in tracked {
+                if let Some(lane) = TmuxRuntime::lane_id_of(&window) {
+                    apply(
+                        &ctx,
+                        &mut sched,
+                        &window,
+                        lane,
+                        Action::Clear,
+                        &message,
+                        now,
+                    )
+                    .await;
+                }
+            }
+            sched.clear();
+            absences.clear();
+            ctx.rate_limits.lock().await.clear();
+            continue;
+        }
 
         let tmux = ctx.backend.clone();
         let names = match tokio::task::spawn_blocking(move || tmux.list_windows()).await {
             Ok(Ok(v)) => v,
+            // A failed listing says nothing about which windows exist. Keep every pause.
             _ => continue,
         };
         let windows = managed_windows(names);
-        sched.retain(|w, _| windows.iter().any(|(win, _)| win == w));
         {
             let mut rl = ctx.rate_limits.lock().await;
-            rl.retain(|w, _| windows.iter().any(|(win, _)| win == w));
+            let tracked: HashSet<String> = sched.keys().chain(rl.keys()).cloned().collect();
+            let listed: HashSet<&str> = windows.iter().map(|(w, _)| w.as_str()).collect();
+            for window in confirm_absent(&mut absences, &tracked, &listed) {
+                sched.remove(&window);
+                rl.remove(&window);
+            }
+        }
+        if windows.is_empty() {
+            continue;
         }
 
         let off = ctx.auto_continue_off.lock().await.clone();
-        let now = Utc::now();
 
         for (window, lane) in windows {
             let tmuxc = ctx.backend.clone();
@@ -201,6 +273,10 @@ pub async fn auto_continue_watcher(ctx: Arc<Ctx>) {
                     continue;
                 }
                 _ => continue,
+            };
+            // Nothing was read, so nothing was learned: neither a hit nor a miss.
+            let Some(pane) = readable(pane) else {
+                continue;
             };
             let detection = detect_usage_limit(&pane);
             // The C toggle stays lane-scoped: disarming a lane disarms every slot in it.
@@ -496,6 +572,68 @@ mod tests {
     }
 
     /// Managed-lane extraction must include numbered slot windows.
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn one_empty_listing_does_not_forget_a_tracked_pause() {
+        let tracked = set(&["lane-7", "lane-9"]);
+        let mut absences = HashMap::new();
+
+        // A listing that came back empty: nobody is forgotten yet.
+        assert!(confirm_absent(&mut absences, &tracked, &HashSet::new()).is_empty());
+        assert!(confirm_absent(&mut absences, &tracked, &HashSet::new()).is_empty());
+        // Only the third in a row is believed.
+        assert_eq!(
+            confirm_absent(&mut absences, &tracked, &HashSet::new()),
+            vec!["lane-7".to_string(), "lane-9".to_string()]
+        );
+        assert!(absences.is_empty());
+    }
+
+    #[test]
+    fn a_window_that_reappears_starts_its_absence_count_again() {
+        let tracked = set(&["lane-7"]);
+        let mut absences = HashMap::new();
+        let here: HashSet<&str> = ["lane-7"].into_iter().collect();
+
+        assert!(confirm_absent(&mut absences, &tracked, &HashSet::new()).is_empty());
+        assert!(confirm_absent(&mut absences, &tracked, &HashSet::new()).is_empty());
+        // Listed again: the two misses were a busy backend, not an exit.
+        assert!(confirm_absent(&mut absences, &tracked, &here).is_empty());
+        assert!(absences.is_empty());
+        assert!(confirm_absent(&mut absences, &tracked, &HashSet::new()).is_empty());
+        assert!(confirm_absent(&mut absences, &tracked, &HashSet::new()).is_empty());
+        assert_eq!(
+            confirm_absent(&mut absences, &tracked, &HashSet::new()),
+            vec!["lane-7".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_partial_listing_only_counts_against_the_windows_it_left_out() {
+        let tracked = set(&["lane-7", "lane-9"]);
+        let mut absences = HashMap::new();
+        let partial: HashSet<&str> = ["lane-9"].into_iter().collect();
+        for _ in 0..FORGET_AFTER_ABSENCES - 1 {
+            assert!(confirm_absent(&mut absences, &tracked, &partial).is_empty());
+        }
+        assert_eq!(
+            confirm_absent(&mut absences, &tracked, &partial),
+            vec!["lane-7".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_empty_capture_is_unknown_not_a_missing_limit_message() {
+        // What a backend returns for a window it could not find.
+        assert_eq!(readable(String::new()), None);
+        // A live pane with nothing on it still renders its rows.
+        assert_eq!(readable("\n\n\n".to_string()), Some("\n\n\n".to_string()));
+        assert!(readable("5-hour limit reached".to_string()).is_some());
+    }
+
     #[test]
     fn managed_windows_scans_every_slot_window() {
         let names = [

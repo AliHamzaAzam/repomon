@@ -41,6 +41,7 @@ import { createExtensionsStore } from "./stores/extensions";
 import { createUsageStore } from "./stores/usage";
 import { createEditorStore } from "./stores/editor";
 import { createFleetStore, type FleetSource } from "./stores/fleet";
+import { provideAttentionQueue } from "./stores/home";
 import { createNotificationStore } from "./stores/notifications";
 import { createRepomindStore } from "./stores/repomind";
 import { createMessageStore } from "./stores/messages";
@@ -149,6 +150,9 @@ function App(props: AppProps) {
   const workspace = createWorkspaceStore(fleet);
   const editor = createEditorStore(fleet);
   const actions = createActionsStore(fleet, workspace);
+  // Chat panes are not handed the fleet. Provided here, not from Home, so the "next lane that
+  // needs you" offer works even when the app opens straight into a lane and Home never mounts.
+  provideAttentionQueue(fleet);
   const ext = createExtensionsStore();
   const usage = createUsageStore();
   const repomind = createRepomindStore();
@@ -944,7 +948,7 @@ function App(props: AppProps) {
               aria-hidden={bayOverlayOpen() ? "true" : undefined}
               inert={bayOverlayOpen()}
             >
-              <HomeScreen fleet={fleet} />
+              <HomeScreen fleet={fleet} actions={actions} onReplayOnboarding={() => setOnboardingOpen(true)} />
             </div>
           </Show>
           <Show when={extensionsOpen()}>

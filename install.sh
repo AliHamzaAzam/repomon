@@ -1,6 +1,7 @@
 #!/bin/sh
 # Downloads release binaries without a build toolchain. REPOMON_INSTALL_DIR overrides ~/.local/bin;
-# REPOMON_VERSION selects a tag instead of latest.
+# REPOMON_VERSION selects a tag instead of latest. The archive is checked against the SHA-256 the
+# release publishes beside it; REPOMON_REQUIRE_CHECKSUM=1 refuses a release that publishes none.
 set -eu
 
 REPO="AliHamzaAzam/repomon"
@@ -42,6 +43,43 @@ echo "Downloading repomon $ver ($target)…"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 curl -fSL --proto '=https' --tlsv1.2 "$url" -o "$tmp/repomon.tar.gz"
+
+# The checksum comes from the same place as the archive, so it catches a truncated or corrupted
+# download and a tampered mirror, not a compromised release.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk '{print $1}'
+  else return 1
+  fi
+}
+if curl -fsSL --proto '=https' --tlsv1.2 "$url.sha256" -o "$tmp/repomon.tar.gz.sha256" 2>/dev/null; then
+  want="$(awk 'NR==1 {print tolower($1)}' "$tmp/repomon.tar.gz.sha256")"
+  case "$want" in
+    "" | *[!0-9a-f]*) echo "the published checksum for $url is not a SHA-256" >&2; exit 1 ;;
+  esac
+  [ "${#want}" -eq 64 ] || { echo "the published checksum for $url is not a SHA-256" >&2; exit 1; }
+  if got="$(sha256_of "$tmp/repomon.tar.gz")"; then
+    if [ "$got" != "$want" ]; then
+      echo "checksum mismatch for $url" >&2
+      echo "  expected $want" >&2
+      echo "  got      $got" >&2
+      echo "The download is corrupt or was altered. Nothing was installed." >&2
+      exit 1
+    fi
+    echo "Checksum verified."
+  elif [ "${REPOMON_REQUIRE_CHECKSUM:-0}" = "1" ]; then
+    echo "neither sha256sum nor shasum is installed, and REPOMON_REQUIRE_CHECKSUM is set" >&2
+    exit 1
+  else
+    echo "Note: neither sha256sum nor shasum is installed; skipping checksum verification."
+  fi
+elif [ "${REPOMON_REQUIRE_CHECKSUM:-0}" = "1" ]; then
+  echo "no checksum is published for $tag, and REPOMON_REQUIRE_CHECKSUM is set" >&2
+  exit 1
+else
+  echo "Note: no checksum is published for $tag; skipping verification."
+fi
+
 tar -xzf "$tmp/repomon.tar.gz" -C "$tmp"
 
 mkdir -p "$DEST"

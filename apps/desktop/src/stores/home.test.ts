@@ -1,7 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { AgentSession, Lane, Repo } from "../bindings";
-import { formatStripAge, laneTitle, needsInputLanes, recentLanes, slugify, stripMark, stripStatus, uniqueBranchName } from "./home";
+import type { AgentSession, Lane, PendingDialog, Repo } from "../bindings";
+import {
+  HOME_PROMPT_LIMIT,
+  attentionQueue,
+  formatStripAge,
+  inlineOptions,
+  laneTitle,
+  needsInputLanes,
+  promptRows,
+  provideAttentionQueue,
+  recentLanes,
+  resetAttentionQueueForTests,
+  slugify,
+  stripMark,
+  stripStatus,
+  uniqueBranchName,
+} from "./home";
 
 function repo(id: number, name: string): Repo {
   return { id, path: `/code/${name}`, name, added_at: "2026-07-20T00:00:00Z", worktree_root_template: null, hidden: false, position: null, label: null, accent: null, description: null };
@@ -217,5 +232,78 @@ describe("ordinary fleet identity and status", () => {
     expect(needsInputLanes([completed])).toHaveLength(1);
     completed.agent_sessions[0].pending_prompt = "Which approach?";
     expect(stripStatus(completed).label).toBe("Needs you");
+  });
+});
+
+describe("answering from Home", () => {
+  const repoA = repo(1, "a");
+  const dialog: PendingDialog = { title: "Bash command", question: "Do you want to proceed?", body: ["bun run build"], options: [{ number: 1, text: "Yes" }, { number: 2, text: "No" }], selected: 0 };
+  const asking = (id: number, overrides: Partial<AgentSession> = {}) =>
+    lane(id, repoA, [session({ status: "waiting", pending_prompt: dialog.question, pending_dialog: dialog, tmux_window: `lane-${id}`, ...overrides })], `2026-09-10T10:${String(59 - id).padStart(2, "0")}:00Z`);
+
+  it("gives a row a prompt only when a managed window is asking something the daemon still reports", () => {
+    const [row] = needsInputLanes([asking(1)]);
+    expect(row.prompt?.window).toBe("lane-1");
+
+    // A status reason is not a question, and a session with no window cannot be answered.
+    const stalled = lane(2, repoA, [session({ status: "running", stale: true, status_reason: "no output for 4m" })], "2026-09-10T10:00:00Z");
+    expect(needsInputLanes([stalled])[0].prompt).toBeNull();
+    expect(needsInputLanes([asking(3, { tmux_window: null })])[0].prompt).toBeNull();
+
+    // A lane or an agent the latest report left out is shown, but not answered.
+    const unconfirmedLane = { ...asking(4), unconfirmed: true as const };
+    expect(needsInputLanes([unconfirmedLane])[0].prompt).toBeNull();
+    const unconfirmedAgent = asking(5);
+    unconfirmedAgent.agent_sessions = unconfirmedAgent.agent_sessions.map((agent) => ({ ...agent, unconfirmed: true as const }));
+    expect(needsInputLanes([unconfirmedAgent])[0].prompt).toBeNull();
+  });
+
+  it("changes the fingerprint when the agent asks something else, in the same window", () => {
+    const first = needsInputLanes([asking(1)])[0].prompt!.fingerprint;
+    expect(needsInputLanes([asking(1)])[0].prompt!.fingerprint).toBe(first);
+    const otherCommand = needsInputLanes([asking(1, { pending_dialog: { ...dialog, body: ["rm -rf dist"] } })])[0].prompt!.fingerprint;
+    const otherQuestion = needsInputLanes([asking(1, { pending_dialog: { ...dialog, question: "Allow this edit?" } })])[0].prompt!.fingerprint;
+    expect(new Set([first, otherCommand, otherQuestion]).size).toBe(3);
+  });
+
+  it("reads dialogs for the first few askable rows only", () => {
+    const stalled = lane(20, repoA, [session({ status: "running", stale: true, status_reason: "no output for 4m" })], "2026-09-10T11:00:00Z");
+    const rows = needsInputLanes([stalled, ...[1, 2, 3, 4, 5, 6, 7].map((id) => asking(id))]);
+    expect(rows).toHaveLength(8);
+    expect(HOME_PROMPT_LIMIT).toBe(5);
+    // The stalled lane lists first but asks nothing, so it does not take a slot.
+    expect(promptRows(rows).map((row) => row.lane.id)).toEqual([1, 2, 3, 4, 5]);
+    expect(promptRows(rows, 2).map((row) => row.lane.id)).toEqual([1, 2]);
+  });
+
+  it("offers one to three choices inline and nothing for free text or a longer list", () => {
+    const options = (count: number) => Array.from({ length: count }, (_, index) => ({ number: index + 1, text: `Choice ${index + 1}` }));
+    expect(inlineOptions(null)).toEqual([]);
+    expect(inlineOptions(undefined)).toEqual([]);
+    expect(inlineOptions({ ...dialog, options: [] })).toEqual([]);
+    expect(inlineOptions({ ...dialog, options: options(1) })).toHaveLength(1);
+    expect(inlineOptions({ ...dialog, options: options(3) })).toHaveLength(3);
+    expect(inlineOptions({ ...dialog, options: options(4) })).toEqual([]);
+  });
+});
+
+describe("attention queue", () => {
+  afterEach(resetAttentionQueueForTests);
+
+  it("is absent until a fleet is provided, then lists the lanes that need the operator and passes both moves through", () => {
+    expect(attentionQueue()).toBeNull();
+    const repoA = repo(1, "a");
+    const waiting = lane(1, repoA, [session({ status: "waiting", pending_prompt: "Continue?" })], "2026-09-10T10:00:00Z");
+    const running = lane(2, repoA, [session({ status: "running" })], "2026-09-10T11:00:00Z");
+    const setSelectedLaneId = vi.fn();
+    const selectHome = vi.fn();
+    provideAttentionQueue({ fleetLanes: () => [waiting, running], setSelectedLaneId, selectHome });
+
+    const queue = attentionQueue()!;
+    expect(queue.rows().map((row) => row.lane.id)).toEqual([1]);
+    queue.open(1);
+    expect(setSelectedLaneId).toHaveBeenCalledWith(1);
+    queue.home();
+    expect(selectHome).toHaveBeenCalledTimes(1);
   });
 });

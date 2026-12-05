@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use repomon_core::model::{AgentSession, AgentStatus, FleetMessage, Lane};
 use serde_json::json;
@@ -13,6 +13,12 @@ use crate::inject::{self, AuditSeed, Expectation, Payload, SendOutcome};
 const DELIVERY_SWEEP: Duration = Duration::from_secs(1);
 // An uncertain attempt is not replayed, so surface its failure on the first occurrence.
 const FAILURE_NOTIFY_AFTER: u32 = 1;
+/// How often a delivery that was typed but not seen to be taken is looked at again.
+const CONFIRM_EVERY: Duration = Duration::from_secs(3);
+/// How long such a delivery may stay unconfirmed before it is reported as a problem. An agent on
+/// a starved machine can take many seconds to repaint; two minutes without the composer letting
+/// go of the mail is an agent that is stuck, not slow.
+const CONFIRM_FOR: Duration = Duration::from_secs(120);
 
 pub fn injection_line(message: &FleetMessage) -> String {
     let collapsed: String = message
@@ -115,6 +121,60 @@ enum AttemptOutcome {
     Delivered,
     Deferred,
     Failed(String),
+    /// The mail was typed into the pane and entered, but the composer was not seen to let go of
+    /// it in time. Neither delivered nor failed yet: see [`Unconfirmed`].
+    Unverified(Unconfirmed),
+}
+
+/// A delivery waiting to be confirmed after the fact. The push claim stays in place, so the body
+/// is never typed a second time; what is still open is only whether the agent took it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unconfirmed {
+    window: String,
+    /// The frame's tail, which sits in the composer until the mail is submitted.
+    marker: String,
+    /// The frame's opening, which stays on the pane once it is.
+    head: String,
+    /// What the injector said when it gave up waiting.
+    detail: String,
+    since: Instant,
+    next_look: Instant,
+    /// The attention event to raise if this never confirms.
+    alert: serde_json::Value,
+}
+
+/// What one later look at an unconfirmed delivery establishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    Delivered,
+    Waiting,
+    /// The composer is clear but the mail's opening is nowhere on the pane, or the wait ran out.
+    Lost,
+}
+
+/// `cleared` is whether the composer has let go of the frame (`None`: the pane could not be
+/// read), `opening_visible` whether the frame's opening is on the pane.
+fn confirmation(cleared: Option<bool>, opening_visible: bool, waited: Duration) -> Confirmation {
+    match cleared {
+        Some(true) if opening_visible => Confirmation::Delivered,
+        Some(true) => Confirmation::Lost,
+        _ if waited >= CONFIRM_FOR => Confirmation::Lost,
+        _ => Confirmation::Waiting,
+    }
+}
+
+/// Whether the mail frame's opening is on `window`'s pane, scrollback included.
+async fn opening_visible(ctx: &Ctx, window: &str, head: &str) -> bool {
+    let backend = ctx.backend.clone();
+    let capture_window = window.to_string();
+    let capture = tokio::task::spawn_blocking(move || {
+        backend.capture_named(
+            &capture_window,
+            repomon_core::agent::backend::CaptureOpts::last(2000),
+        )
+    })
+    .await;
+    matches!(capture, Ok(Ok(ref pane)) if crate::spawn_input::contains_head(pane, head))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,31 +242,22 @@ async fn try_deliver(
         subject: None,
         pane_excerpt: None,
     };
+    let marker = format!("[{}] [END REPOMAIL]", message.id);
+    let head = format!("[REPOMAIL id={}", message.id);
     match inject::verified_send(
         ctx,
         Expectation::IdleNoDialog,
         Payload::VerifiedLine {
             text: injection_line(message),
-            marker: format!("[{}] [END REPOMAIL]", message.id),
+            marker: marker.clone(),
         },
         seed,
     )
     .await
     {
         SendOutcome::Sent { .. } => {
-            let backend = ctx.backend.clone();
-            let capture_window = window.clone();
-            let capture = tokio::task::spawn_blocking(move || {
-                backend.capture_named(
-                    &capture_window,
-                    repomon_core::agent::backend::CaptureOpts::last(2000),
-                )
-            })
-            .await;
-            let head = format!("[REPOMAIL id={}", message.id);
-            if !matches!(capture, Ok(Ok(ref pane)) if crate::spawn_input::contains_head(pane, &head))
-            {
-                return AttemptOutcome::Failed("mail opening could not be verified; automatic replay suppressed, full body remains available in message_inbox(unread_only:false)".into());
+            if !opening_visible(ctx, &window, &head).await {
+                return AttemptOutcome::Failed(OPENING_UNVERIFIED.into());
             }
             match ctx
                 .store
@@ -227,9 +278,26 @@ async fn try_deliver(
                 Err(error) => AttemptOutcome::Failed(error.to_string()),
             }
         }
+        // Typed and entered, but the composer was still holding it when the injector stopped
+        // waiting. The claim stays (no second copy is ever typed) and the delivery worker keeps
+        // looking; calling this a failure marked mail undelivered that the agent had received.
+        SendOutcome::Failed { error, .. } if inject::is_unverified(&error) => {
+            let now = Instant::now();
+            AttemptOutcome::Unverified(Unconfirmed {
+                window,
+                marker,
+                head,
+                detail: error,
+                since: now,
+                next_look: now + CONFIRM_EVERY,
+                alert: delivery_failure_payload(lane, message),
+            })
+        }
         SendOutcome::Failed { error, .. } => AttemptOutcome::Failed(error),
     }
 }
+
+const OPENING_UNVERIFIED: &str = "mail opening could not be verified; automatic replay suppressed, full body remains available in message_inbox(unread_only:false)";
 
 /// Attempt one operator-requested delivery immediately. This overrides only the configured
 /// sender-class policy for this message; recipient resolution, idle/dialog safety, and the
@@ -258,6 +326,68 @@ pub(crate) async fn force_deliver(
                 .await;
             Err(error)
         }
+        // An operator asked for this one delivery and is waiting on the answer: look once more
+        // after a pause rather than hand the question to the background worker.
+        AttemptOutcome::Unverified(pending) => {
+            tokio::time::sleep(CONFIRM_EVERY).await;
+            let cleared =
+                inject::composer_cleared(ctx.backend.clone(), &pending.window, &pending.marker)
+                    .await
+                    .ok();
+            let visible = cleared == Some(true)
+                && opening_visible(ctx, &pending.window, &pending.head).await;
+            if confirmation(cleared, visible, Duration::ZERO) == Confirmation::Delivered {
+                return ctx
+                    .store
+                    .mark_message_push_delivered(message.id.clone())
+                    .await
+                    .map_err(|error| error.to_string());
+            }
+            Err(pending.detail)
+        }
+    }
+}
+
+/// Look again at every delivery that was typed but not yet seen to be taken, and settle those
+/// that can be settled: delivered once the composer has let go and the opening is on the pane,
+/// reported once the wait has run out.
+async fn confirm_unverified(ctx: &Ctx, unconfirmed: &mut HashMap<String, Unconfirmed>) {
+    let now = Instant::now();
+    let due: Vec<String> = unconfirmed
+        .iter()
+        .filter(|(_, pending)| now >= pending.next_look)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in due {
+        let Some(pending) = unconfirmed.get_mut(&id) else {
+            continue;
+        };
+        let cleared =
+            inject::composer_cleared(ctx.backend.clone(), &pending.window, &pending.marker)
+                .await
+                .ok();
+        let visible =
+            cleared == Some(true) && opening_visible(ctx, &pending.window, &pending.head).await;
+        match confirmation(cleared, visible, pending.since.elapsed()) {
+            Confirmation::Waiting => pending.next_look = Instant::now() + CONFIRM_EVERY,
+            Confirmation::Delivered => {
+                let _ = ctx.store.mark_message_push_delivered(id.clone()).await;
+                unconfirmed.remove(&id);
+            }
+            Confirmation::Lost => {
+                let error = if cleared == Some(true) {
+                    OPENING_UNVERIFIED.to_string()
+                } else {
+                    pending.detail.clone()
+                };
+                let _ = ctx
+                    .store
+                    .set_message_delivery_error(id.clone(), error)
+                    .await;
+                ctx.broadcast("event.notification", pending.alert.clone());
+                unconfirmed.remove(&id);
+            }
+        }
     }
 }
 
@@ -285,7 +415,12 @@ fn delivery_failure_payload(lane: &Lane, message: &FleetMessage) -> serde_json::
     })
 }
 
-async fn delivery_pass(ctx: &Ctx, failures: &mut HashMap<String, FailureState>) {
+async fn delivery_pass(
+    ctx: &Ctx,
+    failures: &mut HashMap<String, FailureState>,
+    unconfirmed: &mut HashMap<String, Unconfirmed>,
+) {
+    confirm_unverified(ctx, unconfirmed).await;
     let (inject_agents, inject_operator) = {
         let config = ctx.config.read().await;
         (config.message_inject_agents, config.message_inject_operator)
@@ -342,6 +477,9 @@ async fn delivery_pass(ctx: &Ctx, failures: &mut HashMap<String, FailureState>) 
                 failures.remove(&message.id);
             }
             AttemptOutcome::Deferred => {}
+            AttemptOutcome::Unverified(pending) => {
+                unconfirmed.insert(message.id.clone(), pending);
+            }
             AttemptOutcome::Failed(error) => {
                 let _ = ctx
                     .store
@@ -387,13 +525,14 @@ pub async fn delivery_worker(ctx: Arc<Ctx>) {
     let mut tick = tokio::time::interval(DELIVERY_SWEEP);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut failures = HashMap::new();
+    let mut unconfirmed = HashMap::new();
     loop {
         tokio::select! {
             _ = ctx.shutdown.notified() => return,
             _ = tick.tick() => {},
             _ = ctx.mail_delivery.notified() => {},
         }
-        delivery_pass(&ctx, &mut failures).await;
+        delivery_pass(&ctx, &mut failures, &mut unconfirmed).await;
     }
 }
 
@@ -574,6 +713,34 @@ mod tests {
         agent.sender.lane_id = Some(9);
         assert!(!injection_allowed(&agent, false, true));
         assert!(injection_allowed(&agent, true, false));
+    }
+
+    #[test]
+    fn an_unconfirmed_delivery_is_settled_by_what_the_pane_shows_not_by_the_first_deadline() {
+        let soon = Duration::from_secs(5);
+        // The composer has let go and the mail is on the pane: delivered, however late.
+        assert_eq!(
+            confirmation(Some(true), true, soon),
+            Confirmation::Delivered
+        );
+        assert_eq!(
+            confirmation(Some(true), true, CONFIRM_FOR * 2),
+            Confirmation::Delivered
+        );
+        // Still in the composer, or the pane could not be read: keep waiting, do not alert.
+        assert_eq!(
+            confirmation(Some(false), false, soon),
+            Confirmation::Waiting
+        );
+        assert_eq!(confirmation(None, false, soon), Confirmation::Waiting);
+        // Only a wait that has run out, or a clear composer with no trace of the mail, is a
+        // problem worth a person's attention.
+        assert_eq!(
+            confirmation(Some(false), false, CONFIRM_FOR),
+            Confirmation::Lost
+        );
+        assert_eq!(confirmation(None, false, CONFIRM_FOR), Confirmation::Lost);
+        assert_eq!(confirmation(Some(true), false, soon), Confirmation::Lost);
     }
 
     #[test]
