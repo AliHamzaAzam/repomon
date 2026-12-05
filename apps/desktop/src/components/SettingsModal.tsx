@@ -35,6 +35,7 @@ import PolicySettings, { type PolicySection } from "./PolicySettings";
 import ColorField from "./controls/ColorField";
 import Select from "./controls/Select";
 import Switch from "./controls/Switch";
+import { setTerminalClipboardWriteEnabled, terminalClipboardWriteEnabled } from "./terminalClipboard";
 import KeyboardHelp from "./KeyboardHelp";
 import { translateError } from "../ipc/errors";
 import Modal from "./Modal";
@@ -444,6 +445,7 @@ export default function SettingsModal(props: SettingsModalProps) {
   const [currentTheme, setCurrentTheme] = createSignal<Theme>(readTheme());
   const [activeSoundProfile, setActiveSoundProfile] = createSignal<SoundProfile>(readSoundProfile());
   const [terminalApp, setTerminalApp] = createSignal<TerminalAppearance>(readTerminalAppearance());
+  const [clipboardWrites, setClipboardWrites] = createSignal(terminalClipboardWriteEnabled());
   // Same formula TerminalPane uses to build a real pane's xterm theme, so this preview can
   // never drift from what a lane actually looks like -- see terminalSurfaceStyle in theme.ts.
   const terminalPreviewStyle = createMemo(() => terminalSurfaceStyle(terminalApp(), TERMINAL_CSS_VAR_TOKENS));
@@ -1595,6 +1597,16 @@ export default function SettingsModal(props: SettingsModalProps) {
                       <span class="inline-block h-3.5 w-[7px] animate-pulse bg-signal" aria-hidden="true" />
                     </p>
                   </div>
+
+                  <Switch
+                    label="Let programs in a pane set the clipboard"
+                    description="Allows the OSC 52 escape sequence to replace your clipboard, up to 100,000 characters. Anything printed in a pane can send it, so it stays off unless you rely on it. Programs can never read the clipboard this way."
+                    checked={clipboardWrites()}
+                    onChange={(value) => {
+                      setTerminalClipboardWriteEnabled(value);
+                      setClipboardWrites(terminalClipboardWriteEnabled());
+                    }}
+                  />
 
                   <div class="grid gap-x-6 gap-y-4 sm:grid-cols-2">
                     <div class="space-y-3">

@@ -8,6 +8,7 @@ import {
   createGuardedClipboardProvider,
   createTerminalClipboardAddon,
   isClipboardReadRequest,
+  setTerminalClipboardWriteEnabled,
   terminalClipboardWriteEnabled,
 } from "./terminalClipboard";
 
@@ -30,6 +31,23 @@ describe("the opt-in", () => {
     }
     localStorage.setItem(TERMINAL_CLIPBOARD_WRITE_KEY, "true");
     expect(terminalClipboardWriteEnabled()).toBe(true);
+  });
+
+  it("is turned on and off by the Settings switch through one setter", () => {
+    setTerminalClipboardWriteEnabled(true);
+    expect(localStorage.getItem(TERMINAL_CLIPBOARD_WRITE_KEY)).toBe("true");
+    expect(terminalClipboardWriteEnabled()).toBe(true);
+    setTerminalClipboardWriteEnabled(false);
+    expect(localStorage.getItem(TERMINAL_CLIPBOARD_WRITE_KEY)).toBeNull();
+    expect(terminalClipboardWriteEnabled()).toBe(false);
+  });
+
+  it("stays off when storage refuses the write", () => {
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("denied");
+    });
+    expect(() => setTerminalClipboardWriteEnabled(true)).not.toThrow();
+    expect(terminalClipboardWriteEnabled()).toBe(false);
   });
 
   it("reads as off when storage is unavailable", () => {

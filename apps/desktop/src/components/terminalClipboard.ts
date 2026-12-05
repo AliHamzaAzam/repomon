@@ -27,6 +27,16 @@ export function terminalClipboardWriteEnabled(): boolean {
   }
 }
 
+/** Turn OSC 52 clipboard writes on or off. Panes read the setting on every write. */
+export function setTerminalClipboardWriteEnabled(enabled: boolean): void {
+  try {
+    if (enabled) localStorage.setItem(TERMINAL_CLIPBOARD_WRITE_KEY, "true");
+    else localStorage.removeItem(TERMINAL_CLIPBOARD_WRITE_KEY);
+  } catch {
+    // Storage unavailable: the setting stays off, which is the safe side.
+  }
+}
+
 /** Whether an OSC 52 payload (`Pc;Pd`) asks for the clipboard instead of setting it. */
 export function isClipboardReadRequest(data: string): boolean {
   const args = data.split(";");
