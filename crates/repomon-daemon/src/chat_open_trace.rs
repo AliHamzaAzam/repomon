@@ -83,17 +83,13 @@ fn write_line(fields: std::fmt::Arguments<'_>) {
 /// write per format fragment, so writers that wake on the same alarm interleaved mid-line.
 fn append_line(path: &std::path::Path, fields: std::fmt::Arguments<'_>) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = repomon_core::private_fs::create_dir_all(parent);
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_BYTES) {
         let _ = std::fs::remove_file(path);
     }
     use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    if let Ok(mut file) = repomon_core::private_fs::open_append(path) {
         let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let _ = file.write_all(format!("{at} {fields}\n").as_bytes());
     }

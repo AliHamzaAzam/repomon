@@ -91,6 +91,10 @@ async fn run() {
     let db = args.data.unwrap_or_else(config::db_path);
     let socket = config::socket_path(&config);
 
+    // A release before this one created the config file, the database and the logs with default
+    // modes, readable by every account on the machine. Close them before anything is served.
+    repomon_core::private_fs::tighten_existing_state(&db);
+
     let store = match Store::open(&db) {
         Ok(s) => s,
         Err(e) => {
