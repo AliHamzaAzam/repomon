@@ -36,7 +36,7 @@ pub mod worktree_watch;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use repomon_core::agent::backend::{CaptureOpts, SessionBackend};
@@ -69,6 +69,9 @@ pub struct OverlaySession {
 pub struct OverlayCache {
     generation: u64,
     entry: Option<(Instant, Vec<Lane>)>,
+    /// The entry an invalidation retired, kept as the last known fleet for readers that would
+    /// rather answer promptly than wait out a slow recompute. Cleared by the next publish.
+    retained: Option<(Instant, Vec<Lane>)>,
 }
 
 impl OverlayCache {
@@ -76,6 +79,7 @@ impl OverlayCache {
         Self {
             generation: 0,
             entry: None,
+            retained: None,
         }
     }
 
@@ -87,16 +91,29 @@ impl OverlayCache {
         self.entry.as_ref()
     }
 
+    /// The newest overlay ever published, whether or not it has since been invalidated. It is the
+    /// last state every agent was seen in, so serving it can delay news but never invent an
+    /// absence; `None` only before the first publish.
+    pub(crate) fn last_known(&self) -> Option<&(Instant, Vec<Lane>)> {
+        self.entry.as_ref().or(self.retained.as_ref())
+    }
+
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.entry = None;
+        if let Some(entry) = self.entry.take() {
+            self.retained = Some(entry);
+        }
     }
 
     pub(crate) fn publish(&mut self, generation: u64, lanes: Vec<Lane>) -> bool {
         if self.generation != generation {
+            // Too old to serve as current: it began before a structural change. It still began
+            // after whatever is retained, so it is the better last known answer.
+            self.retained = Some((Instant::now(), lanes));
             return false;
         }
         self.entry = Some((Instant::now(), lanes));
+        self.retained = None;
         true
     }
 }
@@ -218,6 +235,12 @@ pub struct Ctx {
     /// callers miss the TTL cache at once (two clients polling `lane.list` plus the notify watcher),
     /// exactly one runs the expensive scan and the rest reuse its result instead of stampeding.
     pub overlay_flight: Mutex<()>,
+    /// Whether a background overlay recompute started by a prompt fleet read is still running.
+    /// At most one runs at a time, so a wedged tmux holds one probe, not one per poll.
+    pub overlay_refreshing: AtomicBool,
+    /// Bumped each time such a background recompute ends, published or not, so the readers that
+    /// started or joined it can stop waiting. See `rpc::lanes_with_agents_prompt`.
+    pub overlay_round: tokio::sync::watch::Sender<u64>,
     /// Expire or invalidate prompt captures on input so dismissed dialogs do not linger.
     pub prompt_cache: Mutex<HashMap<String, PromptCacheEntry>>,
     /// Per window: the last sniffed pane-content hash and when it last CHANGED - the stall
@@ -451,6 +474,8 @@ impl Ctx {
             cwds_sticky: Mutex::new(HashMap::new()),
             overlay_cache: Mutex::new(OverlayCache::new()),
             overlay_flight: Mutex::new(()),
+            overlay_refreshing: AtomicBool::new(false),
+            overlay_round: tokio::sync::watch::Sender::new(0),
             prompt_cache: Mutex::new(HashMap::new()),
             pane_seen: Mutex::new(HashMap::new()),
             gate_cache: Mutex::new(HashMap::new()),
