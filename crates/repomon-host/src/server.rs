@@ -57,6 +57,9 @@ pub fn create_instance(
     unsafe {
         ServerOptions::new()
             .first_pipe_instance(first)
+            // Local clients only, as on the daemon's own pipe: the DACL limits who, and this
+            // limits from where, so the pipe is never reachable over SMB.
+            .reject_remote_clients(true)
             .create_with_security_attributes_raw(pipe, &mut attrs as *mut _ as *mut c_void)
     }
 }
