@@ -127,13 +127,11 @@ fn cap_chars(s: &str, max_chars: usize) -> (String, bool) {
 
 /// The editable subset of the config exposed to the Settings view.
 fn config_json(cfg: &repomon_core::config::Config) -> Value {
-    let remote_token_masked = cfg.remote.token.as_ref().map(|token| {
-        if token.len() >= 8 {
-            format!("{}…{}", &token[..4], &token[token.len() - 4..])
-        } else {
-            "(set)".to_string()
-        }
-    });
+    let remote_token_masked = cfg
+        .remote
+        .token
+        .as_deref()
+        .map(repomon_core::config::mask_token);
     let mut value = json!({
         "accent": cfg.accent,
         "theme": cfg.theme,
@@ -4894,6 +4892,11 @@ pub async fn dispatch(
         }
         "push.register" => {
             let p: PushDevice = parse(params)?;
+            if !crate::push::valid_device_token(&p.device_token) {
+                return Err(RpcError::invalid_params(
+                    "device_token must be 64 to 200 hexadecimal characters",
+                ));
+            }
             ctx.store
                 .register_device(p.device_token)
                 .await

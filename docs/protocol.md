@@ -84,6 +84,11 @@ daemon restart).
 - **Checked before the WS upgrade completes** - `Authorization: Bearer <token>` header or a
   `?token=<token>` query parameter; anything else gets a 401 and no connection.
 - **Bind it privately** (the Tailscale IP). Any paired device's token exercises the full allowlist below.
+  The daemon and `repomon remote enable` print a warning for a bind of `0.0.0.0`, `::` or a public address;
+  such a bind still works.
+- **Connection limits.** At most 16 handshakes that have not yet authenticated are served at once, and at most
+  4 from one address; further connections are closed straight away. A client message larger than 1 MiB
+  closes the connection (the daemon's own messages are not limited this way).
 - `ping` → `"pong"` serves as an application-level keep-alive; events flow after `subscribe` exactly as
   on the Unix socket.
 - **Which agents a caller may launch.** The `agent` of `agent.spawn` and `agent.adopt` is a built-in kind, a
@@ -213,7 +218,7 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `remote.pair` | `{ name }` | `{ name, token, url }` - mints (or, for a name already paired, re-shows) that device's own revocable token and its `repomon://` pairing URL. Capped at 16 paired devices. Local socket only. |
 | `remote.devices` | - | `[{ name, role, created_at, last_seen_at? }]` - never includes the token. Local socket only. |
 | `remote.revoke` | `{ name }` | `{ revoked }` - `true` if a device by that name existed; drops it from the auth cache so live connections holding its token are kicked on their next request. Local socket only. |
-| `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent) |
+| `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent). The token must be 64 to 200 hex characters, or the call fails with invalid params |
 | `push.unregister` | `{ device_token }` | `null` |
 | `daemon.status` | - | `{ uptime_secs, repos, lanes, db_size_bytes, version, protocol_revision, capabilities }`; terminal checkpoint and stream-sequence support is advertised in `capabilities`. |
 | `daemon.shutdown` | - | `null` |

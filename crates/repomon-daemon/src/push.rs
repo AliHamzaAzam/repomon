@@ -15,6 +15,13 @@ use crate::Ctx;
 pub const CATEGORY_PROMPT: &str = "AGENT_PROMPT";
 pub const CATEGORY_ALERT: &str = "AGENT_ALERT";
 
+/// Whether `token` has the shape of an APNs device token: hex, 64 characters today, at most 200
+/// (Apple's documented ceiling of 100 bytes). `push.register` is reachable from a paired device,
+/// and anything else is not a token Apple will accept, only text to store and fan out to.
+pub fn valid_device_token(token: &str) -> bool {
+    (64..=200).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A ready APNs sender, built from a complete `[push]` config. `None` when push isn't
 /// (fully) configured - callers just skip sending.
 pub struct Push {
@@ -136,7 +143,7 @@ pub async fn send_all(ctx: &Ctx, title: &str, body: &str, category: &str, data: 
                     Ok(false) => {
                         tracing::info!(
                             "push: evicting dead device token {}…",
-                            &token[..8.min(token.len())]
+                            token.chars().take(8).collect::<String>()
                         );
                         let _ = ctx.store.unregister_device(token).await;
                     }
@@ -145,4 +152,23 @@ pub async fn send_all(ctx: &Ctx, title: &str, body: &str, category: &str, data: 
             }
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_device_token;
+
+    #[test]
+    fn only_hex_tokens_of_a_plausible_length_are_accepted() {
+        assert!(valid_device_token(&"a1".repeat(32)));
+        assert!(valid_device_token(&"AB".repeat(100)));
+        assert!(!valid_device_token(&"a".repeat(63)));
+        assert!(!valid_device_token(&"a".repeat(201)));
+        assert!(!valid_device_token(""));
+        // A multi-byte character must be refused, not sliced into later.
+        let mut odd = "a".repeat(63);
+        odd.push('é');
+        assert!(!valid_device_token(&odd));
+        assert!(!valid_device_token(&format!("{}zz", "a".repeat(62))));
+    }
 }

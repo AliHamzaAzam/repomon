@@ -238,6 +238,11 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         if remote.enabled {
             match remote.bind {
                 Some(bind) => {
+                    if let Some(warning) =
+                        repomon_core::config::remote_bind_exposure(&bind).warning(&bind)
+                    {
+                        tracing::warn!("{warning}");
+                    }
                     // Seed authentication before accepting clients, under the mutation lock to
                     // avoid publishing stale state.
                     {

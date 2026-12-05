@@ -93,6 +93,7 @@ async fn bridge_round_trips_rpc_and_events_with_token() {
     assert_eq!(resp["result"], json!([]));
 
     // Device registration for push round-trips (idempotent re-register, then unregister).
+    let device_token = "feedcafe".repeat(8);
     for (id, method) in [
         (10, "push.register"),
         (11, "push.register"),
@@ -100,7 +101,7 @@ async fn bridge_round_trips_rpc_and_events_with_token() {
     ] {
         ws.send(Message::text(
             json!({"jsonrpc":"2.0","id":id,"method":method,
-                   "params":{"device_token":"feedcafe"}})
+                   "params":{"device_token":device_token}})
             .to_string(),
         ))
         .await
@@ -111,6 +112,22 @@ async fn bridge_round_trips_rpc_and_events_with_token() {
         };
         assert!(resp["error"].is_null(), "{method} errored: {resp}");
     }
+    // Text that is not an APNs token is refused rather than stored and pushed to.
+    ws.send(Message::text(
+        json!({"jsonrpc":"2.0","id":13,"method":"push.register",
+               "params":{"device_token":"feedcafe"}})
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let resp: Value = match ws.next().await.unwrap().unwrap() {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        m => panic!("unexpected frame: {m:?}"),
+    };
+    assert!(
+        !resp["error"].is_null(),
+        "a short token was accepted: {resp}"
+    );
 
     ws.send(Message::text(
         json!({"jsonrpc":"2.0","id":3,"method":"subscribe"}).to_string(),

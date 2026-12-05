@@ -836,6 +836,10 @@ fn handle_remote_config(cmd: RemoteCmd) -> Result<()> {
             cfg.remote.enabled = true;
             cfg.save_to(&path)?;
             println!("remote bridge enabled on ws://{bind}");
+            if let Some(warning) = repomon_core::config::remote_bind_exposure(&bind).warning(&bind)
+            {
+                eprintln!("warning: {warning}");
+            }
             println!("apply with: repomon daemon restart");
             println!("then pair your phone with: repomon remote pair");
         }
@@ -864,8 +868,7 @@ fn handle_remote_config(cmd: RemoteCmd) -> Result<()> {
             };
             let bind = cfg.remote.bind.as_deref().unwrap_or("(unset)");
             let token = match &cfg.remote.token {
-                Some(t) if t.len() >= 8 => format!("{}…{}", &t[..4], &t[t.len() - 4..]),
-                Some(_) => "(set)".into(),
+                Some(t) => repomon_core::config::mask_token(t),
                 None => "(unset)".into(),
             };
             println!("remote: {state}");
