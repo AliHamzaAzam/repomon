@@ -679,7 +679,9 @@ pub enum RemoteCmd {
     /// mints a named, individually-revocable per-device token via the daemon instead of encoding
     /// the shared config token.
     Pair {
-        /// Pair this named device with its own revocable token (via the daemon).
+        /// Pair this named device with its own revocable token (via the daemon). The token is
+        /// shown once; rerunning for a name that is already paired issues a new token and the
+        /// old one stops working.
         #[arg(long)]
         name: Option<String>,
     },
@@ -907,8 +909,10 @@ fn render_pair_qr(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// `repomon remote pair --name <device>` - mint (or re-show) this device's own revocable token via
-/// the daemon and print its QR.
+/// `repomon remote pair --name <device>` - mint this device's own revocable token via the daemon
+/// and print its QR. The daemon keeps only a hash of the token, so this is the one time it is
+/// shown; for a name that is already paired, the daemon issues a new token and the old one stops
+/// working.
 async fn remote_pair_named(config: &Config, socket: Option<PathBuf>, name: String) -> Result<()> {
     let client = crate::ensure_daemon(config, socket).await?;
     let resp = client
@@ -918,8 +922,24 @@ async fn remote_pair_named(config: &Config, socket: Option<PathBuf>, name: Strin
         .get("url")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("daemon returned no pairing url"))?;
+    let rotated = resp
+        .get("rotated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     render_pair_qr(url)?;
-    println!("paired device '{name}'. revoke with `repomon remote revoke {name}`");
+    if rotated {
+        println!(
+            "device '{name}' was already paired: its token cannot be shown again, so it was \
+             replaced with this new one. the old token no longer connects; scan this QR on \
+             '{name}' to reconnect it."
+        );
+    } else {
+        println!("paired device '{name}'.");
+    }
+    println!(
+        "this QR is shown only once. to pair again later, rerun this command (it issues a new \
+         token). revoke with `repomon remote revoke {name}`"
+    );
     Ok(())
 }
 

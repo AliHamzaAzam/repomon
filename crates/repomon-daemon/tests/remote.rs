@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use repomon_core::agent::backend::SpawnSpec;
+use repomon_core::store::remote_token_hash;
 use repomon_core::{Config, Store, TmuxRuntime};
 use repomon_daemon::bytes_stream::WatchEntry;
 use repomon_daemon::conn::{ConnKind, ConnSession};
@@ -43,10 +44,10 @@ async fn start_bridge(token: &str) -> (Arc<Ctx>, String) {
     let store = Store::open_in_memory().unwrap();
     let ctx = TestCtx::create(store, Config::default(), None);
 
-    ctx.remote_tokens
+    ctx.remote_token_hashes
         .write()
         .unwrap()
-        .push((token.to_string(), None));
+        .push((remote_token_hash(token), None));
     let addr = serve(ctx.clone()).await;
     (ctx, addr)
 }
@@ -318,10 +319,10 @@ async fn handshake_bad_version_gets_426_with_supported_version() {
 async fn handshake_deadline_drops_a_dribbling_client_and_frees_the_slot() {
     let store = Store::open_in_memory().unwrap();
     let ctx = TestCtx::create(store, Config::default(), None);
-    ctx.remote_tokens
+    ctx.remote_token_hashes
         .write()
         .unwrap()
-        .push(("tok".to_string(), None));
+        .push((remote_token_hash("tok"), None));
     let addr = serve_with_timeout(ctx.clone(), Duration::from_millis(200)).await;
 
     // Connect and send only a partial request head (no terminating CRLFCRLF), then go quiet.
@@ -362,10 +363,10 @@ async fn bridge_authenticates_a_named_device_and_stamps_last_seen() {
     let ctx = TestCtx::create(store, Config::default(), None);
     // Pair a device, seed its token into the auth cache with the device name.
     let dev = ctx.store.remote_device_pair("phone").await.unwrap();
-    ctx.remote_tokens
+    ctx.remote_token_hashes
         .write()
         .unwrap()
-        .push((dev.token.clone(), Some("phone".into())));
+        .push((remote_token_hash(&dev.token), Some("phone".into())));
     let addr = serve(ctx.clone()).await;
 
     let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/?token={}", dev.token))
@@ -394,6 +395,58 @@ async fn bridge_authenticates_a_named_device_and_stamps_last_seen() {
     );
 }
 
+/// The upgrade path for an already paired phone: a database written before device tokens were
+/// hashed holds the token in plaintext. Opening it with this build converts the row, and the phone
+/// still connects over the bridge with the token it already holds, with no re-pairing.
+#[tokio::test]
+async fn a_device_paired_before_hashing_still_connects_after_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repomon.db");
+    let token = "c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00c0ffee00";
+    {
+        // The schema as the last release before the hashing migration left it, with the phone's
+        // token stored in plaintext.
+        repomon_core::store::create_at_schema_version(&path, 35).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO remote_devices(name, token, role, created_at, last_seen_at)
+             VALUES('phone', ?1, 'full', '2026-11-01T10:00:00Z', NULL)",
+            [token],
+        )
+        .unwrap();
+    }
+    // Open it as an upgrading daemon does, which runs the hashing migration.
+    let store = Store::open(&path).unwrap();
+    let ctx = TestCtx::create(store, Config::default(), None);
+    {
+        let _guard = ctx.remote_mutate_lock.lock().await;
+        rpc::refresh_remote_tokens(&ctx).await.unwrap();
+    }
+    assert_eq!(
+        *ctx.remote_token_hashes.read().unwrap(),
+        vec![(remote_token_hash(token), Some("phone".to_string()))]
+    );
+    let addr = serve(ctx.clone()).await;
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/?token={token}"))
+        .await
+        .expect("the pre-upgrade token still authorizes");
+    ws.send(Message::text(
+        json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(recv_json(&mut ws).await["result"], json!("pong"));
+
+    // The digest itself is not a credential: presenting it is refused.
+    let refused = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/?token={}",
+        remote_token_hash(token)
+    ))
+    .await;
+    assert!(refused.is_err(), "the stored hash must not authenticate");
+}
+
 #[tokio::test]
 async fn bridge_kicks_a_revoked_token_mid_session() {
     let (ctx, addr) = start_bridge("live-token").await;
@@ -409,7 +462,7 @@ async fn bridge_kicks_a_revoked_token_mid_session() {
     assert_eq!(recv_json(&mut ws).await["result"], json!("pong"));
 
     // Revoke: drop the token from the auth cache (what `remote.revoke` does via refresh).
-    ctx.remote_tokens.write().unwrap().clear();
+    ctx.remote_token_hashes.write().unwrap().clear();
 
     // The next request is refused with -32000 "device revoked", then the socket closes.
     ws.send(Message::text(
@@ -457,7 +510,7 @@ async fn bridge_stops_events_to_a_silently_revoked_device() {
 
     // Revoke by clearing the auth cache (what `remote.revoke` does via refresh). The device sends
     // NO further request, so only the event-forward arm can notice.
-    ctx.remote_tokens.write().unwrap().clear();
+    ctx.remote_token_hashes.write().unwrap().clear();
 
     // The next event must NOT reach the device: the forward arm re-checks the token, finds it gone,
     // and closes the socket. The client sees a close (or EOF/err), never the event frame.
@@ -491,14 +544,29 @@ async fn remote_pair_list_revoke_round_trip_over_dispatch() {
     // parameters.
     let url = pair["url"].as_str().unwrap();
     assert_eq!(url, &format!("repomon://?name=phone#{token}"));
-    assert_eq!(ctx.remote_tokens.read().unwrap().len(), 1);
+    assert_eq!(ctx.remote_token_hashes.read().unwrap().len(), 1);
 
-    // re-pair the same name is idempotent (same token, no second cache entry).
+    assert_eq!(pair["rotated"], json!(false));
+    // The cache holds the token's digest, never the token itself.
+    assert_eq!(
+        ctx.remote_token_hashes.read().unwrap()[0],
+        (remote_token_hash(token), Some("phone".to_string()))
+    );
+
+    // Re-pairing the same name cannot re-show the stored token (only its hash is kept), so it
+    // rotates: a new token replaces the old one in the cache, with no second entry.
     let again = rpc::dispatch(&ctx, &sess, "remote.pair", Some(json!({ "name": "phone" })))
         .await
         .unwrap();
-    assert_eq!(pair["token"], again["token"]);
-    assert_eq!(ctx.remote_tokens.read().unwrap().len(), 1);
+    assert_eq!(again["rotated"], json!(true));
+    assert_ne!(pair["token"], again["token"]);
+    assert_eq!(
+        *ctx.remote_token_hashes.read().unwrap(),
+        vec![(
+            remote_token_hash(again["token"].as_str().unwrap()),
+            Some("phone".to_string())
+        )]
+    );
 
     let devices = rpc::dispatch(&ctx, &sess, "remote.devices", None)
         .await
@@ -520,7 +588,7 @@ async fn remote_pair_list_revoke_round_trip_over_dispatch() {
     .await
     .unwrap();
     assert_eq!(rev["revoked"], json!(true));
-    assert!(ctx.remote_tokens.read().unwrap().is_empty());
+    assert!(ctx.remote_token_hashes.read().unwrap().is_empty());
 
     let rev2 = rpc::dispatch(
         &ctx,
@@ -572,7 +640,7 @@ async fn concurrent_pair_and_revoke_leave_the_cache_consistent() {
         .map(|d| d.name)
         .collect();
     let cache_names: HashSet<String> = ctx
-        .remote_tokens
+        .remote_token_hashes
         .read()
         .unwrap()
         .iter()
@@ -715,9 +783,9 @@ async fn bytes_events_are_delivered_per_connection() {
     let phone = ctx.store.remote_device_pair("phone").await.unwrap();
     let ipad = ctx.store.remote_device_pair("ipad").await.unwrap();
     {
-        let mut toks = ctx.remote_tokens.write().unwrap();
-        toks.push((phone.token.clone(), Some("phone".into())));
-        toks.push((ipad.token.clone(), Some("ipad".into())));
+        let mut toks = ctx.remote_token_hashes.write().unwrap();
+        toks.push((remote_token_hash(&phone.token), Some("phone".into())));
+        toks.push((remote_token_hash(&ipad.token), Some("ipad".into())));
     }
     let addr = serve(ctx.clone()).await;
 
@@ -789,10 +857,10 @@ async fn output_events_are_delivered_per_connection() {
     let ipad = ctx.store.remote_device_pair("ipad").await.unwrap();
     let laptop = ctx.store.remote_device_pair("laptop").await.unwrap();
     {
-        let mut toks = ctx.remote_tokens.write().unwrap();
-        toks.push((phone.token.clone(), Some("phone".into())));
-        toks.push((ipad.token.clone(), Some("ipad".into())));
-        toks.push((laptop.token.clone(), Some("laptop".into())));
+        let mut toks = ctx.remote_token_hashes.write().unwrap();
+        toks.push((remote_token_hash(&phone.token), Some("phone".into())));
+        toks.push((remote_token_hash(&ipad.token), Some("ipad".into())));
+        toks.push((remote_token_hash(&laptop.token), Some("laptop".into())));
     }
     let addr = serve(ctx.clone()).await;
 

@@ -232,7 +232,7 @@ async fn handle_conn(
     };
     // Authenticated: this connection no longer counts against the handshake limits.
     drop(pending);
-    let (conn_token, device_name) = identity;
+    let (conn_token_hash, device_name) = identity;
 
     // Hand the post-handshake socket to tungstenite for the framed protocol, with the inbound
     // limits from `remote_ws_config`.
@@ -285,7 +285,7 @@ async fn handle_conn(
                 let id = req.id;
                 // Live revocation: if this connection's token has been revoked since the
                 // handshake (dropped from the auth cache), refuse this request and close.
-                if !token_present(&ctx, &conn_token) {
+                if !token_present(&ctx, &conn_token_hash) {
                     let resp = Response::err(id, RpcError::new(-32000, "device revoked"));
                     send_json(&mut sink, &resp).await?;
                     break;
@@ -322,7 +322,7 @@ async fn handle_conn(
                 Ok(value) => {
                     // Recheck tokens during forwarding so a revoked silent client cannot retain its
                     // event stream.
-                    if !token_present(&ctx, &conn_token) {
+                    if !token_present(&ctx, &conn_token_hash) {
                         break;
                     }
                     // Filter against this connection’s requested streams before awaiting delivery.
@@ -369,8 +369,8 @@ async fn negotiate(
         return Ok(None);
     };
 
-    // Authenticate before upgrading and retain the matched token and device identity for revocation
-    // checks.
+    // Authenticate before upgrading and retain the matched token digest and device identity for
+    // revocation checks.
     let Some(identity) = authorize(&req, ctx) else {
         write_simple_response(stream, 401, "Unauthorized", &[]).await?;
         return Ok(None);
@@ -536,26 +536,30 @@ async fn write_simple_response(
     stream.shutdown().await
 }
 
-/// Returns the matched token and optional device name from the auth cache, or None for an
-/// unauthorized handshake.
+/// Returns the presented token's SHA-256 and optional device name when it matches the auth cache,
+/// or None for an unauthorized handshake. The cache holds only digests, so the presented token is
+/// hashed and the digests are compared in constant time, every entry checked.
 fn authorize(req: &http::Request<()>, ctx: &Ctx) -> Option<(String, Option<String>)> {
-    let presented = presented_token(req)?;
-    let tokens = ctx.remote_tokens.read().unwrap();
-    for (tok, name) in tokens.iter() {
-        if constant_time_eq(presented.as_bytes(), tok.as_bytes()) {
-            return Some((presented, name.clone()));
+    let presented = repomon_core::store::remote_token_hash(&presented_token(req)?);
+    let hashes = ctx.remote_token_hashes.read().unwrap();
+    let mut matched = None;
+    for (hash, name) in hashes.iter() {
+        if constant_time_eq(presented.as_bytes(), hash.as_bytes()) && matched.is_none() {
+            matched = Some(name.clone());
         }
     }
-    None
+    matched.map(|name| (presented, name))
 }
 
-/// Whether a token is still in the auth cache - the live-revocation check on each request.
-fn token_present(ctx: &Ctx, token: &str) -> bool {
-    ctx.remote_tokens
+/// Whether a token digest is still in the auth cache: the live-revocation check on each request.
+fn token_present(ctx: &Ctx, token_hash: &str) -> bool {
+    ctx.remote_token_hashes
         .read()
         .unwrap()
         .iter()
-        .any(|(t, _)| constant_time_eq(token.as_bytes(), t.as_bytes()))
+        .fold(false, |found, (h, _)| {
+            constant_time_eq(token_hash.as_bytes(), h.as_bytes()) | found
+        })
 }
 
 /// Reads the bearer header or raw query token without percent-decoding because minted tokens are
