@@ -463,7 +463,16 @@ pub async fn gate(
             ctx.roles.count_action(key, *max_actions)?;
         }
         // A controller's destructive call waits for a human instead of running.
-        if crate::approvals::HELD_METHODS.contains(&method) {
+        // The one exception: an attended controller's merge, when the human has switched the
+        // hold off in config. The refusals a held merge would get (the controller lane, a
+        // missing lane) still apply.
+        let merge_unheld = method == "lane.merge"
+            && !*unattended
+            && !ctx.config.read().await.repomind.merge_needs_approval;
+        if merge_unheld {
+            let empty = Value::Null;
+            crate::approvals::describe(ctx, method, params.unwrap_or(&empty)).await?;
+        } else if crate::approvals::HELD_METHODS.contains(&method) {
             return match crate::approvals::hold(ctx, method, params.cloned(), *unattended).await {
                 Ok((value, true)) => Ok(Gate::Respond(value)),
                 Ok((value, false)) => {

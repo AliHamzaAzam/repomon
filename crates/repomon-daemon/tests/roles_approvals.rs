@@ -441,6 +441,93 @@ async fn a_rejected_merge_does_nothing_and_an_unattended_run_is_refused() {
     assert!(msg.contains("unattended"), "{msg}");
 }
 
+/// With `[repomind] merge_needs_approval` switched off, an attended controller's merge runs
+/// without a human, as it did before merges were held. Its delete is still held, and an
+/// unattended run still cannot merge.
+#[tokio::test]
+async fn the_merge_hold_can_be_switched_off_for_attended_controllers_only() {
+    let d = boot("mergeoff").await;
+    let mut local = connect(&d.sock).await;
+    let set = call(
+        &mut local,
+        1,
+        "config.set",
+        Some(json!({ "merge_needs_approval": false })),
+    )
+    .await;
+    assert!(set.error.is_none(), "{:?}", set.error);
+    let shown = call(&mut local, 2, "config.get", None)
+        .await
+        .result
+        .unwrap();
+    assert_eq!(shown["merge_needs_approval"], false);
+
+    let credential = d
+        .store
+        .create_controller_credential(None, None, 100, false)
+        .await
+        .unwrap();
+    let mut controller = connect(&d.sock).await;
+    call(
+        &mut controller,
+        1,
+        "client.identify",
+        Some(json!({ "controller_token": credential })),
+    )
+    .await;
+    // The merge itself may succeed or fail on its merits; what matters is that it ran.
+    let merged = call(
+        &mut controller,
+        2,
+        "lane.merge",
+        Some(json!({ "lane_id": d.lane_id })),
+    )
+    .await;
+    if let Some(result) = &merged.result {
+        assert!(result.get("held").is_none(), "{result}");
+    }
+    let pending = call(&mut local, 3, "pending_approval.list", None)
+        .await
+        .result
+        .unwrap();
+    assert!(pending["approvals"].as_array().unwrap().is_empty());
+
+    let held = call(
+        &mut controller,
+        3,
+        "lane.delete",
+        Some(json!({ "lane_id": d.lane_id })),
+    )
+    .await
+    .result
+    .expect("a delete is still held");
+    assert_eq!(held["held"], true);
+
+    let unattended = d
+        .store
+        .create_controller_credential(None, None, 100, true)
+        .await
+        .unwrap();
+    let mut standing = connect(&d.sock).await;
+    call(
+        &mut standing,
+        1,
+        "client.identify",
+        Some(json!({ "controller_token": unattended })),
+    )
+    .await;
+    let msg = refused(
+        &call(
+            &mut standing,
+            2,
+            "lane.merge",
+            Some(json!({ "lane_id": d.lane_id })),
+        )
+        .await,
+    );
+    assert!(msg.contains("unattended"), "{msg}");
+}
+
 /// The cap lives in the daemon, keyed by credential: a bridge that reconnects (or restarts with
 /// the same credential) keeps its count.
 #[tokio::test]

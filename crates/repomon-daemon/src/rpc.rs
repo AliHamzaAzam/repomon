@@ -178,6 +178,7 @@ fn config_json(cfg: &repomon_core::config::Config) -> Value {
         "supervision": cfg.supervision,
     });
     value["session_naming"] = json!(cfg.session_naming);
+    value["merge_needs_approval"] = json!(cfg.repomind.merge_needs_approval);
     value["agent_views"] = json!(cfg.agent_views);
     value["agent_status_rows"] = json!(cfg.agent_status_rows);
     value["message_hop_refresh_senders"] = json!(cfg.message_hop_refresh_senders);
@@ -948,6 +949,8 @@ struct ConfigSet {
     auto_continue_message: Option<String>,
     #[serde(default)]
     session_naming: Option<bool>,
+    #[serde(default)]
+    merge_needs_approval: Option<bool>,
     #[serde(default)]
     default_agent: Option<String>,
     #[serde(default)]
@@ -3451,6 +3454,9 @@ pub async fn dispatch(
                 }
                 if let Some(b) = p.session_naming {
                     cfg.session_naming = b;
+                }
+                if let Some(b) = p.merge_needs_approval {
+                    cfg.repomind.merge_needs_approval = b;
                 }
                 if let Some(d) = p.default_agent {
                     cfg.default_agent = Some(d);

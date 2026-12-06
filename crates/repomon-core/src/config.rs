@@ -287,6 +287,10 @@ pub struct RepomindConfig {
     /// four characters to a token; over budget, the journal is dropped first, then profile
     /// notes, then plans, and the document names what it cut.
     pub boot_budget_tokens: usize,
+    /// Whether a controller's merge waits for a human. On by default. Off lets an attended
+    /// controller at the autonomous level merge at once, as it did before merges were held.
+    /// Deletes and approval rule changes are held either way, and an unattended run never merges.
+    pub merge_needs_approval: bool,
 }
 
 impl Default for RepomindConfig {
@@ -297,6 +301,7 @@ impl Default for RepomindConfig {
             max_controllers: DEFAULT_MAX_CONTROLLERS,
             basic_memory_config: None,
             boot_budget_tokens: DEFAULT_BOOT_BUDGET_TOKENS,
+            merge_needs_approval: true,
         }
     }
 }

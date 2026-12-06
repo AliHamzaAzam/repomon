@@ -160,7 +160,7 @@ fn sweep(ctx: &Ctx) {
 
 /// What a human reads to decide, and the lane it is about. Refuses outright what no human may
 /// approve here: anything on the controller lane, which holds the fleet's memory.
-async fn describe(
+pub(crate) async fn describe(
     ctx: &Ctx,
     action: &str,
     params: &Value,

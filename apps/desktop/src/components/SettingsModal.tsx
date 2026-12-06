@@ -115,6 +115,7 @@ const GENERAL_TOGGLES: Array<[keyof ConfigView, string, string]> = [
   ["auto_continue", "Auto-continue rate-limited agents", "When an agent pauses on a usage limit, resume it at the reset time with the message above."],
   ["spawn_prompt", "Prompt for agent on spawn", "Ask which agent to start each time. Off starts the default agent at once."],
   ["session_naming", "Name sessions with a local model", "Downloads a small model once (about 400 MB), then names each session on the CPU, one at a time, deferred while the machine is busy."],
+  ["merge_needs_approval", "Ask before the orchestrator merges", "Holds each merge the orchestrator requests until you approve it on Home. Off lets it merge on its own at the autonomous level. Deletes always wait for you."],
   ["usage_probe", "Probe account usage", "Runs each agent CLI in the background to read its rate limits. Off leaves the usage meters empty."],
   ["expand_agents", "Expand multi-agent lanes", "Show one sidebar row per agent in a lane instead of a single row with a count."],
   ["embedded_pty", "Embedded terminal renderer", "Draw terminals from the live byte stream, falling back to captured screens when it is unavailable."],

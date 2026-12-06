@@ -323,6 +323,10 @@ filter.
 toggles (auto-continue rate-limited agents, prompt on spawn, name sessions with a local model, probe account usage,
 expand multi-agent lanes, embedded terminal renderer). The updater lives at the bottom.
 
+**Ask before the orchestrator merges** (`merge_needs_approval` under `[repomind]` in `config.toml`, on by default)
+holds each merge repomind requests until you approve it on Home. Off lets an attended repomind merge on its own at the
+autonomous level. Deletes and approval rule changes are held either way, and a scheduled run never merges.
+
 **Name sessions with a local model** (`session_naming` in `config.toml`, on by default) gives each new agent session a
 short title derived from its first prompt. The daemon runs a small language model for this on the CPU; nothing is sent
 to a service. The model (Qwen2.5 0.5B, about 400 MB) is downloaded from Hugging Face the first time a session needs a

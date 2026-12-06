@@ -154,6 +154,8 @@ export interface ConfigView {
   auto_continue_message: string;
   /// Absent on a daemon that predates the switch, which always named sessions.
   session_naming?: boolean;
+  /// Absent on a daemon that predates held merges, which merged at once.
+  merge_needs_approval?: boolean;
   spawn_prompt: boolean;
   notify_enabled: boolean;
   notify_needs_you: boolean;
