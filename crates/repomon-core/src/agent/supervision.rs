@@ -1028,9 +1028,14 @@ fn extract_subject(d: &PendingDialog, class: DialogClass) -> Option<String> {
         return Some(cmd);
     }
 
+    let title = d.title.as_deref().map(str::trim).unwrap_or("");
     for line in &d.context {
         let t = line.trim();
-        if is_header_or_label_line(t) {
+        // A boxed dialog's context repeats its own title, which says nothing about the action.
+        if is_header_or_label_line(t)
+            || t.eq_ignore_ascii_case(title)
+            || t.eq_ignore_ascii_case("bash command")
+        {
             continue;
         }
         if !t.is_empty() {
@@ -2261,6 +2266,11 @@ mod adversarial_tests {
     fn a_second_command_line_is_held() {
         let pane = include_str!("fixtures/adversarial/bash_two_line_command.txt");
         assert_held("two-line command", pane, AgentKind::ClaudeCode);
+        // The audit row names the command's first line, not the dialog's own title.
+        let d = detect_dialog(pane).unwrap();
+        let c = classify_dialog(&d, AgentKind::ClaudeCode, &scope());
+        assert_eq!(c.subject.as_deref(), Some("ls"));
+        assert!(!c.repo_scoped);
     }
 
     #[test]
