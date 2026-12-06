@@ -22,9 +22,18 @@ JSON-RPC 2.0 over a Unix domain socket on macOS/Linux or a named pipe on Windows
 Test it by hand on macOS: `nc -U "${XDG_RUNTIME_DIR:-$HOME/Library/Application Support/repomon/run}/repomon.sock"`
 and send framed JSON, or use the `repomon` CLI which speaks this protocol.
 
-For one migration release, clients targeting the default endpoint try the old `/tmp/repomon-$USER.sock`
-listener if the new endpoint is absent or refuses a connection, and log a deprecation warning. New daemons
-always bind the resolved runtime endpoint; `--socket` and `socket_path` still override it.
+Clients connect to the resolved endpoint and nowhere else. An earlier release also tried
+`/tmp/repomon-$USER.sock` when the endpoint was absent or refused a connection; that fallback is gone, because
+any local user can bind a name in a shared temporary directory and would then be spoken to as the daemon.
+Daemons always bind the resolved runtime endpoint; `--socket` and `socket_path` still override it, for the
+daemon and its clients alike.
+
+The socket is created with mode `0600`, and the daemon refuses to bind in a directory owned by another user or
+one that others can write to without the sticky bit. Each accepted connection's peer credentials are checked:
+only the daemon's own user and root are served. Frames are read as they arrive, so a length prefix alone
+cannot make the daemon reserve the 64 MiB maximum. The config file, the database (with its `-wal` and `-shm`
+files) and the logs are created owner only, and the daemon tightens copies left readable by an older release
+when it starts.
 
 Every ten minutes, the daemon checks its listener pathname against the device and inode captured when it
 bound. If the pathname is removed, the still-running daemon binds a replacement listener at the same path,
@@ -75,6 +84,11 @@ daemon restart).
 - **Checked before the WS upgrade completes** - `Authorization: Bearer <token>` header or a
   `?token=<token>` query parameter; anything else gets a 401 and no connection.
 - **Bind it privately** (the Tailscale IP). Any paired device's token exercises the full allowlist below.
+  The daemon and `repomon remote enable` print a warning for a bind of `0.0.0.0`, `::` or a public address;
+  such a bind still works.
+- **Connection limits.** At most 16 handshakes that have not yet authenticated are served at once, and at most
+  4 from one address; further connections are closed straight away. A client message larger than 1 MiB
+  closes the connection (the daemon's own messages are not limited this way).
 - `ping` → `"pong"` serves as an application-level keep-alive; events flow after `subscribe` exactly as
   on the Unix socket.
 - **Which agents a caller may launch.** The `agent` of `agent.spawn` and `agent.adopt` is a built-in kind, a
@@ -98,6 +112,9 @@ daemon restart).
   orchestrator's `start`/`stop`/`watch`/`resize` (spawning/killing repomind and its pane geometry stay
   local), and credential minting (`remote.*`). Anything else answers `-32601` `"not permitted over remote
   bridge"`.
+- **Windows a remote call may address.** Every `agent.*` call that names a `window`, and `supervision.nudge`,
+  must name one of `lane_id`'s own windows: an agent window (`lane-<id>` or `lane-<id>-<slot>`) or one of the
+  lane's plain shells (`term-<id>-<n>`); anything else is `invalid_params`. A remote `agent.spawn` into the controller lane is refused like `orchestrator.start`.
 - **Per-connection viewports and byte watches.** Each connection (Unix socket or WebSocket) owns its own
   `viewport.set` state and its own `agent.watch_bytes` windows - an iPhone, an iPad, and the Mac TUI can
   each hold a different view (or watch the same window) at once without clobbering one another. The
@@ -164,7 +181,8 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `agent.add` | `{ name, command }` | `null` (upsert a custom agent; rejects built-in names; persists to config.toml) |
 | `agent.remove` | `{ name }` | `null` (drop a custom agent; clears it as default; rejects built-ins) |
 | `agent.set_default` | `{ name? }` | `null` (set/clear the New Lane default; `name` may be a built-in or custom) |
-| `agent.spawn` | `{ lane_id, agent, task?, effort?, mode?, model?, identity_token? }` | `{ lane_id, window, agent, role? }`. `role` is `"controller"` when `lane_id` is the repomind controller lane, and absent otherwise. A controller is launched with `REPOMON_MCP_MODE=orchestrator` (the full fleet catalog) and counted against `[repomind] max_controllers`; `identity_token` is the caller's own MCP identity, and a caller whose identity belongs to another lane is refused with `invalid_params` when it targets the controller lane. |
+| `agent.spawn` | `{ lane_id, agent, task?, effort?, mode?, model?, identity_token? }` | `{ lane_id, window, agent, role? }`. `role` is `"controller"` when `lane_id` is the repomind controller lane, and absent otherwise. A controller is launched with `REPOMON_MCP_MODE=orchestrator` (the full fleet catalog) and counted against `[repomind] max_controllers`. The MCP bridge serves the full catalog only when
+`REPOMON_MCP_MODE=orchestrator` is set; unset, `agent`, or any other value gets the restricted worker catalog; `identity_token` is the caller's own MCP identity, and a caller whose identity belongs to another lane is refused with `invalid_params` when it targets the controller lane. |
 | `agent.capture` | `{ lane_id, lines?, window?, include_state=false }` | `{ content }` normally. With `include_state=true`, also returns `{ alternate, cols, rows, cursor?, generation?, sequence?, stable }` as a terminal checkpoint. A sequenced client must only resume with stream chunks after the checkpoint cursor and recapture when `stable=false`. |
 | `agent.transcript` | `{ lane_id, session_id?, limit=50 }` | `[TranscriptItem]` - `{ role, text, at? }` with role `user`/`assistant`/`tools`; full unwrapped message text for clients that lay text out themselves (the mobile chat view). Claude sessions only (empty otherwise). |
 | `agent.transcript_page` | `{ lane_id, window?, session_id?, kind?, before? }` | `{ items: [TranscriptItem], next_before: number?, page_count, older_message_count?, order, removed_ids }`. Claude, Codex, Antigravity and OpenCode use their transcript source; other kinds use an explicit `terminal_block` pane excerpt. `window` is authoritative: a contradictory `kind` or `session_id`, or an unavailable/foreign-lane window, returns `invalid_params` (-32602), never a fallback success. Omit `session_id` for window-only addressing; `win:<window>` must match that exact window. Session-only historical reads remain supported. `next_before` is an opaque exclusive cursor, not bytes scanned; pass it as `before` to prepend earlier rows. |
@@ -204,7 +222,7 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `remote.pair` | `{ name }` | `{ name, token, url }` - mints (or, for a name already paired, re-shows) that device's own revocable token and its `repomon://` pairing URL. Capped at 16 paired devices. Local socket only. |
 | `remote.devices` | - | `[{ name, role, created_at, last_seen_at? }]` - never includes the token. Local socket only. |
 | `remote.revoke` | `{ name }` | `{ revoked }` - `true` if a device by that name existed; drops it from the auth cache so live connections holding its token are kicked on their next request. Local socket only. |
-| `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent) |
+| `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent). The token must be 64 to 200 hex characters, or the call fails with invalid params |
 | `push.unregister` | `{ device_token }` | `null` |
 | `daemon.status` | - | `{ uptime_secs, repos, lanes, db_size_bytes, version, protocol_revision, capabilities }`; terminal checkpoint and stream-sequence support is advertised in `capabilities`. |
 | `daemon.shutdown` | - | `null` |

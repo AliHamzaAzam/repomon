@@ -148,8 +148,15 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                crate::private_fs::create_dir_all(parent)?;
             }
+        }
+        // Paired devices' bridge tokens live in this file. SQLite would create it readable by
+        // everyone, and it gives the `-wal` and `-shm` files it creates later the database's own
+        // mode, so the database is made owner only before SQLite ever opens it.
+        crate::private_fs::ensure_private_file(path)?;
+        for file in crate::private_fs::database_files(path) {
+            crate::private_fs::restrict_file(&file)?;
         }
         let path = path.to_path_buf();
         Self::spawn(move || Connection::open(&path))
@@ -3632,6 +3639,37 @@ mod tests {
         // Reopening must not re-run migrations or error; data persists.
         let s2 = Store::open(&path).unwrap();
         assert_eq!(s2.list_repos().await.unwrap().len(), 1);
+    }
+
+    /// The database holds paired devices' bridge tokens: it and the files SQLite keeps beside
+    /// it must not be readable by other accounts, whether created now or by an older release.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_database_and_its_wal_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let path = data.join("repomon.db");
+        let s = Store::open(&path).unwrap();
+        s.add_repo(PathBuf::from("/code/x"), "x".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(mode(&data), 0o700, "a directory created for the database");
+        let [db, wal, shm] = crate::private_fs::database_files(&path);
+        assert_eq!(mode(&db), 0o600);
+        // WAL mode keeps both companions on disk while the connection is open.
+        assert!(wal.exists() && shm.exists(), "expected WAL companions");
+        assert_eq!(mode(&wal), 0o600);
+        assert_eq!(mode(&shm), 0o600);
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // A database left world-readable by an older release is tightened on the next open.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let s = Store::open(&path).unwrap();
+        assert_eq!(mode(&db), 0o600);
+        assert_eq!(s.list_repos().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

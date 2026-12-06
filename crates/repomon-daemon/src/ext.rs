@@ -1936,9 +1936,7 @@ pub fn skill_path_allowed(path: &Path, roots: &[PathBuf]) -> bool {
 
 /// Worktrees of `repo_root` (excluding the root itself), via `git worktree list --porcelain`.
 fn repo_worktrees(repo_root: &Path) -> io::Result<Vec<PathBuf>> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
+    let out = repomon_core::git::read_only_command(repo_root)
         .args(["worktree", "list", "--porcelain"])
         .output()?;
     if !out.status.success() {

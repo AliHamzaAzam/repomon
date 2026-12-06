@@ -91,6 +91,10 @@ async fn run() {
     let db = args.data.unwrap_or_else(config::db_path);
     let socket = config::socket_path(&config);
 
+    // A release before this one created the config file, the database and the logs with default
+    // modes, readable by every account on the machine. Close them before anything is served.
+    repomon_core::private_fs::tighten_existing_state(&db);
+
     let store = match Store::open(&db) {
         Ok(s) => s,
         Err(e) => {
@@ -234,6 +238,11 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         if remote.enabled {
             match remote.bind {
                 Some(bind) => {
+                    if let Some(warning) =
+                        repomon_core::config::remote_bind_exposure(&bind).warning(&bind)
+                    {
+                        tracing::warn!("{warning}");
+                    }
                     // Seed authentication before accepting clients, under the mutation lock to
                     // avoid publishing stale state.
                     {

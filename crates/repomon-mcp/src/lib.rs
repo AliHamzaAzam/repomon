@@ -46,12 +46,18 @@ pub enum CatalogMode {
 }
 
 impl CatalogMode {
-    /// Resolve the catalog from a raw `REPOMON_MCP_MODE` value. Only `agent` narrows the surface;
-    /// everything else - including the explicit `orchestrator` and an unset variable - is full.
+    /// Resolve the catalog from a raw `REPOMON_MCP_MODE` value. Only an explicit `orchestrator`
+    /// opens the full fleet catalog; `agent`, an unset variable and anything else get the worker
+    /// surface.
+    ///
+    /// Failing closed matters because the bridge is also registered in user-global config files
+    /// (Cursor's and Antigravity's) with no environment of its own, so a session the user starts
+    /// in any repository, outside Repomon, reaches it with nothing set. Every controller Repomon
+    /// launches names `orchestrator` explicitly.
     pub fn from_env_value(raw: Option<&str>) -> CatalogMode {
         match raw.map(|v| v.trim().to_ascii_lowercase()) {
-            Some(v) if v == MCP_MODE_AGENT => CatalogMode::Worker,
-            _ => CatalogMode::Full,
+            Some(v) if v == MCP_MODE_ORCHESTRATOR => CatalogMode::Full,
+            _ => CatalogMode::Worker,
         }
     }
 }
@@ -93,31 +99,25 @@ pub async fn serve_stdio(opts: Options) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Selects the restricted worker catalog only for agent mode, otherwise using the full
-    /// orchestrator catalog.
+    /// Only an explicit `orchestrator` opens the full catalog. Unset, empty, misspelled or
+    /// `agent` all get the worker surface: a bridge started outside Repomon must not be handed
+    /// the fleet.
     #[test]
-    fn catalog_mode_selects_the_worker_surface_only_for_agent() {
-        assert_eq!(
-            CatalogMode::from_env_value(Some("agent")),
-            CatalogMode::Worker
-        );
-        assert_eq!(
-            CatalogMode::from_env_value(Some("orchestrator")),
-            CatalogMode::Full
-        );
-        assert_eq!(CatalogMode::from_env_value(None), CatalogMode::Full);
-        assert_eq!(CatalogMode::from_env_value(Some("")), CatalogMode::Full);
-        assert_eq!(
-            CatalogMode::from_env_value(Some("Agent")),
-            CatalogMode::Worker
-        );
-        assert_eq!(
-            CatalogMode::from_env_value(Some(" agent ")),
-            CatalogMode::Worker
-        );
-        assert_eq!(
-            CatalogMode::from_env_value(Some("whatever")),
-            CatalogMode::Full
-        );
+    fn catalog_mode_is_full_only_for_an_explicit_orchestrator() {
+        for full in ["orchestrator", "Orchestrator", " orchestrator "] {
+            assert_eq!(
+                CatalogMode::from_env_value(Some(full)),
+                CatalogMode::Full,
+                "{full:?}"
+            );
+        }
+        assert_eq!(CatalogMode::from_env_value(None), CatalogMode::Worker);
+        for worker in ["", "agent", "Agent", " agent ", "whatever", "orchestrate"] {
+            assert_eq!(
+                CatalogMode::from_env_value(Some(worker)),
+                CatalogMode::Worker,
+                "{worker:?}"
+            );
+        }
     }
 }

@@ -14,6 +14,125 @@ pub use reader::{
 };
 pub use worktree::{WorktreeEntry, parse_porcelain};
 
+/// Options every read-only git command the daemon runs is given, before the subcommand.
+///
+/// A repository's own configuration can name programs for git to run, and the daemon runs git
+/// in repositories it does not control, on behalf of clients that only asked to look (a paired
+/// phone can request `lane.diff`). A read must never execute what the repository says:
+///
+/// - `core.fsmonitor` names a hook git runs whenever it refreshes the index;
+/// - `log.showSignature` makes `log` and `show` run the configured `gpg.program`;
+/// - `--no-optional-locks` stops a read from rewriting the index, which would also fire the
+///   `post-index-change` hook.
+///
+/// External diff and textconv drivers are per subcommand: see [`NO_EXTERNAL_DIFF`]. Commands
+/// that change the repository (`worktree add`, `merge`) do not use this: users rely on their
+/// hooks running there.
+pub const READ_ONLY_OPTIONS: [&str; 5] = [
+    "--no-optional-locks",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "log.showSignature=false",
+];
+
+/// Options for the subcommands that can produce a patch, placed right after the subcommand:
+/// never run `diff.external`, a `diff.<driver>.command`, or a `diff.<driver>.textconv` program.
+pub const NO_EXTERNAL_DIFF: [&str; 2] = ["--no-ext-diff", "--no-textconv"];
+
+/// A `git -C <dir>` command for reading only, carrying [`READ_ONLY_OPTIONS`]. Add the
+/// subcommand and its arguments with [`read_only_args`].
+pub fn read_only_command(dir: &std::path::Path) -> std::process::Command {
+    let mut command = crate::process::background_command("git");
+    command.args(READ_ONLY_OPTIONS).arg("-C").arg(dir);
+    command
+}
+
+/// `args` (a subcommand and its arguments) with [`NO_EXTERNAL_DIFF`] inserted after the
+/// subcommand when it is one that accepts them.
+///
+/// `diff` also gets `--ignore-submodules=dirty`: deciding whether a submodule's working tree is
+/// dirty runs `git status` inside it, under the submodule's own configuration, which none of the
+/// overrides here reach. A submodule moved to another commit is still reported.
+pub fn read_only_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::with_capacity(args.len() + NO_EXTERNAL_DIFF.len() + 1);
+    let mut rest = args.iter().copied();
+    if let Some(subcommand) = rest.next() {
+        out.push(subcommand);
+        if matches!(subcommand, "diff" | "show" | "log") {
+            out.extend(NO_EXTERNAL_DIFF);
+        }
+        if subcommand == "diff" {
+            out.push("--ignore-submodules=dirty");
+        }
+    }
+    out.extend(rest);
+    out
+}
+
+/// `-c` options that switch off every content filter driver the repository configures, for a
+/// read that compares working-tree files.
+///
+/// `.gitattributes` can assign any file a `filter=<driver>`, and the repository's configuration
+/// says what `filter.<driver>.clean` runs. A diff against the working tree runs that program on
+/// each changed file, so a read would execute whatever the repository names. Driver names are
+/// the repository's own choosing, so they are looked up (`git config` only reads) and each one
+/// is given empty commands, which git treats as no filter, and `required=false`, so a missing
+/// filter is not an error. Git LFS keeps its filter when it is configured exactly as
+/// `git lfs install` writes it, since its pointer files would otherwise all show as changed.
+pub fn filter_overrides(dir: &std::path::Path) -> Vec<String> {
+    let output = read_only_command(dir)
+        .args([
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        ])
+        .output();
+    match output {
+        // Exit status 1 is "no such keys": nothing to switch off.
+        Ok(output) if output.status.success() => filter_overrides_from(&output.stdout),
+        _ => Vec::new(),
+    }
+}
+
+/// [`filter_overrides`] for the `--null` output of `git config --get-regexp`: entries of
+/// `key\nvalue\0`.
+fn filter_overrides_from(raw: &[u8]) -> Vec<String> {
+    const LFS: [(&str, &str); 3] = [
+        ("clean", "git-lfs clean -- %f"),
+        ("smudge", "git-lfs smudge -- %f"),
+        ("process", "git-lfs filter-process"),
+    ];
+    let mut drivers: Vec<(String, bool)> = Vec::new();
+    for entry in raw.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, ""));
+        let Some(rest) = key.strip_prefix("filter.") else {
+            continue;
+        };
+        let Some((driver, action)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        let benign = driver == "lfs" && LFS.contains(&(action, value.trim()));
+        match drivers.iter_mut().find(|(name, _)| name == driver) {
+            Some((_, all_benign)) => *all_benign &= benign,
+            None => drivers.push((driver.to_string(), benign)),
+        }
+    }
+    let mut args = Vec::new();
+    for (driver, benign) in drivers {
+        if benign {
+            continue;
+        }
+        for setting in ["clean=", "smudge=", "process=", "required=false"] {
+            args.push("-c".to_string());
+            args.push(format!("filter.{driver}.{setting}"));
+        }
+    }
+    args
+}
+
 /// The two locations the Git for Windows installer offers by default. A process started by the
 /// app before a re-login can still have the machine PATH from before the installer updated it,
 /// so `find_git` falls back to these once PATH search comes up empty.

@@ -329,12 +329,9 @@ pub fn spawn_daemon(socket: &Path) -> std::result::Result<Child, DaemonLaunchErr
     if program.is_absolute() && !program.exists() {
         return Err(DaemonLaunchError::DaemonMissing { path: program });
     }
-    let _ = std::fs::create_dir_all(service::log_dir());
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(service::log_file())
-        .ok();
+    // Owner only: the log carries the daemon's own account of the fleet.
+    let _ = crate::private_fs::create_dir_all(&service::log_dir());
+    let log = crate::private_fs::open_append(&service::log_file()).ok();
 
     let mut cmd = Command::new(&program);
     cmd.arg("--socket").arg(socket).stdin(Stdio::null());
@@ -373,12 +370,8 @@ pub fn spawn_daemon(socket: &Path) -> std::result::Result<Child, DaemonLaunchErr
 }
 
 fn append_daemon_log(msg: &str) {
-    let _ = std::fs::create_dir_all(service::log_dir());
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(service::log_file())
-    {
+    let _ = crate::private_fs::create_dir_all(&service::log_dir());
+    if let Ok(mut f) = crate::private_fs::open_append(&service::log_file()) {
         use std::io::Write;
         let ts = chrono::Utc::now().to_rfc3339();
         let _ = writeln!(f, "[{ts}] [launch] {msg}");

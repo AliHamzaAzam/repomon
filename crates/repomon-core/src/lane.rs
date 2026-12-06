@@ -662,9 +662,7 @@ fn worktree_branch(repo_path: &Path, wt_path: &Path) -> Option<String> {
 fn merge_branch(repo_path: &Path, branch: &str, into: Option<&str>) -> Result<String> {
     if let Some(target) = into {
         // Best-effort: ensure the main worktree is on the requested target branch.
-        let out = background_command("git")
-            .arg("-C")
-            .arg(repo_path)
+        let out = crate::git::read_only_command(repo_path)
             .args(["symbolic-ref", "--short", "HEAD"])
             .output()
             .map_err(Error::Io)?;

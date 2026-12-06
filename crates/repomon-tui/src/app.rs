@@ -4898,7 +4898,7 @@ pub async fn run(client: DaemonClient, theme: Theme) -> Result<Option<PathBuf>> 
     {
         let prev = std::panic::take_hook();
         let log_dir = repomon_core::service::log_dir();
-        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = repomon_core::private_fs::create_dir_all(&log_dir);
         let panic_log = log_dir.join("repomon-panic.log");
         std::panic::set_hook(Box::new(move |info| {
             let loc = info
@@ -4906,9 +4906,9 @@ pub async fn run(client: DaemonClient, theme: Theme) -> Result<Option<PathBuf>> 
                 .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
                 .unwrap_or_default();
             let bt = std::backtrace::Backtrace::force_capture();
-            let _ = std::fs::write(
+            let _ = repomon_core::private_fs::write(
                 &panic_log,
-                format!("repomon panic at {loc}\n{info}\n\nbacktrace:\n{bt}\n"),
+                format!("repomon panic at {loc}\n{info}\n\nbacktrace:\n{bt}\n").as_bytes(),
             );
             prev(info);
         }));
@@ -5581,12 +5581,8 @@ fn run_attach(spec: &AttachSpec) {
 pub(crate) fn tui_log(line: &str) {
     use std::io::Write;
     let dir = repomon_core::service::log_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("repomon-tui.log"))
-    {
+    let _ = repomon_core::private_fs::create_dir_all(&dir);
+    if let Ok(mut f) = repomon_core::private_fs::open_append(&dir.join("repomon-tui.log")) {
         let _ = writeln!(f, "{} {line}", chrono::Utc::now().to_rfc3339());
     }
 }

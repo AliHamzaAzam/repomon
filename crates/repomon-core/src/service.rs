@@ -234,7 +234,7 @@ mod platform {
     }
 
     pub fn install(program: &Path, socket: &Path) -> Result<()> {
-        std::fs::create_dir_all(log_dir())?;
+        crate::private_fs::create_dir_all(&log_dir())?;
         let plist = service_file_path();
         if let Some(parent) = plist.parent() {
             std::fs::create_dir_all(parent)?;
@@ -352,7 +352,7 @@ mod platform {
 
     pub fn install(program: &Path, socket: &Path) -> Result<()> {
         systemd_available().map_err(Error::Other)?;
-        std::fs::create_dir_all(log_dir())?;
+        crate::private_fs::create_dir_all(&log_dir())?;
         let unit = service_file_path();
         if let Some(parent) = unit.parent() {
             std::fs::create_dir_all(parent)?;
@@ -431,7 +431,7 @@ mod platform {
     }
 
     pub fn install(program: &Path, socket: &Path) -> Result<()> {
-        std::fs::create_dir_all(log_dir())?;
+        crate::private_fs::create_dir_all(&log_dir())?;
         let run = task_run_command(program, socket);
         let args = schtasks_create_args(&run);
         let argv: Vec<&str> = args.iter().map(String::as_str).collect();

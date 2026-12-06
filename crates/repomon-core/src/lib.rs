@@ -20,6 +20,7 @@ pub mod model;
 pub mod notes;
 pub mod notify;
 pub mod pricing;
+pub mod private_fs;
 pub mod process;
 pub mod protocol;
 pub mod registry;

@@ -854,8 +854,8 @@ permission instructions and its [responsible-code and signing explanation](https
 Desktop daemon discovery shares the CLI's socket resolution: `$XDG_RUNTIME_DIR/repomon.sock` when set,
 otherwise `~/Library/Application Support/repomon/run/repomon.sock` on macOS or
 `~/.local/share/repomon/run/repomon.sock` on Linux. `REPOMON_SOCKET` and the configured `socket_path` remain
-supported. For one release, a live legacy default listener is used with a deprecation warning if the new
-endpoint cannot be reached.
+supported. Nothing else is tried: the old `/tmp/repomon-$USER.sock` fallback was removed, since any local user
+can bind that name.
 
 If a cleaner removes a running daemon's socket, its ten-minute watchdog recreates the listener and sends
 `event.daemon.rebound`; established streams survive and desktop reconnection succeeds once the path is back.

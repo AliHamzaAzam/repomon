@@ -13,7 +13,6 @@ use repomon_core::model::{
     FileReadRawResult, FileReadResult, FileRenameResult, FileSearchHit, FileSearchResult,
     FileWriteResult,
 };
-use repomon_core::process::background_command;
 
 use crate::ext::canonical_prefix;
 
@@ -110,9 +109,7 @@ fn run_check_ignore(root: &Path, payload: Vec<u8>) -> io::Result<std::process::O
 
     // NOTE(deadline): this child has no ceiling yet. `process::output_with_deadline` nulls stdin,
     // so switching needs either stdin support there or the paths passed another way.
-    let mut child = background_command("git")
-        .arg("-C")
-        .arg(root)
+    let mut child = repomon_core::git::read_only_command(root)
         // `-z` on both sides: without it git quotes any path with a non-ASCII byte in its
         // answer, which then never compares equal to the path that was asked about.
         .args(["check-ignore", "-z", "--stdin"])
@@ -409,9 +406,8 @@ fn diff_base_capped(root: &Path, rel: &str, cap: u64) -> Result<FileDiffBaseResu
     let arg = format!("HEAD:{norm_rel}");
 
     // Check blob size before materializing content; a missing blob is handled by the read path.
-    let size_child = background_command("git")
-        .arg("-C")
-        .arg(root)
+    // Read-only invocations: the repository's configuration must not get to run anything.
+    let size_child = repomon_core::git::read_only_command(root)
         .args(["cat-file", "-s", &arg])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -431,10 +427,8 @@ fn diff_base_capped(root: &Path, rel: &str, cap: u64) -> Result<FileDiffBaseResu
         return Err(ReadError::TooLarge(size));
     }
 
-    let child = background_command("git")
-        .arg("-C")
-        .arg(root)
-        .args(["show", &arg])
+    let child = repomon_core::git::read_only_command(root)
+        .args(repomon_core::git::read_only_args(&["show", &arg]))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()?;
@@ -525,9 +519,31 @@ pub fn write_file(
         return Err(WriteError::NoParentDir);
     }
     let file_name = path.file_name().ok_or(WriteError::NoParentDir)?;
-    let tmp_path = parent.join(format!("{}.repomon-tmp", file_name.to_string_lossy()));
-    std::fs::write(&tmp_path, content.as_bytes())?;
-    std::fs::rename(&tmp_path, path)?;
+    // The temporary file gets a name nobody could have prepared, and is created exclusively
+    // without following a symlink. A repository that ships `<name>.repomon-tmp` as a link to a
+    // file outside the worktree (a fixed name was used before) would otherwise have the save
+    // written through the link, and the link then renamed over the file being saved.
+    let tmp_path = parent.join(format!(
+        ".{}.{}.repomon-tmp",
+        file_name.to_string_lossy(),
+        repomon_core::private_fs::random_hex(8)
+    ));
+    // An ordinary file in a worktree, not a secret: the umask decides, as for any new file, and
+    // a file being replaced keeps its own mode (an executable script stays executable).
+    let existing = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    let written = (|| -> io::Result<()> {
+        let mut file = repomon_core::private_fs::create_new_with_mode(&tmp_path, 0o666)?;
+        if let Some(permissions) = existing {
+            file.set_permissions(permissions)?;
+        }
+        io::Write::write_all(&mut file, content.as_bytes())?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error.into());
+    }
     let meta = std::fs::metadata(path)?;
     Ok(FileWriteResult {
         mtime_ms: mtime_ms_of(&meta)?,
@@ -982,7 +998,51 @@ mod tests {
         assert_eq!(read.mtime_ms, written.mtime_ms);
         assert_eq!(read.size, written.size);
 
-        assert!(!dir.path().join("note.txt.repomon-tmp").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|n| n != "note.txt")
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left: {leftovers:?}");
+    }
+
+    /// A repository can ship a symlink at the name the editor used to use for its temporary
+    /// file. Saving must neither write through it nor leave it in place of the saved file.
+    #[cfg(unix)]
+    #[test]
+    fn save_never_follows_a_planted_temporary_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join(".zshrc");
+        std::fs::write(&victim, "export SAFE=1\n").unwrap();
+        let path = dir.path().join("README.md");
+        std::fs::write(&path, "old\n").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join("README.md.repomon-tmp")).unwrap();
+
+        write_file(&path, "new\n", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "export SAFE=1\n");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
+    }
+
+    /// Replacing a file keeps its mode, so saving a script does not drop its executable bit.
+    #[cfg(unix)]
+    #[test]
+    fn save_keeps_the_mode_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sh");
+        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_file(&path, "#!/bin/sh\necho hi\n", None).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
     }
 
     #[test]

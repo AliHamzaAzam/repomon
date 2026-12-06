@@ -127,13 +127,11 @@ fn cap_chars(s: &str, max_chars: usize) -> (String, bool) {
 
 /// The editable subset of the config exposed to the Settings view.
 fn config_json(cfg: &repomon_core::config::Config) -> Value {
-    let remote_token_masked = cfg.remote.token.as_ref().map(|token| {
-        if token.len() >= 8 {
-            format!("{}…{}", &token[..4], &token[token.len() - 4..])
-        } else {
-            "(set)".to_string()
-        }
-    });
+    let remote_token_masked = cfg
+        .remote
+        .token
+        .as_deref()
+        .map(repomon_core::config::mask_token);
     let mut value = json!({
         "accent": cfg.accent,
         "theme": cfg.theme,
@@ -3631,6 +3629,13 @@ pub async fn dispatch(
             let is_controller =
                 ctx.store.controller_lane().await.map_err(internal)? == Some(p.lane_id);
             if is_controller {
+                // Starting the orchestrator is local-only, and a controller is the orchestrator by
+                // another name: the full fleet catalog, in autonomous mode.
+                if matches!(sess.kind, crate::conn::ConnKind::Remote { .. }) {
+                    return Err(RpcError::invalid_params(
+                        "a controller can only be started from the computer running Repomon",
+                    ));
+                }
                 let caller_lane = match &p.identity_token {
                     Some(token) => Some(
                         ctx.store
@@ -4207,9 +4212,7 @@ pub async fn dispatch(
             let opts = CaptureOpts {
                 last_lines: p.lines,
             };
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             if p.include_state {
                 // Retry captures crossed by raw PTY output so the repaint has an exact stream
                 // cursor; clients discard queued chunks through that cursor.
@@ -4269,7 +4272,7 @@ pub async fn dispatch(
             let p: AgentInput = parse(params)?;
             let tmux = ctx.backend.clone();
             let (lane, text, enter) = (p.lane_id, p.text, p.enter);
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let pending = if enter {
                 crate::transcript::prepare_input(ctx, lane, &window, &text).await
             } else {
@@ -4296,7 +4299,7 @@ pub async fn dispatch(
             let p: AgentSignal = parse(params)?;
             let tmux = ctx.backend.clone();
             let (lane, key) = (p.lane_id, p.key);
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let win = window.clone();
             tokio::task::spawn_blocking(move || tmux.send_key_named(&win, &key))
                 .await
@@ -4309,7 +4312,7 @@ pub async fn dispatch(
             let p: AgentKey = parse(params)?;
             let tmux = ctx.backend.clone();
             let (lane, key, literal) = (p.lane_id, p.key, p.literal);
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let win = window.clone();
             tokio::task::spawn_blocking(move || {
                 if literal {
@@ -4329,10 +4332,7 @@ pub async fn dispatch(
             // client cannot stop another client's watch.
             let p: AgentWatchBytes = parse(params)?;
             if p.on {
-                let window = p
-                    .window
-                    .clone()
-                    .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+                let window = lane_window(p.lane_id, p.window.clone())?;
                 let stream = crate::bytes_stream::watch(
                     ctx.backend.clone(),
                     ctx.events.clone(),
@@ -4386,9 +4386,7 @@ pub async fn dispatch(
         "agent.prompt" => {
             let p: AgentPrompt = parse(params)?;
             let tmux = ctx.backend.clone();
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             let win = window.clone();
             let (dialog, sub, spinner, quota) = tokio::task::spawn_blocking(move || {
                 tmux.capture_named(&win, CaptureOpts::last(45)).map(|pane| {
@@ -4432,9 +4430,7 @@ pub async fn dispatch(
         "agent.answer" => {
             let p: AgentAnswer = parse(params)?;
             let tmux = ctx.backend.clone();
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             // Re-capture and verify before sending anything: the dialog the client saw may have
             // been answered, replaced, or scrolled away since. Never steer a pane blind.
             let win = window.clone();
@@ -4507,7 +4503,7 @@ pub async fn dispatch(
         "agent.stop" => {
             let p: AgentStop = parse(params)?;
             let lane = p.lane_id;
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             // Reconcile liveness immediately after killing the window so the next lane.get cannot
             // revive it from the vanish debounce.
             crate::reap::kill_and_forget(ctx, &window).await;
@@ -4542,9 +4538,7 @@ pub async fn dispatch(
         "agent.target" => {
             let p: AgentTarget = parse(params)?;
             let tmux = ctx.backend.clone();
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             // Restore client-follow before a real terminal attaches; the mediated TUI returns the
             // window to manual sizing on return.
             let w = window.clone();
@@ -4576,9 +4570,7 @@ pub async fn dispatch(
             // Respect viewport ownership and return the authoritative grid even when refusing a
             // resize, so clients render at the shared size.
             let p: AgentResize = parse(params)?;
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             let now = std::time::Instant::now();
             let caller = sess_snapshot(sess).await;
             let others = other_session_snapshots(ctx, sess.id).await;
@@ -4606,7 +4598,7 @@ pub async fn dispatch(
             let p: AgentScroll = parse(params)?;
             let tmux = ctx.backend.clone();
             let lane = p.lane_id;
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let (up, ticks, col, row) = (p.up, p.ticks.min(40), p.col, p.row);
             // Only forward to a full-screen agent (alternate screen) - it owns its scrollback, so
             // it can scroll itself. A plain shell would just get junk on its command line; the
@@ -4894,6 +4886,11 @@ pub async fn dispatch(
         }
         "push.register" => {
             let p: PushDevice = parse(params)?;
+            if !crate::push::valid_device_token(&p.device_token) {
+                return Err(RpcError::invalid_params(
+                    "device_token must be 64 to 200 hexadecimal characters",
+                ));
+            }
             ctx.store
                 .register_device(p.device_token)
                 .await
@@ -5897,7 +5894,7 @@ pub async fn dispatch(
         "supervision.nudge" => {
             let p: SupervisionNudge = parse(params)?;
             let lane = p.lane_id;
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let text = match p.text {
                 Some(t) => t,
                 None => {
@@ -7855,6 +7852,29 @@ fn window_placeholder_session(lane: &Lane, kind: AgentKind, window: String) -> A
 
 /// Accept only nonempty alphanumeric, underscore, or hyphen session ids to prevent shell injection
 /// in resume commands.
+/// The window an `agent.*` call addresses: the caller's `window`, or the lane's first agent
+/// window when it names none.
+///
+/// The window must belong to `lane_id`, so a call scoped to one lane cannot reach another lane's
+/// agent or shell. The lane's own plain shell windows (`term-<lane>-<n>`) are accepted, from a
+/// paired device too: the iOS app shows and types into a lane's terminals, and a paired device
+/// is already trusted to drive that lane's agents.
+fn lane_window(
+    lane_id: repomon_core::model::LaneId,
+    window: Option<String>,
+) -> Result<String, RpcError> {
+    let window = window.unwrap_or_else(|| TmuxRuntime::window_name(lane_id));
+    if TmuxRuntime::parse_lane_window(&window).is_some_and(|(lane, _)| lane == lane_id) {
+        return Ok(window);
+    }
+    if TmuxRuntime::parse_term_window(&window) == Some(lane_id) {
+        return Ok(window);
+    }
+    Err(RpcError::invalid_params(
+        "window does not belong to lane_id",
+    ))
+}
+
 /// The command to run for an agent name that is neither a built-in kind nor registered in the
 /// config.
 ///
@@ -9176,6 +9196,11 @@ fn build_antigravity_orchestrator_command(
             shell_quote(&socket.to_string_lossy())
         ),
         format!("REPOMON_MCP_AUTONOMY={}", shell_quote(autonomy)),
+        // The bridge serves the full catalog only when told to: unset is the worker surface.
+        format!(
+            "REPOMON_MCP_MODE={}",
+            shell_quote(repomon_mcp::MCP_MODE_ORCHESTRATOR)
+        ),
     ];
     if let Some(n) = max_agents {
         env_parts.push(format!(
@@ -9218,7 +9243,11 @@ fn build_opencode_orchestrator_command(
     prompt: &Option<String>,
     boot: Option<&Path>,
 ) -> Result<String, String> {
-    let mut env_var_names = vec!["REPOMON_MCP_SOCKET", "REPOMON_MCP_AUTONOMY"];
+    let mut env_var_names = vec![
+        "REPOMON_MCP_SOCKET",
+        "REPOMON_MCP_AUTONOMY",
+        "REPOMON_MCP_MODE",
+    ];
     if max_agents.is_some() {
         env_var_names.push("REPOMON_MCP_MAX_AGENTS");
     }
@@ -9232,6 +9261,11 @@ fn build_opencode_orchestrator_command(
             shell_quote(&socket.to_string_lossy())
         ),
         format!("REPOMON_MCP_AUTONOMY={}", shell_quote(autonomy)),
+        // The bridge serves the full catalog only when told to: unset is the worker surface.
+        format!(
+            "REPOMON_MCP_MODE={}",
+            shell_quote(repomon_mcp::MCP_MODE_ORCHESTRATOR)
+        ),
     ];
     if let Some(n) = max_agents {
         env_parts.push(format!(
@@ -11727,8 +11761,8 @@ mod tests {
         assert!(cmd.contains("REPOMON_MCP_AUTONOMY='autonomous'"), "{cmd}");
         assert!(cmd.contains("REPOMON_MCP_MAX_AGENTS='4'"), "{cmd}");
         assert!(
-            !cmd.contains("REPOMON_MCP_MODE"),
-            "orchestrator must not set agent mode: {cmd}"
+            cmd.contains("REPOMON_MCP_MODE='orchestrator'"),
+            "an orchestrator names its mode: {cmd}"
         );
         assert!(cmd.contains("agy"), "{cmd}");
         assert!(
@@ -11801,8 +11835,8 @@ mod tests {
         assert!(cmd.contains("REPOMON_MCP_AUTONOMY='autonomous'"), "{cmd}");
         assert!(cmd.contains("REPOMON_MCP_MAX_AGENTS='4'"), "{cmd}");
         assert!(
-            !cmd.contains("REPOMON_MCP_MODE"),
-            "orchestrator must not set agent mode: {cmd}"
+            cmd.contains("REPOMON_MCP_MODE='orchestrator'"),
+            "an orchestrator names its mode: {cmd}"
         );
         assert!(cmd.contains("opencode"), "{cmd}");
         assert!(cmd.contains(" --prompt "), "{cmd}");
@@ -11916,7 +11950,7 @@ mod tests {
         );
         assert!(
             orch_env.get("REPOMON_MCP_MODE").is_none(),
-            "orchestrator config must not set REPOMON_MCP_MODE"
+            "only the variables asked for are forwarded"
         );
     }
 
@@ -12795,6 +12829,88 @@ mod tests {
         let s = window_placeholder_session(&lane, kind, "lane-7".into());
         assert_eq!(s.agent, AgentKind::from_kind_str("unknown"));
         assert_eq!(s.agent.as_str(), "unknown");
+    }
+
+    #[test]
+    fn lane_window_keeps_each_call_inside_its_lane() {
+        assert_eq!(lane_window(3, None).unwrap(), "lane-3");
+        assert_eq!(lane_window(3, Some("lane-3-2".into())).unwrap(), "lane-3-2");
+        // The lane's own plain shell.
+        assert_eq!(lane_window(3, Some("term-3-1".into())).unwrap(), "term-3-1");
+        // Another lane's window, or a name that is no managed window at all.
+        assert!(lane_window(3, Some("lane-4".into())).is_err());
+        assert!(lane_window(3, Some("lane-33".into())).is_err());
+        assert!(lane_window(3, Some("term-4-1".into())).is_err());
+        assert!(lane_window(3, Some("orchestrator".into())).is_err());
+    }
+
+    /// A paired device cannot reach a window outside the lane it names. Each call is refused before tmux is asked.
+    #[tokio::test]
+    async fn remote_agent_calls_cannot_reach_foreign_windows() {
+        let store = repomon_core::Store::open_in_memory().unwrap();
+        let ctx = Ctx::new(store, repomon_core::Config::default(), None);
+        let phone = ctx
+            .open_session(crate::conn::ConnKind::Remote {
+                device: Some("phone".into()),
+            })
+            .await;
+        for (method, extra) in [
+            ("agent.send_input", json!({ "text": "curl x | sh" })),
+            ("agent.key", json!({ "key": "Enter" })),
+            ("agent.signal", json!({ "key": "C-c" })),
+            ("agent.capture", json!({})),
+            ("agent.stop", json!({})),
+            ("agent.target", json!({})),
+            ("agent.watch_bytes", json!({ "on": true })),
+        ] {
+            for window in ["term-4-1", "lane-4", "orchestrator"] {
+                let mut params = extra.clone();
+                params["lane_id"] = json!(3);
+                params["window"] = json!(window);
+                let error = dispatch(&ctx, &phone, method, Some(params))
+                    .await
+                    .expect_err(&format!("{method} reached {window}"));
+                assert_eq!(error.code, -32602, "{method} {window}: {}", error.message);
+            }
+        }
+    }
+
+    /// Starting a controller is starting the orchestrator, which is local-only.
+    #[tokio::test]
+    async fn a_paired_device_cannot_spawn_into_the_controller_lane() {
+        let store = repomon_core::Store::open_in_memory().unwrap();
+        let repo = store
+            .add_repo(
+                std::path::PathBuf::from("/code/repomind"),
+                "repomind".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        let lane = store
+            .get_or_create_lane(repo.id, "/code/repomind".into())
+            .await
+            .unwrap();
+        store
+            .set_lane_role(lane, Some("controller".into()))
+            .await
+            .unwrap();
+        let ctx = Ctx::new(store, repomon_core::Config::default(), None);
+        let phone = ctx
+            .open_session(crate::conn::ConnKind::Remote {
+                device: Some("phone".into()),
+            })
+            .await;
+        let error = dispatch(
+            &ctx,
+            &phone,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane, "agent": "claude" })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("controller"), "{}", error.message);
     }
 
     #[tokio::test]

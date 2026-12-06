@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
-use repomon_core::protocol::{MAX_FRAME_BYTES, Request, Response, RpcError};
+use repomon_core::protocol::{Request, Response, RpcError};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast::error::RecvError;
@@ -21,13 +21,73 @@ use crate::{Ctx, rpc};
 /// Bounds concurrent accepted connections, including handshakes awaiting authentication.
 const MAX_REMOTE_CONNS: usize = 64;
 
-/// WebSocket frame/message limits for the bridge. Matches the Unix socket's `MAX_FRAME_BYTES` so a
-/// large `agent.capture` isn't truncated, but is set explicitly rather than left to tungstenite's
-/// default (which gave the remote path no stated bound).
+/// Unauthenticated handshakes in flight at once, across all peers. Kept well under
+/// [`MAX_REMOTE_CONNS`] so peers that never authenticate cannot take the slots paired devices
+/// need.
+const MAX_PENDING_HANDSHAKES: usize = 16;
+
+/// Unauthenticated handshakes in flight at once from one address. A phone opens one connection at
+/// a time; a peer holding more than this is not a client.
+const MAX_PENDING_PER_PEER: usize = 4;
+
+/// Largest message the bridge accepts from a client. Requests are small JSON (the largest is a
+/// pasted prompt), so 1 MiB is generous; the 64 MiB local-socket bound only matters for what the
+/// daemon sends, which tungstenite does not limit by this setting.
+const MAX_INBOUND_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// WebSocket limits for the bridge. These bound what a client may send; responses such as a large
+/// `agent.capture` are not affected.
 fn remote_ws_config() -> WebSocketConfig {
     WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_BYTES))
-        .max_frame_size(Some(MAX_FRAME_BYTES))
+        .max_message_size(Some(MAX_INBOUND_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_INBOUND_MESSAGE_BYTES))
+}
+
+/// Counts unauthenticated handshakes, overall and per peer address.
+#[derive(Default)]
+struct PendingHandshakes {
+    per_peer: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, usize>>,
+}
+
+/// One admitted unauthenticated handshake; releases its place when dropped (authenticated,
+/// refused, timed out, or the task ended).
+struct PendingSlot {
+    table: Arc<PendingHandshakes>,
+    peer: std::net::IpAddr,
+}
+
+impl PendingHandshakes {
+    /// Admit a handshake from `peer`, or `None` when that peer or the bridge as a whole already
+    /// has as many pending as it may.
+    fn admit(self: &Arc<Self>, peer: std::net::IpAddr) -> Option<PendingSlot> {
+        let mut map = self.per_peer.lock().unwrap_or_else(|e| e.into_inner());
+        let total: usize = map.values().sum();
+        let mine = map.get(&peer).copied().unwrap_or(0);
+        if total >= MAX_PENDING_HANDSHAKES || mine >= MAX_PENDING_PER_PEER {
+            return None;
+        }
+        *map.entry(peer).or_insert(0) += 1;
+        Some(PendingSlot {
+            table: self.clone(),
+            peer,
+        })
+    }
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut map = self
+            .table
+            .per_peer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.peer);
+            }
+        }
+    }
 }
 
 /// Decrements the live-connection counter when a handler task ends.
@@ -112,6 +172,7 @@ pub async fn serve_remote_on_with_timeout(
     handshake_timeout: Duration,
 ) -> std::io::Result<()> {
     let conns = Arc::new(AtomicUsize::new(0));
+    let pending = Arc::new(PendingHandshakes::default());
 
     loop {
         tokio::select! {
@@ -124,10 +185,14 @@ pub async fn serve_remote_on_with_timeout(
                         tracing::warn!("remote connection cap reached, dropping {addr}");
                         continue; // `guard` drops here, undoing the increment
                     }
+                    let Some(slot) = pending.admit(addr.ip()) else {
+                        tracing::warn!("too many unauthenticated remote handshakes, dropping {addr}");
+                        continue;
+                    };
                     let ctx = ctx.clone();
                     tokio::spawn(async move {
                         let _guard = guard;
-                        if let Err(e) = handle_conn(ctx, stream, handshake_timeout).await {
+                        if let Err(e) = handle_conn(ctx, stream, handshake_timeout, slot).await {
                             tracing::debug!("remote conn {addr}: {e}");
                         }
                     });
@@ -154,6 +219,7 @@ async fn handle_conn(
     ctx: Arc<Ctx>,
     mut stream: TcpStream,
     handshake_timeout: Duration,
+    pending: PendingSlot,
 ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
     // Bound the whole pre-upgrade handshake (read + auth + 101). On elapse we return, dropping the
     // socket and decrementing the connection guard, so a silent/dribbling peer can't hold its slot.
@@ -164,10 +230,12 @@ async fn handle_conn(
         // the deadline elapsed: in every case just drop the connection quietly.
         Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(()),
     };
+    // Authenticated: this connection no longer counts against the handshake limits.
+    drop(pending);
     let (conn_token, device_name) = identity;
 
-    // Hand the post-handshake socket to tungstenite for the framed protocol, keeping the same
-    // MAX_FRAME_BYTES bounds the previous accept path applied.
+    // Hand the post-handshake socket to tungstenite for the framed protocol, with the inbound
+    // limits from `remote_ws_config`.
     let ws = WebSocketStream::from_raw_socket(stream, Role::Server, Some(remote_ws_config())).await;
     let (mut sink, mut source) = ws.split();
 
@@ -517,6 +585,41 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_handshakes_are_capped_per_peer_and_overall_and_released_on_drop() {
+        let table = Arc::new(PendingHandshakes::default());
+        let a: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+        let held: Vec<_> = (0..MAX_PENDING_PER_PEER)
+            .map(|_| table.admit(a).expect("under the per-peer cap"))
+            .collect();
+        assert!(table.admit(a).is_none(), "one peer cannot exceed its cap");
+
+        // Other peers fill the rest of the global allowance, then are refused too.
+        let mut others = Vec::new();
+        for n in 0.. {
+            let peer: std::net::IpAddr = format!("100.64.1.{n}").parse().unwrap();
+            match table.admit(peer) {
+                Some(slot) => others.push(slot),
+                None => break,
+            }
+        }
+        assert_eq!(held.len() + others.len(), MAX_PENDING_HANDSHAKES);
+
+        // Finishing a handshake frees its place for the same peer.
+        drop(held);
+        assert!(table.admit(a).is_some());
+        drop(others);
+        assert!(table.per_peer.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inbound_messages_are_capped_well_below_the_local_frame_limit() {
+        let config = remote_ws_config();
+        assert_eq!(config.max_message_size, Some(MAX_INBOUND_MESSAGE_BYTES));
+        assert_eq!(config.max_frame_size, Some(MAX_INBOUND_MESSAGE_BYTES));
+        const { assert!(MAX_INBOUND_MESSAGE_BYTES < repomon_core::protocol::MAX_FRAME_BYTES) };
+    }
 
     #[test]
     fn constant_time_eq_basics() {

@@ -143,8 +143,8 @@ fn spawn_mcp_child(sock: &Path, extra_env: &[(&str, &str)]) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Clear inherited repomon session env so test runner environment does not force agent mode
-    cmd.env_remove("REPOMON_MCP_MODE");
+    // The full catalog unless a test asks otherwise: only an explicit `orchestrator` opens it.
+    cmd.env("REPOMON_MCP_MODE", "orchestrator");
     cmd.env_remove("REPOMON_MCP_IDENTITY_TOKEN");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -416,6 +416,48 @@ async fn mcp_stdio_agent_mode_is_restricted_and_requires_identity_for_mail() {
         assert!(text.contains(&format!("unknown tool: {name}")), "{text}");
     }
 
+    shutdown_mcp_child(child, stdin).await;
+}
+
+/// A bridge started with no mode at all, as a Cursor or Antigravity session outside Repomon
+/// starts the globally registered one, gets the worker catalog and never the fleet tools.
+#[tokio::test]
+async fn mcp_stdio_without_a_mode_serves_the_worker_catalog() {
+    let (sock, _control, _state_dir) = boot_daemon("nomode").await;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_repomond"));
+    cmd.args(["--socket", &sock.to_string_lossy(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .env_remove("REPOMON_MCP_MODE")
+        .env_remove("REPOMON_MCP_IDENTITY_TOKEN");
+    let mut child = cmd.spawn().expect("spawn repomond mcp");
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("child stdout")).lines();
+    mcp_request(
+        &mut stdin,
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18" }),
+    )
+    .await;
+    let _ = mcp_read(&mut lines).await;
+    mcp_request(&mut stdin, 2, "tools/list", json!({})).await;
+    let response = mcp_read(&mut lines).await;
+    let names: Vec<&str> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"fleet_status"), "{names:?}");
+    for fleet_tool in ["spawn_agent", "send_to_agent", "stop_agent", "merge_lane"] {
+        assert!(
+            !names.contains(&fleet_tool),
+            "{fleet_tool} offered: {names:?}"
+        );
+    }
     shutdown_mcp_child(child, stdin).await;
 }
 
