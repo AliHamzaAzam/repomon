@@ -105,6 +105,9 @@ pub fn identify_params(
     serde_json::Value::Object(params)
 }
 
+/// How many times `client.identify` is tried when the daemon gives no answer at all.
+const IDENTIFY_ATTEMPTS: u32 = 14;
+
 /// Which catalog to serve once the daemon has answered `client.identify`. The full catalog
 /// needs both the request (`REPOMON_MCP_MODE=orchestrator`) and the daemon's confirmation that
 /// the credential is a live controller's; anything short of that is the worker surface, with a
@@ -165,19 +168,31 @@ pub async fn serve_stdio(opts: Options) -> Result<()> {
     // daemon judges every later call on it by the role this settles.
     let params = identify_params(requested, identity.as_deref(), controller.as_deref());
     // A failed call is not an answer: on a starved machine it may only be a slow daemon, and
-    // giving up at once would leave a live controller on the worker tools for the life of this
-    // process. Only a definitive answer, or three failures, settles it.
+    // giving up would leave a live controller on the worker tools for the life of this process.
+    // An answer from the daemon settles it at once, a refusal included (an older daemon has no
+    // such method). A timeout or a dropped socket is retried with a growing pause, for about a
+    // minute in all, since the client's tools are not usable without the daemon anyway.
     let mut answer = Err(String::new());
-    for attempt in 0..3 {
-        answer = client
-            .identify(params.clone())
-            .await
-            .map_err(|e| format!("{e:#}"));
-        if answer.is_ok() {
-            break;
+    let mut pause = std::time::Duration::from_millis(500);
+    for attempt in 0..IDENTIFY_ATTEMPTS {
+        match client.identify(params.clone()).await {
+            Ok(value) => {
+                answer = Ok(value);
+                break;
+            }
+            Err(error) => {
+                let refused = error
+                    .downcast_ref::<repomon_core::protocol::RpcError>()
+                    .is_some();
+                answer = Err(format!("{error:#}"));
+                if refused || attempt + 1 == IDENTIFY_ATTEMPTS {
+                    break;
+                }
+                tracing::warn!(attempt, "client.identify got no answer; retrying");
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_secs(5));
+            }
         }
-        tracing::warn!(attempt, "client.identify failed; retrying");
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     let (mode, notice) = catalog_after_identify(
         requested,
