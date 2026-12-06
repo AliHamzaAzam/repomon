@@ -5,6 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentChoice, AgentSession, Lane, PendingDialog, Repo } from "../bindings";
 import { createFleetStore, type FleetSource } from "../stores/fleet";
 import { resetAttentionQueueForTests } from "../stores/home";
+import type { PendingApproval } from "../ipc/rpc";
+import { createApprovalStore } from "../stores/approvals";
 import HomeScreen from "./HomeScreen";
 
 const state = vi.hoisted(() => ({
@@ -581,5 +583,75 @@ describe("HomeScreen answering from Home", () => {
       expect(calls("agent.answer")).toHaveLength(1);
       expect(fleet.selectedLaneId()).not.toBe(2);
     } finally { end(); }
+  });
+});
+
+describe("HomeScreen held approvals", () => {
+  function held(id: string): PendingApproval {
+    return {
+      id,
+      action: "lane.delete",
+      params: { lane_id: 7 },
+      summary: `Delete lane 7 (${id})`,
+      lane_id: 7,
+      requested_by: "repomind",
+      created_at: "2026-08-13T00:00:00.000Z",
+      expires_at: "2026-08-13T00:15:00.000Z",
+      status: "pending",
+    };
+  }
+
+  async function mountedWithApprovals(waiting: PendingApproval[], approve: (id: string) => Promise<{ approval: PendingApproval }>) {
+    const lanes = [ordinaryLane(7, "repomon")];
+    const source: FleetSource = {
+      load: () => Promise.resolve({ repos: lanes.map((lane) => lane.repo), lanes, usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: "manual" }),
+      refreshUsage: () => Promise.resolve(),
+      subscribe: () => Promise.resolve(() => undefined),
+    };
+    return createRoot(async (dispose) => {
+      const fleet = createFleetStore(source);
+      fleet.start();
+      await waitFor(() => expect(fleet.synced()).toBe(true));
+      const approvals = createApprovalStore({
+        list: async () => ({ approvals: waiting }),
+        approve,
+        reject: async (id) => ({ approval: { ...held(id), status: "rejected" } }),
+        subscribe: async () => () => undefined,
+      });
+      await approvals.start();
+      render(() => <HomeScreen fleet={fleet} approvals={approvals} />);
+      return { approvals, dispose: () => { approvals.stop(); dispose(); } };
+    });
+  }
+
+  it("lists what repomind is waiting on and releases it with Approve", async () => {
+    let waiting = [held("pa-1")];
+    const approve = vi.fn(async (id: string) => {
+      waiting = [];
+      return { approval: { ...held(id), status: "approved" as const } };
+    });
+    const { dispose } = await mountedWithApprovals(waiting, approve);
+    try {
+      const section = (await screen.findByRole("heading", { name: /Waiting for your approval/ })).closest("section")!;
+      expect(within(section).getByText("Delete lane 7 (pa-1)")).toBeInTheDocument();
+      fireEvent.click(within(section).getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(approve).toHaveBeenCalledWith("pa-1"));
+      await waitFor(() => expect(screen.queryByRole("heading", { name: /Waiting for your approval/ })).toBeNull());
+    } finally {
+      dispose();
+    }
+  });
+
+  it("explains a refused approval instead of dropping it silently", async () => {
+    const { dispose } = await mountedWithApprovals([held("pa-2")], async () => {
+      throw new Error("approval pa-2 expired at 00:15; ask repomind to request it again");
+    });
+    try {
+      const section = (await screen.findByRole("heading", { name: /Waiting for your approval/ })).closest("section")!;
+      fireEvent.click(within(section).getByRole("button", { name: "Approve" }));
+      expect(await screen.findByText(/Could not approve/)).toBeInTheDocument();
+    } finally {
+      dispose();
+    }
   });
 });

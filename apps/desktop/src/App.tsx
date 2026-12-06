@@ -45,6 +45,7 @@ import { provideAttentionQueue } from "./stores/home";
 import { createNotificationStore } from "./stores/notifications";
 import { createRepomindStore } from "./stores/repomind";
 import { createMessageStore } from "./stores/messages";
+import { createApprovalStore } from "./stores/approvals";
 import { createWorkspaceStore } from "./stores/workspace";
 import { readOnboardingStep } from "./stores/onboarding";
 import { noteConnectionEpoch } from "./stores/connectionEpoch";
@@ -163,6 +164,11 @@ function App(props: AppProps) {
     const window = sourceWindow ?? lane?.agent_sessions[(slot ?? 1) - 1]?.tmux_window;
     if (window) fleet.setFocusedWindow(window);
   });
+  // Actions repomind asked for that wait on a person. Kept live app-wide so the toolbar count
+  // shows from any view, since the daemon does not send its own notification while this app is
+  // watching.
+  const approvals = createApprovalStore();
+  let approvalsStarted = false;
   let stopListening: (() => void) | undefined;
   let fleetStarted = false;
   let notificationsStarted = false;
@@ -252,6 +258,16 @@ function App(props: AppProps) {
     } else if (connection().phase !== "connected" && messagesStarted) {
       messagesStarted = false;
       messages.stop();
+    }
+  });
+
+  createEffect(() => {
+    if (connection().phase === "connected" && !approvalsStarted) {
+      approvalsStarted = true;
+      void approvals.start();
+    } else if (connection().phase !== "connected" && approvalsStarted) {
+      approvalsStarted = false;
+      approvals.stop();
     }
   });
 
@@ -507,6 +523,7 @@ function App(props: AppProps) {
     fleet.stop();
     notifications.stop();
     messages.stop();
+    approvals.stop();
     repomind.stop();
   });
 
@@ -768,6 +785,19 @@ function App(props: AppProps) {
             <IconShield size={13} />
             <span class="toolbar-label">Supervision</span>
           </button>
+          <Show when={approvals.count() > 0}>
+            <button
+              type="button"
+              class="focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-attention transition-colors hover:text-foreground"
+              onClick={() => fleet.selectHome()}
+              aria-label={`${approvals.count()} waiting for your approval`}
+              title="repomind is waiting for your approval. Open Home to approve or reject."
+            >
+              <IconShield size={13} />
+              <span class="toolbar-label">Approve</span>
+              <span class="rounded-full bg-attention/15 px-1 font-mono text-[9px] text-attention">{approvals.count()}</span>
+            </button>
+          </Show>
           <button
             type="button"
             class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
@@ -948,7 +978,7 @@ function App(props: AppProps) {
               aria-hidden={bayOverlayOpen() ? "true" : undefined}
               inert={bayOverlayOpen()}
             >
-              <HomeScreen fleet={fleet} actions={actions} onReplayOnboarding={() => setOnboardingOpen(true)} />
+              <HomeScreen fleet={fleet} actions={actions} approvals={approvals} onReplayOnboarding={() => setOnboardingOpen(true)} />
             </div>
           </Show>
           <Show when={extensionsOpen()}>
