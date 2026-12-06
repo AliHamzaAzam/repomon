@@ -82,8 +82,26 @@ async fn boot_daemon(tag: &str) -> (PathBuf, IpcStream, tempfile::TempDir) {
 /// [`boot_daemon`] with a caller-shaped config (custom tmux session, agents, ...). The worktree
 /// template is always redirected into the state tempdir so an MCP `create_lane` (which takes no
 /// path) can never land a worktree in the real `~/code`.
+/// The controller credential each test daemon minted, by socket, so [`spawn_mcp_child`] can
+/// launch its bridge the way the daemon launches a controller.
+static CONTROLLER_CREDENTIALS: std::sync::Mutex<Vec<(PathBuf, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn controller_credential(sock: &Path) -> Option<String> {
+    CONTROLLER_CREDENTIALS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(path, _)| path == sock)
+        .map(|(_, token)| token.clone())
+}
+
 async fn boot_daemon_cfg(tag: &str, mut config: Config) -> (PathBuf, IpcStream, tempfile::TempDir) {
     let store = Store::open_in_memory().unwrap();
+    let credential = store
+        .create_controller_credential(None, None, 100, false)
+        .await
+        .unwrap();
     let state_dir = tempfile::tempdir().unwrap();
     config.worktree_template = format!("{}/wt/{{repo}}/{{branch}}", state_dir.path().display());
     // Redirect repomind home so fixture notes and playbooks cannot reach the operator’s memory
@@ -104,6 +122,10 @@ async fn boot_daemon_cfg(tag: &str, mut config: Config) -> (PathBuf, IpcStream, 
     let sock =
         std::env::temp_dir().join(format!("repomon-mcpit-{tag}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
+    CONTROLLER_CREDENTIALS
+        .lock()
+        .unwrap()
+        .push((sock.clone(), credential));
 
     let server_sock = sock.clone();
     tokio::spawn(async move { serve(ctx, &server_sock).await });
@@ -143,9 +165,14 @@ fn spawn_mcp_child(sock: &Path, extra_env: &[(&str, &str)]) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // The full catalog unless a test asks otherwise: only an explicit `orchestrator` opens it.
+    // The full catalog unless a test asks otherwise: it takes an explicit `orchestrator` and a
+    // controller credential the daemon confirms, as a controller the daemon launched has.
     cmd.env("REPOMON_MCP_MODE", "orchestrator");
     cmd.env_remove("REPOMON_MCP_IDENTITY_TOKEN");
+    match controller_credential(sock) {
+        Some(token) => cmd.env("REPOMON_MCP_CONTROLLER_TOKEN", token),
+        None => cmd.env_remove("REPOMON_MCP_CONTROLLER_TOKEN"),
+    };
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -176,6 +203,7 @@ fn spawn_bridge_program(program: &Path, args: &[&str]) -> Child {
         .kill_on_drop(true);
     cmd.env_remove("REPOMON_MCP_MODE");
     cmd.env_remove("REPOMON_MCP_IDENTITY_TOKEN");
+    cmd.env_remove("REPOMON_MCP_CONTROLLER_TOKEN");
     let mut child = cmd.spawn().expect("spawn the MCP bridge");
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
@@ -431,7 +459,8 @@ async fn mcp_stdio_without_a_mode_serves_the_worker_catalog() {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .env_remove("REPOMON_MCP_MODE")
-        .env_remove("REPOMON_MCP_IDENTITY_TOKEN");
+        .env_remove("REPOMON_MCP_IDENTITY_TOKEN")
+        .env_remove("REPOMON_MCP_CONTROLLER_TOKEN");
     let mut child = cmd.spawn().expect("spawn repomond mcp");
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut lines = BufReader::new(child.stdout.take().expect("child stdout")).lines();
@@ -458,6 +487,69 @@ async fn mcp_stdio_without_a_mode_serves_the_worker_catalog() {
             "{fleet_tool} offered: {names:?}"
         );
     }
+    shutdown_mcp_child(child, stdin).await;
+}
+
+/// `initialize`, then `tools/list`: the instructions the server sent and the tool names.
+async fn handshake_and_list(child: &mut Child) -> (Option<String>, Vec<String>, ChildStdin) {
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("child stdout")).lines();
+    mcp_request(
+        &mut stdin,
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18" }),
+    )
+    .await;
+    let init = mcp_read(&mut lines).await;
+    mcp_request(&mut stdin, 2, "tools/list", json!({})).await;
+    let listed = mcp_read(&mut lines).await;
+    let names = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect();
+    (
+        init["result"]["instructions"].as_str().map(str::to_string),
+        names,
+        stdin,
+    )
+}
+
+/// A controller window started by an older daemon has `REPOMON_MCP_MODE=orchestrator` but no
+/// credential. After the upgrade it gets the worker tools and is told to restart, rather than
+/// the fleet tools, a crash or a hang.
+#[tokio::test]
+async fn mcp_stdio_controller_without_a_credential_degrades_with_a_notice() {
+    let (sock, _control, _state_dir) = boot_daemon("nocred").await;
+    let mut child = spawn_mcp_child(&sock, &[("REPOMON_MCP_CONTROLLER_TOKEN", "")]);
+    let (instructions, names, stdin) = handshake_and_list(&mut child).await;
+    assert!(names.contains(&"fleet_status".to_string()), "{names:?}");
+    for fleet_tool in ["spawn_agent", "delete_lane", "merge_lane", "send_to_agent"] {
+        assert!(
+            !names.iter().any(|n| n == fleet_tool),
+            "{fleet_tool} offered"
+        );
+    }
+    let instructions = instructions.expect("a notice in the initialize instructions");
+    assert!(
+        instructions.contains("restart the controller"),
+        "{instructions}"
+    );
+    shutdown_mcp_child(child, stdin).await;
+}
+
+/// The environment variable alone opens nothing: a credential the daemon does not recognize
+/// is the worker catalog, with the daemon's reason.
+#[tokio::test]
+async fn mcp_stdio_unconfirmed_credential_gets_the_worker_catalog() {
+    let (sock, _control, _state_dir) = boot_daemon("badcred").await;
+    let mut child = spawn_mcp_child(&sock, &[("REPOMON_MCP_CONTROLLER_TOKEN", "forged")]);
+    let (instructions, names, stdin) = handshake_and_list(&mut child).await;
+    assert!(!names.iter().any(|n| n == "spawn_agent"), "{names:?}");
+    let instructions = instructions.expect("a notice");
+    assert!(instructions.contains("not recognized"), "{instructions}");
     shutdown_mcp_child(child, stdin).await;
 }
 

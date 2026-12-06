@@ -62,10 +62,91 @@ impl CatalogMode {
     }
 }
 
+/// The variable a controller's bridge finds its daemon-minted credential in. Mirrors the
+/// daemon's `roles::CONTROLLER_TOKEN_ENV`.
+pub const CONTROLLER_TOKEN_ENV: &str = "REPOMON_MCP_CONTROLLER_TOKEN";
+
+/// What a controller launched without a credential is told: by an older Repomon, or by hand.
+pub const NO_CREDENTIAL_NOTICE: &str = "Repomon: this controller was launched without a \
+controller credential (it was probably started by an older version of Repomon), so it has only \
+the worker tools: it can read the fleet but not steer it. Ask the human to restart the \
+controller (stop repomind and start it again) to get the fleet tools back.";
+
 /// How to run the server.
 pub struct Options {
     /// The daemon socket to connect to.
     pub socket: PathBuf,
+}
+
+fn present(raw: Option<String>) -> Option<String> {
+    raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// What the bridge tells the daemon it is. A controller presents its credential; a worker its
+/// identity; anything else asks to be restricted, so a bridge never holds the rights of a plain
+/// local client (the TUI and desktop), whatever launched it.
+pub fn identify_params(
+    requested: CatalogMode,
+    identity: Option<&str>,
+    controller: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::Map::new();
+    if requested == CatalogMode::Full {
+        if let Some(token) = controller {
+            params.insert("controller_token".into(), token.into());
+        }
+    }
+    if let Some(token) = identity {
+        params.insert("identity_token".into(), token.into());
+    }
+    if params.is_empty() {
+        params.insert("restricted".into(), true.into());
+    }
+    serde_json::Value::Object(params)
+}
+
+/// Which catalog to serve once the daemon has answered `client.identify`. The full catalog
+/// needs both the request (`REPOMON_MCP_MODE=orchestrator`) and the daemon's confirmation that
+/// the credential is a live controller's; anything short of that is the worker surface, with a
+/// notice saying why.
+pub fn catalog_after_identify(
+    requested: CatalogMode,
+    had_credential: bool,
+    answer: Result<&serde_json::Value, String>,
+) -> (CatalogMode, Option<String>) {
+    let daemon_notice = |v: &serde_json::Value| {
+        v.get("notice")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    match requested {
+        CatalogMode::Worker => (CatalogMode::Worker, answer.ok().and_then(daemon_notice)),
+        CatalogMode::Full if !had_credential => {
+            (CatalogMode::Worker, Some(NO_CREDENTIAL_NOTICE.to_string()))
+        }
+        CatalogMode::Full => match answer {
+            Ok(v) if v.get("role").and_then(serde_json::Value::as_str) == Some("controller") => {
+                (CatalogMode::Full, None)
+            }
+            Ok(v) => (
+                CatalogMode::Worker,
+                Some(format!(
+                    "Repomon: the daemon did not confirm this controller ({}), so it has only \
+                     the worker tools. Ask the human to restart the controller (stop repomind \
+                     and start it again) to get the fleet tools back.",
+                    daemon_notice(v).unwrap_or_else(|| "no reason given".to_string())
+                )),
+            ),
+            Err(error) => (
+                CatalogMode::Worker,
+                Some(format!(
+                    "Repomon: the daemon could not confirm this controller ({error}), so it has \
+                     only the worker tools. Ask the human to restart the controller once the \
+                     daemon is up to date."
+                )),
+            ),
+        },
+    }
 }
 
 /// Connect to the daemon (retrying briefly, since the launcher may have just started it), bring
@@ -77,12 +158,44 @@ pub async fn serve_stdio(opts: Options) -> Result<()> {
     )
     .await
     .with_context(|| format!("connecting to repomon daemon at {}", opts.socket.display()))?;
+    let requested = CatalogMode::from_env_value(std::env::var("REPOMON_MCP_MODE").ok().as_deref());
+    let identity = present(std::env::var("REPOMON_MCP_IDENTITY_TOKEN").ok());
+    let controller = present(std::env::var(CONTROLLER_TOKEN_ENV).ok());
+    // Identify before anything else uses the connection, the fleet poller included: the
+    // daemon judges every later call on it by the role this settles.
+    let params = identify_params(requested, identity.as_deref(), controller.as_deref());
+    // A failed call is not an answer: on a starved machine it may only be a slow daemon, and
+    // giving up at once would leave a live controller on the worker tools for the life of this
+    // process. Only a definitive answer, or three failures, settles it.
+    let mut answer = Err(String::new());
+    for attempt in 0..3 {
+        answer = client
+            .identify(params.clone())
+            .await
+            .map_err(|e| format!("{e:#}"));
+        if answer.is_ok() {
+            break;
+        }
+        tracing::warn!(attempt, "client.identify failed; retrying");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let (mode, notice) = catalog_after_identify(
+        requested,
+        requested == CatalogMode::Full && controller.is_some(),
+        answer.as_ref().map_err(Clone::clone),
+    );
+    if let Some(notice) = &notice {
+        tracing::warn!("{notice}");
+    }
     let fleet = fleet::Fleet::start(client.clone(), opts.socket.clone()).await;
-    let mode = CatalogMode::from_env_value(std::env::var("REPOMON_MCP_MODE").ok().as_deref());
     if mode == CatalogMode::Worker {
-        let token = std::env::var("REPOMON_MCP_IDENTITY_TOKEN").unwrap_or_default();
         tracing::info!("managed-agent mcp server ready");
-        let server = Arc::new(agent::AgentServer::new(client, fleet, token));
+        let server = Arc::new(agent::AgentServer::with_notice(
+            client,
+            fleet,
+            identity.unwrap_or_default(),
+            notice,
+        ));
         return mcp::run_stdio(server, "repomon", env!("CARGO_PKG_VERSION")).await;
     }
     let policy = policy::Policy::from_env();
@@ -119,5 +232,69 @@ mod tests {
                 "{worker:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_controller_presents_its_credential_and_identity() {
+        let p = identify_params(CatalogMode::Full, Some("id"), Some("cred"));
+        assert_eq!(p["controller_token"], "cred");
+        assert_eq!(p["identity_token"], "id");
+        assert!(p.get("restricted").is_none());
+    }
+
+    /// A worker never forwards a controller credential, even one it inherited.
+    #[test]
+    fn a_worker_presents_only_its_identity() {
+        let p = identify_params(CatalogMode::Worker, Some("id"), Some("cred"));
+        assert!(p.get("controller_token").is_none());
+        assert_eq!(p["identity_token"], "id");
+    }
+
+    /// A bridge with nothing to present (Cursor's global entry, a controller from an older
+    /// daemon) asks to be restricted rather than looking like the TUI.
+    #[test]
+    fn a_bridge_with_nothing_asks_to_be_restricted() {
+        for mode in [CatalogMode::Worker, CatalogMode::Full] {
+            let p = identify_params(mode, None, None);
+            assert_eq!(p, serde_json::json!({ "restricted": true }));
+        }
+    }
+
+    #[test]
+    fn the_full_catalog_needs_the_daemon_to_confirm_the_controller() {
+        let confirmed = serde_json::json!({ "role": "controller" });
+        assert_eq!(
+            catalog_after_identify(CatalogMode::Full, true, Ok(&confirmed)),
+            (CatalogMode::Full, None)
+        );
+        // The variable alone is not enough.
+        let demoted = serde_json::json!({ "role": "agent", "notice": "credential revoked" });
+        let (mode, notice) = catalog_after_identify(CatalogMode::Full, true, Ok(&demoted));
+        assert_eq!(mode, CatalogMode::Worker);
+        let notice = notice.unwrap();
+        assert!(notice.contains("credential revoked"), "{notice}");
+        assert!(notice.contains("restart the controller"), "{notice}");
+        let (mode, notice) =
+            catalog_after_identify(CatalogMode::Full, true, Err("method not found".into()));
+        assert_eq!(mode, CatalogMode::Worker);
+        assert!(notice.unwrap().contains("method not found"));
+        // A worker is never promoted by whatever the daemon answers.
+        assert_eq!(
+            catalog_after_identify(CatalogMode::Worker, true, Ok(&confirmed)).0,
+            CatalogMode::Worker
+        );
+    }
+
+    /// A controller window from before the upgrade has no credential: worker tools, and a notice
+    /// telling the human what to do, rather than a crash or a hang.
+    #[test]
+    fn a_controller_without_a_credential_degrades_with_a_notice() {
+        let (mode, notice) = catalog_after_identify(
+            CatalogMode::Full,
+            false,
+            Ok(&serde_json::json!({ "role": "agent" })),
+        );
+        assert_eq!(mode, CatalogMode::Worker);
+        assert_eq!(notice.as_deref(), Some(NO_CREDENTIAL_NOTICE));
     }
 }
