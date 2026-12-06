@@ -1,6 +1,7 @@
 //! Exposes shared daemon state, JSON-RPC dispatch, IPC serving, and event delivery for the binary
 //! and integration tests.
 
+pub mod approvals;
 pub mod auto_continue;
 pub mod bytes_stream;
 /// FIRST-CHAT-OPEN INSTRUMENTATION. Self-contained; see the module docs to remove it.
@@ -204,6 +205,8 @@ pub struct Ctx {
     pub spawn_lock: Mutex<()>,
     /// Daemon-held role state: each controller's action count.
     pub roles: roles::RoleState,
+    /// Destructive controller actions waiting for a human (see [`approvals`]).
+    pub approvals: approvals::Approvals,
     /// Serializes home initialization across concurrent starts.
     pub repomind_lock: Mutex<()>,
     /// Tracks pending home exports and paths for a batched commit.
@@ -465,6 +468,7 @@ impl Ctx {
             backend,
             spawn_lock: Mutex::new(()),
             roles: roles::RoleState::default(),
+            approvals: approvals::Approvals::default(),
             repomind_lock: Mutex::new(()),
             repomind_export: Mutex::new(Default::default()),
             repomind_export_wake: Notify::new(),

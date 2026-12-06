@@ -1655,6 +1655,10 @@ pub async fn dispatch(
         return Ok(value);
     }
     match method {
+        "pending_approval.list" => crate::approvals::list(ctx, params),
+        "pending_approval.get" => crate::approvals::get(ctx, params),
+        "pending_approval.approve" => crate::approvals::approve(ctx, sess, params).await,
+        "pending_approval.reject" => crate::approvals::reject(ctx, params),
         // `socket` ages out local watcher ownership before this acknowledgement so daemon
         // notifications resume during a full-screen attach.
         "watcher.park" => to_value(()),

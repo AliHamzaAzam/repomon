@@ -80,7 +80,7 @@ pub async fn run_standing(
 ) {
     let cfg = ctx.config.read().await.clone();
     let socket = repomon_core::config::socket_path(&cfg);
-    let (ok, output) = match build_run_command(&cfg, &socket, prompt, max_actions) {
+    let (ok, output) = match build_run_command(&cfg, &socket, prompt) {
         Ok(command) => {
             let timeout = Duration::from_secs(cfg.standing_timeout_secs.max(30));
             // The run's bridge is a controller for exactly this run: unattended, with this
@@ -152,7 +152,6 @@ fn build_run_command(
     cfg: &repomon_core::Config,
     socket: &std::path::Path,
     prompt: &str,
-    max_actions: u32,
 ) -> Result<String, String> {
     use repomon_core::agent::tmux::shell_quote;
     let backend = crate::rpc::resolve_orchestrator_backend(&cfg.orchestrator_agent, &cfg.agents)
@@ -168,10 +167,9 @@ fn build_run_command(
     {
         return Ok(format!("{base} {}", shell_quote(prompt)));
     }
-    let extra_env = [
-        ("REPOMON_MCP_UNATTENDED", "1".to_string()),
-        ("REPOMON_MCP_MAX_ACTIONS", max_actions.to_string()),
-    ];
+    // The run's action cap is held by the daemon, on the controller credential `run_standing`
+    // mints for it, so it no longer travels in the bridge's environment.
+    let extra_env = [("REPOMON_MCP_UNATTENDED", "1".to_string())];
     let mcp_path = crate::rpc::write_orchestrator_mcp_config_named(
         socket,
         "autonomous",

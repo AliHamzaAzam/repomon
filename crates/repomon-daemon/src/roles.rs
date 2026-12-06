@@ -139,6 +139,15 @@ impl RoleState {
         Ok(*used)
     }
 
+    /// Give back one action counted for a request that turned out to need none: a held call
+    /// that was refused, or one already waiting for a human.
+    pub fn refund_action(&self, key: &str) {
+        let mut actions = self.actions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(used) = actions.get_mut(key) {
+            *used = used.saturating_sub(1);
+        }
+    }
+
     /// Actions the controller `key` has used so far.
     pub fn actions_used(&self, key: &str) -> u64 {
         let actions = self.actions.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,11 +453,28 @@ pub async fn gate(
     let role = sess.role();
     check(&role, remote, method, params)?;
     if let ConnRole::Controller {
-        key, max_actions, ..
+        key,
+        max_actions,
+        unattended,
+        ..
     } = &role
     {
         if CONTROLLER_COUNTED.contains(&method) {
             ctx.roles.count_action(key, *max_actions)?;
+        }
+        // A controller's destructive call waits for a human instead of running.
+        if crate::approvals::HELD_METHODS.contains(&method) {
+            return match crate::approvals::hold(ctx, method, params.cloned(), *unattended).await {
+                Ok((value, true)) => Ok(Gate::Respond(value)),
+                Ok((value, false)) => {
+                    ctx.roles.refund_action(key);
+                    Ok(Gate::Respond(value))
+                }
+                Err(error) => {
+                    ctx.roles.refund_action(key);
+                    Err(error)
+                }
+            };
         }
     }
     Ok(Gate::Proceed)
