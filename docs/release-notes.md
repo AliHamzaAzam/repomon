@@ -54,6 +54,14 @@
   controller cannot mail as the operator. A controller started before this upgrade has no credential: it falls
   back to the worker tools and asks you to restart it. A process that presents nothing is still treated as you
   (the TUI and desktop present nothing), so this stops a bridge promoting itself, not every local process.
+- repomind can no longer delete or merge a lane, or allow an agent's permission request, on its own say-so. The
+  daemon holds the request for you for 15 minutes: approve or reject it on the desktop Home screen ("Waiting for
+  your approval", with a toolbar count from any view), in the TUI with `P`, or with `pending_approval.approve` /
+  `pending_approval.reject` on the socket. Only you can release one; repomind sees the outcome with the new
+  `pending_approval_status` tool. Merging now needs your approval even in autonomous mode, and a scheduled
+  (unattended) repomind run is refused merges and deletes outright. The old `confirm` tokens are gone.
+- The per-run action cap on repomind is now kept by the daemon for each controller credential, so restarting the
+  bridge no longer resets it.
 - Desktop: a content security policy with no inline script, remote images that load only on click, links and
   terminal hyperlinks limited to web addresses with the real destination shown, new windows and stray file drops
   refused, thumbnails and "open" limited to lanes and attachments, and no web inspector in release builds.
