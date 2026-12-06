@@ -266,6 +266,18 @@ pub trait SessionBackend: Send + Sync {
     /// The pane's visible cursor, or `None` when hidden or the window is gone.
     fn cursor_named(&self, window: &str) -> Option<Cursor>;
 
+    /// [`Self::capture_named`] and [`Self::cursor_named`] together. A backend that can answer
+    /// both in one round trip should: the output streamer asks for both on every focused-pane
+    /// capture.
+    fn capture_with_cursor_named(
+        &self,
+        window: &str,
+        opts: CaptureOpts,
+    ) -> Result<(String, Option<Cursor>)> {
+        let content = self.capture_named(window, opts)?;
+        Ok((content, self.cursor_named(window)))
+    }
+
     /// The pane's current grid `(cols, rows)`, or `None` when the window is gone.
     fn size_named(&self, window: &str) -> Option<(u16, u16)>;
 

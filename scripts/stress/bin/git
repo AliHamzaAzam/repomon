@@ -3,11 +3,13 @@
 #   git_worktree_fail_pct   percentage of `git ... worktree list` calls that fail (as a fork or
 #                           resource failure would surface: non-zero exit, nothing on stdout)
 #   git_delay_ms            every call sleeps a random 0..N milliseconds first
+#   count_calls             when present, every call is appended to calls (for counting spawns)
 REAL="${RMV_REAL_GIT:?the harness sets RMV_REAL_GIT}"
 F="${RMV_FAULTS:-/nonexistent}"
 read_fault() { [ -r "$F/$1" ] && cat "$F/$1" || echo 0; }
 
 if [ -d "$F" ]; then
+  [ -e "$F/count_calls" ] && echo "git $*" >> "$F/calls" 2>/dev/null
   delay=$(read_fault git_delay_ms)
   if [ "$delay" -gt 0 ] 2>/dev/null; then
     ms=$(( (RANDOM * 32768 + RANDOM) % delay ))

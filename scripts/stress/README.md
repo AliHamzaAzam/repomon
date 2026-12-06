@@ -40,6 +40,10 @@ python3 scripts/stress/stress.py --bin target/debug --label mine --out result.js
 
 It needs Python 3, `tmux` and `git`, and runs on Linux and macOS. `--scenarios a,b` picks scenarios, `--seconds N`
 sets how long each one runs (45 by default), and `--repos N` sizes the fleet. A full run takes about eight minutes.
+`--idle N` first measures what the fleet costs at rest: the daemon's own CPU time, the CPU time of the helpers it
+waited for, and the `tmux` and `git` processes it started, over N seconds with nothing polling and again with one
+viewer holding a viewport. The shims count those processes; other helpers (`ps`, `pgrep`) are not counted. CPU time
+comes from `/proc`, so it is reported on Linux only.
 It never touches your own daemon, fleet or config.
 
 ## Reading the result

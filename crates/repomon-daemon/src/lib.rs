@@ -69,6 +69,9 @@ pub struct OverlaySession {
 pub struct OverlayCache {
     generation: u64,
     entry: Option<(Instant, Vec<Lane>)>,
+    /// The entry an invalidation retired, kept as the last known fleet for readers that would
+    /// rather answer promptly than wait out a slow recompute. Cleared by the next publish.
+    retained: Option<(Instant, Vec<Lane>)>,
 }
 
 impl OverlayCache {
@@ -76,6 +79,7 @@ impl OverlayCache {
         Self {
             generation: 0,
             entry: None,
+            retained: None,
         }
     }
 
@@ -87,16 +91,29 @@ impl OverlayCache {
         self.entry.as_ref()
     }
 
+    /// The newest overlay ever published, whether or not it has since been invalidated. It is the
+    /// last state every agent was seen in, so serving it can delay news but never invent an
+    /// absence; `None` only before the first publish.
+    pub(crate) fn last_known(&self) -> Option<&(Instant, Vec<Lane>)> {
+        self.entry.as_ref().or(self.retained.as_ref())
+    }
+
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.entry = None;
+        if let Some(entry) = self.entry.take() {
+            self.retained = Some(entry);
+        }
     }
 
     pub(crate) fn publish(&mut self, generation: u64, lanes: Vec<Lane>) -> bool {
         if self.generation != generation {
+            // Too old to serve as current: it began before a structural change. It still began
+            // after whatever is retained, so it is the better last known answer.
+            self.retained = Some((Instant::now(), lanes));
             return false;
         }
         self.entry = Some((Instant::now(), lanes));
+        self.retained = None;
         true
     }
 }
@@ -218,6 +235,13 @@ pub struct Ctx {
     /// callers miss the TTL cache at once (two clients polling `lane.list` plus the notify watcher),
     /// exactly one runs the expensive scan and the rest reuse its result instead of stampeding.
     pub overlay_flight: Mutex<()>,
+    /// When the background overlay recompute started by a prompt fleet read began, while it is
+    /// still running. At most one runs at a time, so a wedged tmux holds one probe, not one per
+    /// poll.
+    pub overlay_refresh: std::sync::Mutex<Option<Instant>>,
+    /// Bumped each time such a background recompute ends, published or not, so the readers that
+    /// started or joined it can stop waiting. See `rpc::lanes_with_agents_prompt`.
+    pub overlay_round: tokio::sync::watch::Sender<u64>,
     /// Expire or invalidate prompt captures on input so dismissed dialogs do not linger.
     pub prompt_cache: Mutex<HashMap<String, PromptCacheEntry>>,
     /// Per window: the last sniffed pane-content hash and when it last CHANGED - the stall
@@ -451,6 +475,8 @@ impl Ctx {
             cwds_sticky: Mutex::new(HashMap::new()),
             overlay_cache: Mutex::new(OverlayCache::new()),
             overlay_flight: Mutex::new(()),
+            overlay_refresh: std::sync::Mutex::new(None),
+            overlay_round: tokio::sync::watch::Sender::new(0),
             prompt_cache: Mutex::new(HashMap::new()),
             pane_seen: Mutex::new(HashMap::new()),
             gate_cache: Mutex::new(HashMap::new()),
@@ -820,6 +846,10 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
         rr = (rr + 1) % n;
 
         let mut budget = MAX_PER_TICK;
+        // When the next window falls due, so the loop sleeps until then instead of waking every
+        // 30 ms for nothing. Input and viewport changes still wake it at once (`capture_wake`).
+        let mut soonest: Option<Instant> = None;
+        let mut due_at = |at: Instant| soonest = Some(soonest.map_or(at, |s| s.min(at)));
         for (lane, window) in order {
             let is_focused = focused.contains(&window);
             // Cadence regime: a lane typed into within TYPING_WINDOW captures at frame-rate;
@@ -846,28 +876,38 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
             // shows immediately.
             if let Some(s) = state.get(&window) {
                 if now < s.last_cap + interval {
+                    due_at(s.last_cap + interval);
                     continue;
                 }
             }
             // Cap captures per tick; a due pane skipped here is picked up next tick (rr rotates).
             if budget == 0 {
+                due_at(now);
                 break;
             }
             budget -= 1;
             let tmux = ctx.backend.clone();
             let w = window.clone();
-            let content = match tokio::task::spawn_blocking(move || {
-                tmux.capture_named(&w, CaptureOpts::visible())
+            // Only the focused pane carries a cursor (the TUI renders it where you're typing).
+            // It comes from the same tmux process as the capture, never a second one.
+            let captured = tokio::task::spawn_blocking(move || {
+                if is_focused {
+                    tmux.capture_with_cursor_named(&w, CaptureOpts::visible())
+                } else {
+                    tmux.capture_named(&w, CaptureOpts::visible())
+                        .map(|content| (content, None))
+                }
             })
-            .await
-            {
-                Ok(Ok(c)) => c,
+            .await;
+            let (content, cursor) = match captured {
+                Ok(Ok((content, cursor))) => (content, cursor.map(|c| (c.col, c.row))),
                 _ => {
                     // Record the attempt. Left out of the map, a failing window stays "always
                     // due" and is captured again on every 30 ms tick: thirty forks a second,
                     // exactly when forks are what is failing. Keep what was last shown and
                     // come back on the doubled interval.
                     let previous = state.remove(&window);
+                    due_at(now + (interval * 2).min(cap));
                     state.insert(
                         window,
                         St {
@@ -882,19 +922,6 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                     );
                     continue;
                 }
-            };
-            // Only the focused pane carries a cursor (the TUI renders it where you're typing) - one
-            // extra tmux fork on a single pane, never on background/Grid tiles.
-            let cursor = if is_focused {
-                let tmux = ctx.backend.clone();
-                let cw = window.clone();
-                tokio::task::spawn_blocking(move || tmux.cursor_named(&cw))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|c| (c.col, c.row))
-            } else {
-                None
             };
             let content_changed = state
                 .get(&window)
@@ -925,6 +952,7 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                     }),
                 );
             }
+            due_at(now + backoff);
             state.insert(
                 window,
                 St {
@@ -935,6 +963,10 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                 },
             );
         }
+        let wait = soonest
+            .map_or(BG_CAP, |at| at.saturating_duration_since(Instant::now()))
+            .clamp(TYPING_FLOOR, BG_CAP);
+        tick.reset_after(wait);
     }
 }
 

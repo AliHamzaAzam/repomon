@@ -2129,12 +2129,12 @@ pub async fn dispatch(
             Ok(Value::Null)
         }
 
-        "lane.list" => to_value(lanes_with_agents(ctx).await?),
+        "lane.list" => to_value(lanes_with_agents_prompt(ctx).await?),
         "lane.get" => {
             let p: LaneId = parse(params)?;
             // Scanning one lane costs the same as scanning the fleet, so share `lane.list`'s
             // coalesced snapshot. A lane newer than it falls back; `lane.create` invalidates.
-            let fresh = lanes_with_agents(ctx)
+            let fresh = lanes_with_agents_prompt(ctx)
                 .await?
                 .into_iter()
                 .find(|lane| lane.id == p.lane_id);
@@ -6031,6 +6031,96 @@ pub(crate) async fn lanes_with_agents(ctx: &Ctx) -> Result<Vec<Lane>, RpcError> 
     lanes_with_agents_fresh(ctx).await
 }
 
+/// How long a fleet read waits on a recompute before it answers from the last published overlay.
+/// Well above an ordinary recompute (milliseconds), well below the 10 s a hung tmux call takes to
+/// run out its deadline.
+const OVERLAY_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// [`lanes_with_agents`] for the reads that only show the fleet (`lane.list`, `lane.get`): it
+/// answers within [`OVERLAY_PROMPT_BUDGET`] whenever any overlay has been published.
+///
+/// Stale-while-revalidate. A recompute that is not done within the budget keeps running in the
+/// background and publishes when it ends, and the read answers from the last published overlay
+/// meanwhile, even one a structural change has since invalidated. That overlay is the last state
+/// every agent was seen in, so a slow or hung probe delays news without ever reading as "the
+/// agent is gone"; the recompute itself still applies every last-known-good rule when its own
+/// probes fail. At most one background recompute exists at a time, and every recompute is
+/// serialized behind `overlay_flight`, so a wedged tmux holds one probe rather than one per poll.
+/// Before the first publish there is nothing to fall back on, and the read waits.
+pub(crate) async fn lanes_with_agents_prompt(ctx: &Arc<Ctx>) -> Result<Vec<Lane>, RpcError> {
+    lanes_with_agents_within(ctx, OVERLAY_PROMPT_BUDGET).await
+}
+
+async fn lanes_with_agents_within(
+    ctx: &Arc<Ctx>,
+    budget: std::time::Duration,
+) -> Result<Vec<Lane>, RpcError> {
+    {
+        let cache = ctx.overlay_cache.lock().await;
+        if let Some((t, lanes)) = cache.entry() {
+            if t.elapsed() < OVERLAY_TTL {
+                return Ok(lanes.clone());
+            }
+        }
+    }
+    // Subscribe before looking for a recompute, so one that ends in between still wakes us.
+    let mut round = ctx.overlay_round.subscribe();
+    let started = {
+        let mut refresh = ctx
+            .overlay_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *refresh {
+            Some(started) => started,
+            None => {
+                let started = std::time::Instant::now();
+                *refresh = Some(started);
+                /// Ends the round however the recompute ends, a panic included: a round left
+                /// open would stop every later background recompute from starting.
+                struct RoundEnd(Arc<Ctx>);
+                impl Drop for RoundEnd {
+                    fn drop(&mut self) {
+                        *self
+                            .0
+                            .overlay_refresh
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        self.0.overlay_round.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                }
+                let end = RoundEnd(ctx.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = lanes_with_agents_fresh(&end.0).await {
+                        tracing::warn!("background overlay recompute failed: {}", e.message);
+                    }
+                    drop(end);
+                });
+                started
+            }
+        }
+    };
+    // The budget runs from when the recompute started, not from when this read joined it: one
+    // that has already outlasted it is slow, and a second reader waiting the whole budget again
+    // would only add latency.
+    let budget = budget.saturating_sub(started.elapsed());
+    let ended = tokio::time::timeout(budget, round.changed()).await.is_ok();
+    {
+        let cache = ctx.overlay_cache.lock().await;
+        // A round that ended published here unless it failed or lost a race with an invalidation.
+        if ended {
+            if let Some((_, lanes)) = cache.entry() {
+                return Ok(lanes.clone());
+            }
+        }
+        if let Some((_, lanes)) = cache.last_known() {
+            return Ok(lanes.clone());
+        }
+    }
+    // Nothing was ever published: there is no answer but a recompute. Run the strict path here,
+    // which waits its turn behind the one in flight and reports its error to this caller.
+    lanes_with_agents_fresh(ctx).await
+}
+
 /// Recompute the overlay from scratch and refresh the cache. Used by callers that must never read a
 /// stale snapshot - notably `notify_watch`, whose edge detection would miss a transition if two
 /// ticks reused the same cached list.
@@ -7996,11 +8086,7 @@ fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
         .filter_map(|line| {
             let (pid, comm) = line.trim_start().split_once(char::is_whitespace)?;
             let base = comm.trim().rsplit('/').next().unwrap_or("");
-            matches!(
-                base,
-                "claude" | "opencode" | "agy" | "codex" | "hermes" | "cursor"
-            )
-            .then(|| pid.to_string())
+            AGENT_PROCESS_NAMES.contains(&base).then(|| pid.to_string())
         })
         .collect();
     let mut counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -8025,23 +8111,22 @@ fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
     Some(counts)
 }
 
+/// The agent CLIs whose processes bound how many sessions stay live.
+#[cfg(unix)]
+const AGENT_PROCESS_NAMES: [&str; 6] = ["claude", "opencode", "agy", "codex", "hermes", "cursor"];
+
 /// Linux variant: scan `/proc` directly - always present, no `ps`/`lsof` dependency, and
-/// cheaper than either.
+/// cheaper than either. One pass for every name: walking `/proc` once per name read `comm` (and
+/// often `cmdline`) of every process on the machine six times per probe.
 #[cfg(target_os = "linux")]
 fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
-    let mut combined = HashMap::new();
-    for name in ["claude", "opencode", "agy", "codex", "hermes", "cursor"] {
-        for (path, count) in live_cwds_by_name(name)? {
-            *combined.entry(path).or_insert(0) += count;
-        }
-    }
-    Some(combined)
+    live_cwds_by_name(&AGENT_PROCESS_NAMES)
 }
 
 /// Count readable `/proc` entries by working directory, accepting either the kernel name or argv[0]
-/// basename to include wrapped commands.
+/// basename to include wrapped commands. A process counts once however many names it matches.
 #[cfg(target_os = "linux")]
-fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
+fn live_cwds_by_name(names: &[&str]) -> Option<HashMap<PathBuf, usize>> {
     let mut counts: HashMap<PathBuf, usize> = HashMap::new();
     for entry in std::fs::read_dir("/proc").ok()? {
         let Ok(entry) = entry else { continue };
@@ -8054,7 +8139,7 @@ fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
         };
         let base = PathBuf::from("/proc").join(pid);
         let comm_matches = std::fs::read_to_string(base.join("comm"))
-            .map(|c| c.trim() == name)
+            .map(|c| names.contains(&c.trim()))
             .unwrap_or(false);
         let argv0_matches = || {
             std::fs::read(base.join("cmdline"))
@@ -8062,7 +8147,7 @@ fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
                 .and_then(|raw| {
                     let argv0 = raw.split(|&b| b == 0).next()?.to_vec();
                     let argv0 = String::from_utf8_lossy(&argv0).into_owned();
-                    Some(argv0.rsplit('/').next().unwrap_or("") == name)
+                    Some(names.contains(&argv0.rsplit('/').next().unwrap_or("")))
                 })
                 .unwrap_or(false)
         };
@@ -8086,13 +8171,25 @@ mod live_cwds_tests {
             .unwrap()
             .trim()
             .to_string();
-        let cwds = super::live_cwds_by_name(&comm).unwrap();
+        let cwds = super::live_cwds_by_name(&[comm.as_str()]).unwrap();
         let cwd = std::env::current_dir().unwrap();
         let key = cwd.canonicalize().unwrap_or(cwd);
         assert!(
             cwds.get(&key).copied().unwrap_or(0) >= 1,
             "expected {key:?} among {cwds:?}"
         );
+    }
+
+    /// One pass serves every name, and a process matching more than one is still one process.
+    #[test]
+    fn proc_scan_counts_a_process_once_across_names() {
+        let comm = std::fs::read_to_string("/proc/self/comm")
+            .unwrap()
+            .trim()
+            .to_string();
+        let once = super::live_cwds_by_name(&[comm.as_str()]).unwrap();
+        let twice = super::live_cwds_by_name(&["no-such-agent", &comm, &comm]).unwrap();
+        assert_eq!(once, twice);
     }
 }
 
@@ -13492,5 +13589,165 @@ mod tests {
 
         assert!(ctx.store.lane_policy(lane_id).await.unwrap().is_none());
         assert!(ctx.supervision.read().await.lane(lane_id).is_none());
+    }
+
+    /// Invalidation retires the current entry but keeps it as the last known fleet, and a scan
+    /// that lost the race to an invalidation still refreshes that last known fleet.
+    #[test]
+    fn invalidation_keeps_the_last_known_fleet_for_prompt_readers() {
+        let mut cache = crate::OverlayCache::new();
+        assert!(
+            cache.last_known().is_none(),
+            "nothing is known before the first publish"
+        );
+        assert!(cache.publish(cache.generation(), vec![mail_lane(1, &[])]));
+
+        let before = cache.generation();
+        cache.invalidate();
+        assert!(cache.entry().is_none());
+        assert_eq!(cache.last_known().unwrap().1[0].id, 1);
+
+        assert!(!cache.publish(before, vec![mail_lane(2, &[])]));
+        assert!(cache.entry().is_none());
+        assert_eq!(cache.last_known().unwrap().1[0].id, 2);
+
+        assert!(cache.publish(cache.generation(), vec![mail_lane(3, &[])]));
+        assert_eq!(cache.entry().unwrap().1[0].id, 3);
+        assert_eq!(cache.last_known().unwrap().1[0].id, 3);
+    }
+
+    async fn overlay_ctx() -> (tempfile::TempDir, Arc<Ctx>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new_with_paths(
+            repomon_core::Store::open_in_memory().unwrap(),
+            repomon_core::Config::default(),
+            None,
+            dir.path().join("config"),
+            dir.path().join("notes"),
+        );
+        (dir, ctx)
+    }
+
+    /// Publish `lanes` as an overlay already past its TTL, so the next read must recompute.
+    async fn publish_expired(ctx: &Ctx, lanes: Vec<Lane>) {
+        let mut cache = ctx.overlay_cache.lock().await;
+        let generation = cache.generation();
+        assert!(cache.publish(generation, lanes));
+        if let Some(entry) = cache.entry.as_mut() {
+            entry.0 = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        }
+    }
+
+    async fn wait_for_round(ctx: &Ctx, past: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while *ctx.overlay_round.borrow() == past {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the background recompute never ended");
+    }
+
+    fn ids(lanes: &[Lane]) -> Vec<repomon_core::model::LaneId> {
+        lanes.iter().map(|lane| lane.id).collect()
+    }
+
+    /// E10: a recompute stuck behind a hung probe must not hold a fleet read for the probe's
+    /// whole deadline. Reads answer from the last known fleet within the budget, share one
+    /// background recompute however many of them arrive, and see its result once it lands.
+    #[tokio::test]
+    async fn a_hung_recompute_answers_from_the_last_known_fleet_within_the_budget() {
+        let (_dir, ctx) = overlay_ctx().await;
+        publish_expired(&ctx, vec![mail_lane(1, &[]), mail_lane(2, &[])]).await;
+        let round = *ctx.overlay_round.borrow();
+        // No recompute can finish while this is held: the stand-in for a hung `list-windows`.
+        let hung = ctx.overlay_flight.lock().await;
+        let budget = std::time::Duration::from_secs(1);
+        for read in 0..3 {
+            let asked = std::time::Instant::now();
+            let lanes = lanes_with_agents_within(&ctx, budget).await.unwrap();
+            let took = asked.elapsed();
+            assert_eq!(ids(&lanes), vec![1, 2], "every lane and agent as last seen");
+            if read == 0 {
+                assert!(took >= budget - std::time::Duration::from_millis(50));
+                assert!(took < std::time::Duration::from_secs(5));
+            } else {
+                // Joining a recompute that has already outlasted the budget: no second wait.
+                assert!(took < budget / 2, "a joining read waited {took:?}");
+            }
+        }
+        assert!(ctx.overlay_refresh.lock().unwrap().is_some());
+        drop(hung);
+
+        wait_for_round(&ctx, round).await;
+        assert_eq!(
+            *ctx.overlay_round.borrow(),
+            round + 1,
+            "three reads started one recompute"
+        );
+        assert!(ctx.overlay_refresh.lock().unwrap().is_none());
+        // This store holds no lanes, so the finished recompute publishes an empty fleet: a
+        // successful answer, which is the only thing allowed to replace the last known one.
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(lanes.is_empty());
+    }
+
+    /// A structural change while the recompute hangs (an agent stopped, a lane created) retires
+    /// the current overlay, but the read still answers from it rather than with nothing.
+    #[tokio::test]
+    async fn an_invalidated_overlay_is_still_the_answer_while_the_recompute_hangs() {
+        let (_dir, ctx) = overlay_ctx().await;
+        publish_expired(&ctx, vec![mail_lane(7, &[])]).await;
+        ctx.invalidate_overlay().await;
+        let round = *ctx.overlay_round.borrow();
+        let hung = ctx.overlay_flight.lock().await;
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(ids(&lanes), vec![7]);
+        drop(hung);
+        wait_for_round(&ctx, round).await;
+    }
+
+    /// With nothing ever published there is no last known fleet to serve, so a read waits for
+    /// the recompute instead of answering with an empty one.
+    #[tokio::test]
+    async fn a_read_before_the_first_overlay_waits_for_the_recompute() {
+        let (_dir, ctx) = overlay_ctx().await;
+        let hung = ctx.overlay_flight.lock().await;
+        let read = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                lanes_with_agents_within(&ctx, std::time::Duration::from_millis(50)).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!read.is_finished(), "answered before any overlay existed");
+        drop(hung);
+        let lanes = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the read never finished")
+            .unwrap()
+            .unwrap();
+        assert!(lanes.is_empty());
+    }
+
+    /// A fresh overlay is served as before, without starting any recompute.
+    #[tokio::test]
+    async fn a_fresh_overlay_is_served_without_a_recompute() {
+        let (_dir, ctx) = overlay_ctx().await;
+        {
+            let mut cache = ctx.overlay_cache.lock().await;
+            let generation = cache.generation();
+            assert!(cache.publish(generation, vec![mail_lane(3, &[])]));
+        }
+        let _hung = ctx.overlay_flight.lock().await;
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(ids(&lanes), vec![3]);
+        assert!(ctx.overlay_refresh.lock().unwrap().is_none());
     }
 }

@@ -519,10 +519,18 @@ pub(crate) fn scan_source(source: &Source, offset: u64) -> repomon_core::Result<
 }
 
 /// The price table this daemon prices with: the built-in rates, then any cached snapshot, then
-/// the operator's overrides, which always win.
-pub async fn price_table(ctx: &Arc<Ctx>) -> PriceTable {
-    let config = ctx.config.read().await.usage.clone();
-    build_price_table(config)
+/// the operator's overrides, which always win. Memoised on the price config and the snapshot
+/// file's stamp: building it reads and parses the whole snapshot, which every usage query used
+/// to do on the runtime thread.
+pub async fn price_table(ctx: &Arc<Ctx>) -> Arc<PriceTable> {
+    match ctx.transcript_cache.price_table(ctx).await {
+        Ok(table) => table,
+        // The build task itself failed (it panicked); build here rather than price nothing.
+        Err(_) => {
+            let config = ctx.config.read().await.usage.clone();
+            Arc::new(build_price_table(config))
+        }
+    }
 }
 
 pub(crate) fn build_price_table(config: repomon_core::config::UsageConfig) -> PriceTable {
@@ -2046,6 +2054,34 @@ mod tests {
         assert_eq!(
             table.lookup("claude-sonnet-5", at).unwrap().input_per_mtok,
             99.0
+        );
+    }
+
+    /// Usage queries share one built table, and an override edit still takes effect at once.
+    #[tokio::test]
+    async fn usage_queries_share_one_price_table_until_the_config_changes() {
+        let mut config = Config::default();
+        // No snapshot file in play, so the key is the config alone.
+        config.usage.refresh_prices = false;
+        let ctx = Ctx::new(Store::open_in_memory().unwrap(), config, None);
+        let first = price_table(&ctx).await;
+        assert!(Arc::ptr_eq(&first, &price_table(&ctx).await));
+
+        ctx.config.write().await.usage.price_overrides.insert(
+            "claude-sonnet-5".to_string(),
+            repomon_core::pricing::PriceOverride {
+                input_per_mtok: Some(42.0),
+                ..Default::default()
+            },
+        );
+        let changed = price_table(&ctx).await;
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(
+            changed
+                .lookup("claude-sonnet-5", chrono::Utc::now())
+                .unwrap()
+                .input_per_mtok,
+            42.0
         );
     }
 

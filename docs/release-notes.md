@@ -33,6 +33,13 @@
   instead of being retried for every session, and can be turned off with `session_naming = false`.
 - Poll less and do less per poll: file watching reports a burst of changes as one bulk event, an event storm from
   the watcher reading its own files is gone, and injected input is verified before it is reported as delivered.
+- Answer fleet requests within 750 ms even when a `tmux` call hangs: the daemon serves the last known fleet while
+  the slow probe finishes in the background, instead of holding the request for the probe's 10 s deadline.
+- Cut the cost of a working agent and an open view: Claude transcript summaries read only the appended bytes,
+  lanes with no Claude session no longer walk every Claude project directory, the focused pane takes one `tmux`
+  process per refresh instead of two, idle chats and the output streamer stop waking every few dozen milliseconds,
+  and Windows agent hosts keep 5,000 rows of scrollback instead of 50,000 (about 40 MB instead of 400 MB per wide
+  pane).
 
 ## Desktop and iOS
 
