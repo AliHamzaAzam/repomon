@@ -293,7 +293,9 @@ gets registered and whether the kind can run as an orchestrator.
 Every wired kind satisfies four pillars on both the spawn and the adopt path: a registration mechanism for the MCP
 server, `REPOMON_MCP_MODE=agent`, `REPOMON_MCP_SOCKET`, and `REPOMON_MCP_IDENTITY_TOKEN` in the process environment. The
 three environment variables are set for every kind, Aider and unknown custom agents included, so a future MCP-capable
-version or an operator wrapper picks them up without changes here. No token or socket path is ever written to a config
+version or an operator wrapper picks them up without changes here. `REPOMON_MCP_CONTROLLER_TOKEN` is set too, empty
+for every worker and holding a fresh controller credential only in the controller lane; the bridge presents its identity
+to the daemon when it connects, and the daemon then refuses that connection anything a worker may not do. No token or socket path is ever written to a config
 file on disk; the registered command only names the `repomond mcp` executable.
 
 All kinds can be adopted. Claude Code, OpenCode and Antigravity resume their session (`--resume`, `--session`,

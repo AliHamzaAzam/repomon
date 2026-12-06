@@ -10,6 +10,8 @@ import { pickDirectory } from "../ipc/dialog";
 import { translateError } from "../ipc/errors";
 import { daemonCall } from "../ipc/rpc";
 import type { ActionsStore } from "../stores/actions";
+import type { ApprovalStore } from "../stores/approvals";
+import type { PendingApproval } from "../ipc/rpc";
 import { isUnconfirmed, laneIndicatorTitle, laneState, type FleetStore } from "../stores/fleet";
 import {
   formatStripAge,
@@ -26,7 +28,7 @@ import {
 import { plural } from "../plural";
 import Select from "./controls/Select";
 import { dialogSummary, optionLabel, validDialog } from "./ConversationPane";
-import { AgentIcon, IconArrowUp, IconBolt, IconCheck, IconChevronRight, IconFolder, IconGitBranch, IconIdle, IconPlay, IconPlus, IconRefresh, IconStop } from "./icons";
+import { AgentIcon, IconArrowUp, IconBolt, IconCheck, IconChevronRight, IconFolder, IconGitBranch, IconIdle, IconPlay, IconPlus, IconRefresh, IconShield, IconStop } from "./icons";
 
 /// Re-fetches the headline cache and the PR list on this cadence, matching the daemon's own
 /// cache TTLs so a poll never runs ahead of data the daemon hasn't recomputed yet.
@@ -245,6 +247,43 @@ function AttentionRow(props: {
   );
 }
 
+/// When a held action stops being approvable, as a local clock time.
+function expiryLabel(expiresAt: string): string {
+  const at = new Date(expiresAt);
+  if (Number.isNaN(at.getTime())) return "";
+  return `expires ${at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+}
+
+/// An action repomind asked for that the daemon holds for a person: what it would do, when the
+/// request lapses, and the two answers. Nothing runs until Approve is pressed.
+function ApprovalRow(props: { item: PendingApproval; busy: boolean; onApprove: () => void; onReject: () => void }) {
+  const detailId = createUniqueId();
+  return (
+    <div class="home-attention-slot">
+      <div class="home-attention" data-approval-id={props.item.id}>
+        <span class="home-state-mark text-attention" aria-hidden="true"><IconShield size={14} /></span>
+        <span class="home-identity">
+          <span class="home-title truncate" title={props.item.summary}>{props.item.summary}</span>
+        </span>
+        <span class="home-meta">
+          <span class="home-state text-attention">Held</span>
+        </span>
+        <span class="home-question" id={detailId}>
+          <span class="truncate">{props.item.requested_by} asked · {props.item.action} · {expiryLabel(props.item.expires_at)}</span>
+        </span>
+        <div class="home-answers" role="group" aria-label={`Answer: ${props.item.summary}`} aria-describedby={detailId}>
+          <button type="button" class="home-answer is-primary is-short focus-ring" disabled={props.busy} onClick={props.onApprove}>
+            <span class="truncate">Approve</span>
+          </button>
+          <button type="button" class="home-answer is-short focus-ring" disabled={props.busy} onClick={props.onReject}>
+            <span class="truncate">Reject</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function PrStrip(props: { pr: PullRequestSummary }) {
   return (
     <button
@@ -272,6 +311,8 @@ export interface HomeScreenProps {
   actions?: Pick<ActionsStore, "addRepo" | "openSettingsTab">;
   /// Reopens the setup wizard. Offered on an empty fleet when provided.
   onReplayOnboarding?: () => void;
+  /// Actions repomind asked for that wait on a person. Listed above "Needs you" when present.
+  approvals?: ApprovalStore;
 }
 
 export default function HomeScreen(props: HomeScreenProps) {
@@ -726,6 +767,21 @@ export default function HomeScreen(props: HomeScreenProps) {
   const shownProblem = () => composeProblem() ?? (props.fleet.error() ? null : detectProblem());
   const running = () => recent().filter((lane) => laneState(lane) === "running" || laneState(lane) === "inferred").length;
   const attentionHeading = createUniqueId();
+  const approvalHeading = createUniqueId();
+  const [approvalProblem, setApprovalProblem] = createSignal<Problem | null>(null);
+  const [approvalNote, setApprovalNote] = createSignal<string | null>(null);
+  const heldApprovals = () => props.approvals?.items() ?? [];
+  async function answerApproval(item: PendingApproval, approve: boolean) {
+    const store = props.approvals;
+    if (!store) return;
+    setApprovalProblem(null);
+    try {
+      await (approve ? store.approve(item.id) : store.reject(item.id));
+      if (!disposed) setApprovalNote(`${approve ? "Approved" : "Rejected"}: ${item.summary}`);
+    } catch (cause) {
+      if (!disposed) setApprovalProblem(problemFrom(`Could not ${approve ? "approve" : "reject"} "${item.summary}"`, cause));
+    }
+  }
   const recentHeading = createUniqueId();
   const prHeading = createUniqueId();
   const composeNote = createUniqueId();
@@ -884,6 +940,30 @@ export default function HomeScreen(props: HomeScreenProps) {
           </Match>
           <Match when={true}>
             <div class="home-strips" ref={(element) => { stripsRef = element; element.addEventListener("click", guardClick, true); }} onKeyDown={navigate}>
+              <Show when={heldApprovals().length > 0 || approvalProblem()}>
+                <section aria-labelledby={approvalHeading}>
+                  <header class="home-section-head">
+                    <h2 id={approvalHeading}>Waiting for your approval <span>{heldApprovals().length}</span></h2>
+                    <span class="home-status" role="status">
+                      <Show when={approvalNote()}>
+                        {(message) => <><IconCheck size={14} /><span class="truncate">{message()}</span></>}
+                      </Show>
+                    </span>
+                  </header>
+                  <Show when={approvalProblem()}>{(failed) => <ProblemNote problem={failed()} />}</Show>
+                  <For each={heldApprovals()}>
+                    {(item) => (
+                      <ApprovalRow
+                        item={item}
+                        busy={props.approvals?.busy() !== null}
+                        onApprove={() => void answerApproval(item, true)}
+                        onReject={() => void answerApproval(item, false)}
+                      />
+                    )}
+                  </For>
+                </section>
+                <div class="home-attention-rule" role="separator" aria-label="End of approvals" />
+              </Show>
               <Show when={props.fleet.fleetLanes().length > 0}>
                 <section aria-labelledby={attentionHeading}>
                   <header class="home-section-head" classList={{ "home-quiet": waiting().length === 0 }}>

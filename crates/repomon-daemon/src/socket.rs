@@ -281,6 +281,24 @@ async fn handle_conn(ctx: Arc<Ctx>, stream: IpcStream) {
         if req.method == "subscribe" {
             forwarding.store(true, Ordering::Relaxed);
         }
+        // Identification runs here, to completion, before the next frame is read: every request
+        // after it on the wire is then judged by the role it settled, whichever ordering chain
+        // that request joins. Dispatched like the rest, a pane send queued right behind it
+        // could overtake it and run as a plain local client.
+        if req.method == "client.identify" {
+            let resp = match crate::roles::identify(&ctx, &sess, req.params).await {
+                Ok(value) => Response::ok(req.id, value),
+                Err(err) => Response::err(req.id, err),
+            };
+            if out_tx
+                .send(serde_json::to_vec(&resp).unwrap_or_default())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
         // The oneshot carries the predecessor's identity so a stalled successor can name what
         // held the chain; see `chat_open_trace::ordered_wait`.
         let (previous, done) = if independent_read(&req.method) {

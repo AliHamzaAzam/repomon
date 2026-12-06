@@ -82,8 +82,26 @@ async fn boot_daemon(tag: &str) -> (PathBuf, IpcStream, tempfile::TempDir) {
 /// [`boot_daemon`] with a caller-shaped config (custom tmux session, agents, ...). The worktree
 /// template is always redirected into the state tempdir so an MCP `create_lane` (which takes no
 /// path) can never land a worktree in the real `~/code`.
+/// The controller credential each test daemon minted, by socket, so [`spawn_mcp_child`] can
+/// launch its bridge the way the daemon launches a controller.
+static CONTROLLER_CREDENTIALS: std::sync::Mutex<Vec<(PathBuf, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn controller_credential(sock: &Path) -> Option<String> {
+    CONTROLLER_CREDENTIALS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(path, _)| path == sock)
+        .map(|(_, token)| token.clone())
+}
+
 async fn boot_daemon_cfg(tag: &str, mut config: Config) -> (PathBuf, IpcStream, tempfile::TempDir) {
     let store = Store::open_in_memory().unwrap();
+    let credential = store
+        .create_controller_credential(None, None, 100, false)
+        .await
+        .unwrap();
     let state_dir = tempfile::tempdir().unwrap();
     config.worktree_template = format!("{}/wt/{{repo}}/{{branch}}", state_dir.path().display());
     // Redirect repomind home so fixture notes and playbooks cannot reach the operator’s memory
@@ -104,6 +122,10 @@ async fn boot_daemon_cfg(tag: &str, mut config: Config) -> (PathBuf, IpcStream, 
     let sock =
         std::env::temp_dir().join(format!("repomon-mcpit-{tag}-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock);
+    CONTROLLER_CREDENTIALS
+        .lock()
+        .unwrap()
+        .push((sock.clone(), credential));
 
     let server_sock = sock.clone();
     tokio::spawn(async move { serve(ctx, &server_sock).await });
@@ -143,9 +165,14 @@ fn spawn_mcp_child(sock: &Path, extra_env: &[(&str, &str)]) -> Child {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // The full catalog unless a test asks otherwise: only an explicit `orchestrator` opens it.
+    // The full catalog unless a test asks otherwise: it takes an explicit `orchestrator` and a
+    // controller credential the daemon confirms, as a controller the daemon launched has.
     cmd.env("REPOMON_MCP_MODE", "orchestrator");
     cmd.env_remove("REPOMON_MCP_IDENTITY_TOKEN");
+    match controller_credential(sock) {
+        Some(token) => cmd.env("REPOMON_MCP_CONTROLLER_TOKEN", token),
+        None => cmd.env_remove("REPOMON_MCP_CONTROLLER_TOKEN"),
+    };
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -176,6 +203,7 @@ fn spawn_bridge_program(program: &Path, args: &[&str]) -> Child {
         .kill_on_drop(true);
     cmd.env_remove("REPOMON_MCP_MODE");
     cmd.env_remove("REPOMON_MCP_IDENTITY_TOKEN");
+    cmd.env_remove("REPOMON_MCP_CONTROLLER_TOKEN");
     let mut child = cmd.spawn().expect("spawn the MCP bridge");
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
@@ -431,7 +459,8 @@ async fn mcp_stdio_without_a_mode_serves_the_worker_catalog() {
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .env_remove("REPOMON_MCP_MODE")
-        .env_remove("REPOMON_MCP_IDENTITY_TOKEN");
+        .env_remove("REPOMON_MCP_IDENTITY_TOKEN")
+        .env_remove("REPOMON_MCP_CONTROLLER_TOKEN");
     let mut child = cmd.spawn().expect("spawn repomond mcp");
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut lines = BufReader::new(child.stdout.take().expect("child stdout")).lines();
@@ -458,6 +487,69 @@ async fn mcp_stdio_without_a_mode_serves_the_worker_catalog() {
             "{fleet_tool} offered: {names:?}"
         );
     }
+    shutdown_mcp_child(child, stdin).await;
+}
+
+/// `initialize`, then `tools/list`: the instructions the server sent and the tool names.
+async fn handshake_and_list(child: &mut Child) -> (Option<String>, Vec<String>, ChildStdin) {
+    let mut stdin = child.stdin.take().expect("child stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("child stdout")).lines();
+    mcp_request(
+        &mut stdin,
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18" }),
+    )
+    .await;
+    let init = mcp_read(&mut lines).await;
+    mcp_request(&mut stdin, 2, "tools/list", json!({})).await;
+    let listed = mcp_read(&mut lines).await;
+    let names = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_string())
+        .collect();
+    (
+        init["result"]["instructions"].as_str().map(str::to_string),
+        names,
+        stdin,
+    )
+}
+
+/// A controller window started by an older daemon has `REPOMON_MCP_MODE=orchestrator` but no
+/// credential. After the upgrade it gets the worker tools and is told to restart, rather than
+/// the fleet tools, a crash or a hang.
+#[tokio::test]
+async fn mcp_stdio_controller_without_a_credential_degrades_with_a_notice() {
+    let (sock, _control, _state_dir) = boot_daemon("nocred").await;
+    let mut child = spawn_mcp_child(&sock, &[("REPOMON_MCP_CONTROLLER_TOKEN", "")]);
+    let (instructions, names, stdin) = handshake_and_list(&mut child).await;
+    assert!(names.contains(&"fleet_status".to_string()), "{names:?}");
+    for fleet_tool in ["spawn_agent", "delete_lane", "merge_lane", "send_to_agent"] {
+        assert!(
+            !names.iter().any(|n| n == fleet_tool),
+            "{fleet_tool} offered"
+        );
+    }
+    let instructions = instructions.expect("a notice in the initialize instructions");
+    assert!(
+        instructions.contains("restart the controller"),
+        "{instructions}"
+    );
+    shutdown_mcp_child(child, stdin).await;
+}
+
+/// The environment variable alone opens nothing: a credential the daemon does not recognize
+/// is the worker catalog, with the daemon's reason.
+#[tokio::test]
+async fn mcp_stdio_unconfirmed_credential_gets_the_worker_catalog() {
+    let (sock, _control, _state_dir) = boot_daemon("badcred").await;
+    let mut child = spawn_mcp_child(&sock, &[("REPOMON_MCP_CONTROLLER_TOKEN", "forged")]);
+    let (instructions, names, stdin) = handshake_and_list(&mut child).await;
+    assert!(!names.iter().any(|n| n == "spawn_agent"), "{names:?}");
+    let instructions = instructions.expect("a notice");
+    assert!(instructions.contains("not recognized"), "{instructions}");
     shutdown_mcp_child(child, stdin).await;
 }
 
@@ -491,7 +583,7 @@ async fn mcp_stdio_end_to_end() {
     mcp_request(&mut stdin, 2, "tools/list", json!({})).await;
     let resp = mcp_read(&mut lines).await;
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23, "tools/list returned: {tools:?}");
+    assert_eq!(tools.len(), 24, "tools/list returned: {tools:?}");
     let names: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     let expected: BTreeSet<&str> = [
         "fleet_status",
@@ -517,6 +609,7 @@ async fn mcp_stdio_end_to_end() {
         "playbook_search",
         "approval_allow",
         "approval_rules",
+        "pending_approval_status",
     ]
     .into_iter()
     .collect();
@@ -1238,104 +1331,182 @@ async fn mcp_stdio_unattended_refuses_merge_and_delete() {
     let _ = std::fs::remove_file(&sock);
 }
 
+/// One tool call, parsed: the result JSON (or the error text as a string) and whether it is an
+/// error.
+async fn tool(
+    stdin: &mut ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> (Value, bool) {
+    mcp_request(
+        stdin,
+        id,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )
+    .await;
+    let resp = mcp_read(lines).await;
+    let (text, is_error) = tool_result(&resp);
+    (
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        is_error,
+    )
+}
+
+/// `approval_allow` no longer hands the controller a token to pass back: the daemon holds the
+/// rule until a plain local client approves it, and the controller can only watch the outcome.
 #[tokio::test]
-async fn mcp_stdio_approval_allow_two_phase() {
+async fn mcp_stdio_approval_allow_waits_for_a_human() {
     let (sock, mut control, _state_dir) = boot_daemon("approval").await;
     let (_repo_dir, _lane_id) = seed_repo_lane(&mut control).await;
 
     let (child, mut stdin, mut lines) = init_mcp_child(&sock, &[]).await;
+    let (rules, is_error) = tool(&mut stdin, &mut lines, 2, "approval_rules", json!({})).await;
+    assert!(!is_error, "approval_rules errored: {rules}");
+    assert_eq!(rules["rules"], json!([]));
 
-    mcp_request(
+    let (held, is_error) = tool(
         &mut stdin,
-        2,
-        "tools/call",
-        json!({ "name": "approval_rules", "arguments": {} }),
-    )
-    .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(!is_error, "approval_rules errored: {text}");
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(parsed["rules"], json!([]));
-
-    mcp_request(
-        &mut stdin,
+        &mut lines,
         3,
-        "tools/call",
-        json!({
-            "name": "approval_allow",
-            "arguments": { "repo": "api", "pattern": "cargo test" },
-        }),
+        "approval_allow",
+        json!({ "repo": "api", "pattern": "cargo test" }),
     )
     .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(!is_error, "phase 1 errored: {text}");
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    let token = parsed["confirm_token"].as_str().expect("token").to_string();
+    assert!(!is_error, "approval_allow errored: {held}");
+    assert_eq!(held["pending_approval"], true, "{held}");
+    assert_eq!(held["status"], "pending");
+    assert!(held.get("confirm_token").is_none() && held.get("token").is_none());
     assert!(
-        parsed["impact"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("auto-approve"),
-        "impact must explain the consequence: {parsed}"
+        held["summary"].as_str().unwrap().contains("cargo test"),
+        "{held}"
     );
-    mcp_request(
-        &mut stdin,
-        4,
-        "tools/call",
-        json!({ "name": "approval_rules", "arguments": {} }),
-    )
-    .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, _) = tool_result(&resp);
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        parsed["rules"],
-        json!([]),
-        "phase 1 must not store the rule"
+    let instructions = held["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("pending_approval_status"),
+        "{instructions}"
     );
+    let id = held["approval_id"].as_str().unwrap().to_string();
 
-    mcp_request(
+    let (rules, _) = tool(&mut stdin, &mut lines, 4, "approval_rules", json!({})).await;
+    assert_eq!(rules["rules"], json!([]), "holding must not store the rule");
+    let (status, _) = tool(
         &mut stdin,
+        &mut lines,
         5,
-        "tools/call",
-        json!({
-            "name": "approval_allow",
-            "arguments": { "repo": "api", "pattern": "cargo test", "confirm": "deadbeef" },
-        }),
+        "pending_approval_status",
+        json!({ "id": id }),
     )
     .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(is_error, "bogus token must fail: {text}");
+    assert_eq!(status["status"], "pending", "{status}");
 
-    mcp_request(
-        &mut stdin,
-        6,
-        "tools/call",
-        json!({
-            "name": "approval_allow",
-            "arguments": { "repo": "api", "pattern": "cargo test", "confirm": token },
-        }),
+    // A human at the computer approves it on a plain local connection.
+    let approved = daemon_call(
+        &mut control,
+        50,
+        "pending_approval.approve",
+        Some(json!({ "id": id })),
     )
     .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(!is_error, "phase 2 errored: {text}");
-    mcp_request(
-        &mut stdin,
-        7,
-        "tools/call",
-        json!({ "name": "approval_rules", "arguments": {} }),
-    )
-    .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, _) = tool_result(&resp);
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    let rules = parsed["rules"].as_array().unwrap();
+    assert!(approved.error.is_none(), "{:?}", approved.error);
+
+    let (rules, _) = tool(&mut stdin, &mut lines, 6, "approval_rules", json!({})).await;
+    let rules = rules["rules"].as_array().unwrap().clone();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0]["pattern"], json!("cargo test"));
+    let (status, _) = tool(
+        &mut stdin,
+        &mut lines,
+        7,
+        "pending_approval_status",
+        json!({ "id": id }),
+    )
+    .await;
+    assert_eq!(status["status"], "approved", "{status}");
+
+    shutdown_mcp_child(child, stdin).await;
+    let _ = std::fs::remove_file(&sock);
+}
+
+/// `delete_lane` and `merge_lane` are held the same way; nothing changes until a human approves.
+#[tokio::test]
+async fn mcp_stdio_delete_and_merge_wait_for_a_human() {
+    let (sock, mut control, _state_dir) = boot_daemon("held").await;
+    let (_repo_dir, main_lane) = seed_repo_lane(&mut control).await;
+    let lanes = daemon_call(&mut control, 10, "lane.list", None).await;
+    let repo_id = lanes.result.unwrap()[0]["repo"]["id"].as_i64().unwrap();
+    let created = daemon_call(
+        &mut control,
+        11,
+        "lane.create",
+        Some(json!({ "repo_id": repo_id, "branch": "to-delete" })),
+    )
+    .await;
+    let lane_id = created.result.expect("lane.create")["id"].as_i64().unwrap();
+
+    let (child, mut stdin, mut lines) = init_mcp_child(&sock, &[]).await;
+    let (held, is_error) = tool(
+        &mut stdin,
+        &mut lines,
+        2,
+        "delete_lane",
+        json!({ "lane_id": lane_id }),
+    )
+    .await;
+    assert!(!is_error, "delete_lane errored: {held}");
+    assert_eq!(held["pending_approval"], true, "{held}");
+    let id = held["approval_id"].as_str().unwrap().to_string();
+    assert!(
+        held["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing has been deleted"),
+        "{held}"
+    );
+    // Asking again returns the same approval rather than a second one.
+    let (again, _) = tool(
+        &mut stdin,
+        &mut lines,
+        3,
+        "delete_lane",
+        json!({ "lane_id": lane_id }),
+    )
+    .await;
+    assert_eq!(again["approval_id"], json!(id));
+
+    let lane_ids = |v: &Value| -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_i64().unwrap())
+            .collect()
+    };
+    let lanes = daemon_call(&mut control, 12, "lane.list", None).await;
+    assert!(lane_ids(&lanes.result.unwrap()).contains(&lane_id));
+
+    let (merge, is_error) = tool(
+        &mut stdin,
+        &mut lines,
+        4,
+        "merge_lane",
+        json!({ "lane_id": main_lane }),
+    )
+    .await;
+    assert!(!is_error, "merge_lane errored: {merge}");
+    assert_eq!(merge["pending_approval"], true, "{merge}");
+
+    let approved = daemon_call(
+        &mut control,
+        13,
+        "pending_approval.approve",
+        Some(json!({ "id": id })),
+    )
+    .await;
+    assert!(approved.error.is_none(), "{:?}", approved.error);
+    let lanes = daemon_call(&mut control, 14, "lane.list", None).await;
+    assert!(!lane_ids(&lanes.result.unwrap()).contains(&lane_id));
 
     shutdown_mcp_child(child, stdin).await;
     let _ = std::fs::remove_file(&sock);

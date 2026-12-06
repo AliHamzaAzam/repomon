@@ -46,6 +46,11 @@ impl ToolResult {
 pub trait ToolHandler: Send + Sync + 'static {
     fn tools(&self) -> Vec<ToolDef>;
     async fn call(&self, name: &str, args: Value) -> ToolResult;
+    /// Text for the `instructions` field of the `initialize` result, which clients show the
+    /// model before any tool call. `None` sends no instructions.
+    fn instructions(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Serve the MCP protocol over stdio until stdin reaches EOF (the client closed us).
@@ -108,11 +113,14 @@ pub async fn run_stdio<H: ToolHandler>(
                     .and_then(|v| v.as_str())
                     .unwrap_or(PROTOCOL_VERSION)
                     .to_string();
-                let result = json!({
+                let mut result = json!({
                     "protocolVersion": proto,
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": server_name, "version": server_version },
                 });
+                if let Some(instructions) = handler.instructions() {
+                    result["instructions"] = json!(instructions);
+                }
                 send_result(&tx, id, result).await;
             }
             "ping" => send_result(&tx, id, json!({})).await,

@@ -96,6 +96,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         REMOTE_TOKEN_HASH_MIGRATION,
         include_str!("../../migrations/0036_remote_device_token_hash.sql"),
     ),
+    (
+        37,
+        include_str!("../../migrations/0037_controller_credentials.sql"),
+    ),
 ];
 
 /// The migration that replaces each paired device's plaintext bridge token with its SHA-256. The
@@ -1023,7 +1027,7 @@ impl Store {
                 let previous_fingerprint: Option<String> = c
                     .query_row(
                         "SELECT process_fingerprint FROM mcp_identities
-                         WHERE window = ?1 AND revoked_at IS NULL
+                         WHERE window = ?1 AND revoked_at IS NULL AND role = 'agent'
                          ORDER BY created_at DESC LIMIT 1",
                         params![window],
                         |row| row.get::<_, Option<String>>(0),
@@ -1035,7 +1039,7 @@ impl Store {
                 if !same_process {
                     c.execute(
                         "UPDATE mcp_identities SET revoked_at = ?2
-                         WHERE window = ?1 AND revoked_at IS NULL",
+                         WHERE window = ?1 AND revoked_at IS NULL AND role = 'agent'",
                         params![window, to_iso(&Utc::now())],
                     )?;
                 }
@@ -1089,7 +1093,8 @@ impl Store {
         self.call(move |c| {
             let result = c.query_row(
                 "SELECT address, lane_id, slot, window, session_id, agent_kind
-                 FROM mcp_identities WHERE token_hash = ?1 AND revoked_at IS NULL",
+                 FROM mcp_identities
+                 WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'agent'",
                 params![token_hash],
                 resolved_address_from_row,
             );
@@ -1098,6 +1103,116 @@ impl Store {
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
                 Err(e) => Err(e.into()),
             }
+        })
+        .await
+    }
+
+    /// Mint a controller credential: the identity a controller's MCP bridge presents so the
+    /// daemon serves it as the controller. Stored hashed beside worker identities, under a role
+    /// of its own, so a controller token never resolves as a worker identity or the reverse.
+    /// Minting for a window revokes that window's earlier controller credentials.
+    pub async fn create_controller_credential(
+        &self,
+        lane_id: Option<LaneId>,
+        window: Option<String>,
+        max_actions: u64,
+        unattended: bool,
+    ) -> Result<String> {
+        let token = random_hex(32);
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            let now = to_iso(&Utc::now());
+            if let Some(window) = &window {
+                c.execute(
+                    "UPDATE mcp_identities SET revoked_at = ?2
+                     WHERE window = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                    params![window, now],
+                )?;
+            }
+            c.execute(
+                "INSERT INTO mcp_identities(
+                    token_hash, address, lane_id, window, role, max_actions, unattended,
+                    created_at
+                 ) VALUES(?1, 'repomind', ?2, ?3, 'controller', ?4, ?5, ?6)",
+                params![
+                    token_hash,
+                    lane_id,
+                    window,
+                    max_actions as i64,
+                    unattended as i64,
+                    now,
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(token)
+    }
+
+    /// Bind a controller credential to the window it was launched into, once that window
+    /// exists, so stopping the window revokes it. Earlier controller credentials for the same
+    /// window are revoked.
+    pub async fn set_controller_credential_window(
+        &self,
+        token: String,
+        window: String,
+    ) -> Result<()> {
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            c.execute(
+                "UPDATE mcp_identities SET revoked_at = ?3
+                 WHERE window = ?2 AND revoked_at IS NULL AND role = 'controller'
+                   AND token_hash <> ?1",
+                params![token_hash, window, to_iso(&Utc::now())],
+            )?;
+            c.execute(
+                "UPDATE mcp_identities SET window = ?2
+                 WHERE token_hash = ?1 AND role = 'controller'",
+                params![token_hash, window],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Resolve a plaintext controller credential. `None` for an unknown, revoked or worker token.
+    pub async fn resolve_controller_credential(
+        &self,
+        token: String,
+    ) -> Result<Option<ControllerCredential>> {
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            c.query_row(
+                "SELECT token_hash, lane_id, window, max_actions, unattended
+                 FROM mcp_identities
+                 WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                params![token_hash],
+                |row| {
+                    Ok(ControllerCredential {
+                        key: row.get(0)?,
+                        lane_id: row.get(1)?,
+                        window: row.get(2)?,
+                        max_actions: row.get::<_, Option<i64>>(3)?.map(|n| n.max(0) as u64),
+                        unattended: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Revoke one controller credential, e.g. when the headless run it was minted for ends.
+    pub async fn revoke_controller_credential(&self, token: String) -> Result<()> {
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            c.execute(
+                "UPDATE mcp_identities SET revoked_at = ?2
+                 WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                params![token_hash, to_iso(&Utc::now())],
+            )?;
+            Ok(())
         })
         .await
     }

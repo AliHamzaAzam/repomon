@@ -251,6 +251,23 @@ export interface LaneDiff {
   patch_truncated?: boolean;
 }
 
+/// An action a controller (repomind) asked for that the daemon holds until a person approves
+/// or rejects it. Mirrors the daemon's `PendingApproval` (docs/protocol.md, held actions).
+export interface PendingApproval {
+  id: string;
+  action: string;
+  params: unknown;
+  summary: string;
+  lane_id: number | null;
+  requested_by: string;
+  created_at: string;
+  expires_at: string;
+  status: "pending" | "running" | "approved" | "failed" | "rejected" | "expired";
+  resolved_at?: string | null;
+  result?: unknown;
+  error?: string | null;
+}
+
 interface RpcMap {
   "repo.list": { params: undefined; result: Repo[] };
   "repo.add": { params: { path: string }; result: Repo };
@@ -384,6 +401,11 @@ interface RpcMap {
   "message.list": { params: { lane_id?: number; unread_only?: boolean; limit?: number; before?: string }; result: MessagePage };
   "message.force_send": { params: { id: string }; result: FleetMessage };
   "message.delete": { params: { id: string }; result: null };
+  // Held actions: only a plain local client (this app) may approve or reject.
+  "pending_approval.list": { params: { include_resolved?: boolean }; result: { approvals: PendingApproval[] } };
+  "pending_approval.get": { params: { id: string }; result: { approval: PendingApproval } };
+  "pending_approval.approve": { params: { id: string }; result: { approval: PendingApproval } };
+  "pending_approval.reject": { params: { id: string; reason?: string }; result: { approval: PendingApproval } };
   "agent.detect": { params: undefined; result: AgentChoice[] };
   "agent.add": { params: { name: string; command: string }; result: null };
   "agent.remove": { params: { name: string }; result: null };
