@@ -122,8 +122,12 @@ as the operator or release its own held actions. A process that presents nothing
 stop a bridge from promoting itself, not every local process.
 
 A worker agent (one holding an MCP identity bound to some other lane) cannot spawn into the controller lane, and
-`delete_lane`/`merge_lane` on it are refused outright in the MCP policy layer, before the two-phase confirm and at every
-autonomy level.
+`delete_lane`/`merge_lane` on it are refused outright, in the MCP policy layer and again in the daemon, at every autonomy
+level.
+
+A controller's `lane.delete`, `lane.merge` and `approval.allow` are held by the daemon (`approvals.rs`) as pending
+approvals that only a plain local connection can release; the desktop Home screen and the TUI show them. They expire
+after 15 minutes.
 
 The primary controller starts with `orchestrator.start` (Claude by default, or Codex, Antigravity, or OpenCode, via its
 `agent` param or `[repomind] primary_agent`, which falls back to the older `orchestrator_agent`). Only MCP-capable CLIs
@@ -171,7 +175,8 @@ refreshed by poll-and-diff (`lane.list` on a ~1.5s cadence, woken early on a str
 Because the orchestrator session pre-approves its own fleet tool calls (`--allowedTools` on Claude, the approval policy
 on Codex - no permission dialog to intercept, unlike a worker agent), the gates on what repomind can do sit in the MCP
 server's policy layer (autonomy level, a send-dedupe window, the unattended refusal of merges and deletes) and in the
-daemon, which holds the controller's action cap per credential and enforces the connection roles above.
+daemon, which holds the controller's action cap per credential, holds its destructive calls for a human, and enforces
+the connection roles above.
 
 The daemon's `notify_watch` tick, the same one that fires desktop alerts for lane agents, also classifies repomind's own
 attention (a pending dialog, or - Claude only - an idle end-of-turn) each pass and broadcasts it as

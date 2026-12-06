@@ -159,7 +159,7 @@ A connection starts as a plain local client and can only ever become more restri
 | Role | How a connection gets it | What it may do |
 |---|---|---|
 | `local` | Presents nothing. The TUI, the desktop app and the `repomon` CLI. | Everything the local socket offers, including releasing held actions. |
-| `controller` | `client.identify { controller_token }` with a credential the daemon minted when it launched that controller. | Steer the fleet. Mail goes out as `repomind`; claiming `source: "operator"` is refused. Its fleet-changing calls count against an action cap the daemon holds per credential. |
+| `controller` | `client.identify { controller_token }` with a credential the daemon minted when it launched that controller. | Steer the fleet. Mail goes out as `repomind`; claiming `source: "operator"` is refused. Its fleet-changing calls count against an action cap the daemon holds per credential. `lane.delete`, `lane.merge` and `approval.allow` are held for a human (see [held actions](#held-actions)). It cannot call `pending_approval.approve` or `pending_approval.reject`. |
 | `agent` | `client.identify { identity_token }` with a managed agent's identity, `client.identify { restricted: true }`, an unrecognized token in either field, or any call that carries a valid `identity_token`. | Only `ping`, `client.identify`, `subscribe`, `lane.list`, `message.send`, `message.inbox`, `message.mark_read`, `supervision.status` and `supervision.audit`. Mail must carry its own `identity_token`: mail without one (which would be the operator) and any `source: "operator"` or `"repomind"` is refused. Everything else is refused with `-32003`, including every fleet-changing method the orchestrator tools use (`agent.spawn`, `agent.send_input`, `agent.key`, `agent.signal`, `agent.stop`, `approval.record`, `approval.allow`, `lane.create`, `lane.delete`, `lane.merge`, `journal.append`, `playbook.save`, `repo.notes.set`) and the operator settings (`config.set`, `supervision.set`, `remote.pair` and the rest). |
 
 Where the credentials come from: when the daemon launches a controller (`orchestrator.start`, `agent.spawn` into
@@ -184,11 +184,44 @@ it, cannot turn a worker identity into a controller or a controller into the ope
 `client.identify` is answered before the daemon reads the connection's next frame, so every request after it is
 judged by the role it settled. A remote (paired device) connection cannot identify.
 
+The action cap counts these controller calls, one per call: `agent.spawn`, `agent.send_input`, `agent.key`,
+`agent.signal`, `agent.stop`, `lane.create`, `lane.delete`, `lane.merge`, `approval.allow`, `playbook.save` and
+`repo.notes.set`. The default is 100 for an interactive controller; a standing run gets its schedule's
+`max_actions`. Past the cap these calls are refused with `-32003` until the controller is restarted (a new
+credential). The count is kept in memory, so it survives a bridge restart and resets with the daemon.
+
+### Held actions
+
+A controller's `lane.delete`, `lane.merge` and `approval.allow` do not run. The daemon records a pending approval
+and answers the call with `{ held: true, pending_approval: PendingApproval }`; asking again for the same action
+with the same params returns the same approval. Only a plain local connection (not a controller, an agent or a
+paired device) can approve or reject it. Approving runs the original call with the approver's rights and returns
+its outcome. A pending approval expires 15 minutes after it was made and is refused after that. An unattended
+controller (a standing run) is refused outright, since nobody is there to approve. Anything on the controller lane
+is refused outright too. A daemon restart drops pending approvals; the controller has to ask again.
+
+When no Repomon window is watching, a new pending approval also raises a native notification.
+
+`PendingApproval`: `{ id, action, params, summary, lane_id?, requested_by, created_at, expires_at, status,
+resolved_at?, result?, error? }`. `action` is the daemon method that runs on approval and `params` its params;
+`summary` is one line to decide on. `status` is `pending`, `running` (approved, the action is running), `approved`
+(done; `result` is what the action returned), `failed` (approved, but the action failed; `error` says why),
+`rejected` (`error` carries the reason, if one was given) or `expired`. Resolved approvals stay readable for an hour.
+
+Interactive controllers used to get the same protection from the MCP layer alone: `delete_lane` and
+`approval_allow` returned a token that the controller then passed back itself, and `merge_lane` ran at once. The
+MCP tools now report `{ pending_approval: true, approval_id, status, summary, expires_at, instructions }` and the
+controller checks the outcome with the `pending_approval_status` tool.
+
 ## Methods
 
 | Method | Params | Result |
 |---|---|---|
 | `client.identify` | `{ identity_token?, controller_token?, restricted=false }` | `{ role: "local" \| "agent" \| "controller", address?, lane_id?, max_actions?, actions_used?, unattended?, notice? }`. Records this connection's role (see [connection roles](#connection-roles)). `notice` says why a presented token did not count, or that a connection already holding a more restricted role kept it. Local socket only. |
+| `pending_approval.list` | `{ include_resolved=false }` | `{ approvals: [PendingApproval] }`, oldest first: the ones waiting (and running), plus those resolved in the last hour with `include_resolved`. See [held actions](#held-actions). Local socket only. |
+| `pending_approval.get` | `{ id }` | `{ approval: PendingApproval }`, resolved or not. How a controller learns the outcome. |
+| `pending_approval.approve` | `{ id }` | `{ approval: PendingApproval }` once the held call has run; the held call's own error if it failed. Refused with `-32003` unless the connection is a plain local client; refused with `-32602` once expired or already resolved. |
+| `pending_approval.reject` | `{ id, reason? }` | `{ approval: PendingApproval }` with `status: "rejected"`. Same callers and refusals as `approve`. |
 | `repo.list` | - | `[Repo]` |
 | `repo.add` | `{ path }` | `Repo` |
 | `repo.remove` | `{ repo_id }` | `null` |
@@ -394,6 +427,8 @@ and only present when readable (a partial parse still returns what it could).
 | `event.agent.changed` | `{ name }` or `{ default }` (a custom agent was added/removed, or the default changed) |
 | `event.file.changed` | `{ lane_id, path }`, a worktree file was saved through `file.write` (so other viewers of the same file can reload). |
 | `event.notification` | `{ lane_id, session_id?, kind, title, body, prompt?, attention, dialog? }` - daemon-side agent alert (kinds: `needs_you`, `rate_limited`, `resumed`, `idle`, `stalled`; `prompt` is the agent's pending question verbatim). `attention` refines `needs_you`: `permission` (routine tool-call ask) / `decision` (a real question) / `done_candidate` (turn finished on a clean lane with a this-turn commit - ready to review) / `end_of_turn` (turn finished, no dialog) / `none`; `dialog` is the full `PendingDialog` when one is on screen, so an actionable client can offer its real options. `stalled` fires once when a managed agent's pane and transcript both freeze mid-work for ~5 min while its process lives (see `AgentSession.stale`/`stalled_since` on `lane.list` - additive overlay fields, with `stalled_since` marking the pane's last change). Emitted to every subscribed client. When `[remote]` is enabled, the same alert also goes to APNs devices with category `AGENT_PROMPT` (actionable) or `AGENT_ALERT`. |
+| `event.pending_approval.created` | `{ approval: PendingApproval }` - a controller's destructive call is waiting for a human (see [held actions](#held-actions)). |
+| `event.pending_approval.resolved` | `{ approval: PendingApproval }` - it was approved (with its outcome), rejected or expired. |
 | `event.message.stored` | `{ id, lane_id?, from, body, message }` for one newly accepted durable fleet message. Clients deduplicate only by `id`. |
 | `event.orchestrator.output` | `{ content, cursor? }` - the repomind pane's text (and `[col, row]` cursor) streamed while watched; same shape as `event.agent.output` without `lane_id`. |
 | `event.orchestrator.status` | `{ running, agent?, model?, backend?, window?, autonomy?, session_id?, attention, headline? }` - broadcast when the orchestrator starts, stops, is reconciled to stopped after its window died, or its `attention` changes. |
