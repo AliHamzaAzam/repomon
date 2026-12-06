@@ -405,7 +405,7 @@ interface RpcMap {
   "agent.input_history": { params: { lane_id: number; window?: string; limit?: number }; result: InputHistory };
   "lane.set_view": { params: { lane_id: number; view_mode: "terminal" | "conversation" | null }; result: null };
   "agent.prompt": { params: { lane_id: number; window?: string }; result: { dialog: PendingDialog | null } };
-  "agent.answer": { params: { lane_id: number; window?: string; choice: number; expect_summary?: string }; result: { answered: string; sent: string[] } };
+  "agent.answer": { params: { lane_id: number; window?: string; choice: number; expect_summary?: string; expect_fingerprint?: string }; result: { answered: string; sent: string[] } };
   "agent.pin": { params: { lane_id: number; pinned: boolean }; result: null };
   "agent.auto_continue": { params: { lane_id: number; enabled: boolean }; result: null };
   "agent.send_input": { params: { lane_id: number; window?: string; text: string; enter?: boolean }; result: null };

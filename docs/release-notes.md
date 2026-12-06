@@ -32,6 +32,14 @@
 - Run read-only git commands (diffs, logs, worktree listings) so a repository's own config cannot start programs.
 - Hold every agent call to the windows of the lane it names, refuse a paired device spawning into the controller
   lane, cap unauthenticated bridge connections and message sizes, and require push tokens to be hex.
+- Supervision no longer trusts what a dialog looks like. A command is auto-approved only when it is a single
+  plain line with no variables, redirects, substitutions or globs; commands are read only from where the dialog
+  draws them; paths are held to the lane's own worktree; and the whole dialog is re-checked before any key is
+  sent. Build, test and package tools that run the repository's own code (`cargo`, `npm`, `make`, `pytest`,
+  `git commit` and similar) are a new class, `repo_code_exec`, held by default; change it in Settings or
+  `config.toml`, or approve a learned rule. Expect more holds than before on a supervised lane.
+- Each pending dialog carries a `fingerprint`, and `agent.answer` accepts `expect_fingerprint`, so an answer from
+  the desktop or iOS app is refused if a different dialog has appeared since it was shown.
 - Serve the full MCP tool catalog only to a bridge started with `REPOMON_MCP_MODE=orchestrator`; anything else
   gets the worker catalog. A hand-written MCP config that relied on the old default needs that variable set.
 - Desktop: a content security policy with no inline script, remote images that load only on click, links and

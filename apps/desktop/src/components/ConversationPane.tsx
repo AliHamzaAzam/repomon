@@ -675,7 +675,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     const hadFocus = !!root?.querySelector(".conversation-dialog")?.contains(document.activeElement);
     let answered: string | null = null;
     try {
-      const result = await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current) });
+      const result = await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current), expect_fingerprint: current.fingerprint });
       dialogEpoch += 1;
       setDialog(null);
       const option = current.options[choice];

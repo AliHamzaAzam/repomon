@@ -594,7 +594,7 @@ export default function HomeScreen(props: HomeScreenProps) {
     setAnswering(laneId);
     setAnswerProblem(null);
     try {
-      const result = await daemonCall("agent.answer", { lane_id: laneId, window: prompt.window, choice: index, expect_summary: dialogSummary(dialog) });
+      const result = await daemonCall("agent.answer", { lane_id: laneId, window: prompt.window, choice: index, expect_summary: dialogSummary(dialog), expect_fingerprint: dialog.fingerprint });
       if (disposed) return;
       const label = result?.answered?.trim() || optionLabel(option);
       const order = untrack(waiting);

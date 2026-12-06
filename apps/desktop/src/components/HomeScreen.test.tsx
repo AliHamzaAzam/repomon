@@ -445,7 +445,7 @@ describe("HomeScreen sections and counts", () => {
 
 describe("HomeScreen answering from Home", () => {
   it("clears three yes or no prompts in three actions, with the same guard the Chat view sends", async () => {
-    const lanes = { current: [asking(1, "repomon", yesNo), asking(2, "Mira", yesNo), asking(3, "SAAS", { ...yesNo, title: null }), ordinaryLane(4, "portfolio", "running")] };
+    const lanes = { current: [asking(1, "repomon", yesNo), asking(2, "Mira", yesNo), asking(3, "SAAS", { ...yesNo, title: null, fingerprint: "e943e75976868fd0ac9af91de433844a" }), ordinaryLane(4, "portfolio", "running")] };
     daemonWith(lanes);
     const { end } = await mountHome(() => lanes.current);
     try {
@@ -467,7 +467,7 @@ describe("HomeScreen answering from Home", () => {
 
       fireEvent.click(within(screen.getByRole("group", { name: "Answer SAAS: main" })).getByRole("button", { name: "Yes" }));
       expect(await screen.findByText("Answered Yes · SAAS")).toBeInTheDocument();
-      expect(lastCall("agent.answer")?.params).toEqual({ lane_id: 3, window: "lane-3", choice: 0, expect_summary: "Do you want to proceed?" });
+      expect(lastCall("agent.answer")?.params).toEqual({ lane_id: 3, window: "lane-3", choice: 0, expect_summary: "Do you want to proceed?", expect_fingerprint: "e943e75976868fd0ac9af91de433844a" });
 
       expect(calls("agent.answer")).toHaveLength(3);
       expect(await screen.findByRole("heading", { name: "Nothing needs you" })).toBeInTheDocument();
