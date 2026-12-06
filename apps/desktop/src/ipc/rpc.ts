@@ -468,7 +468,9 @@ interface RpcMap {
   };
   "remote.pair": {
     params: { name: string };
-    result: { name: string; token: string; url: string };
+    /** `token` is shown only in this response (the daemon stores its hash); `rotated` is true when
+     * the name was already paired and this token replaced its previous one. */
+    result: { name: string; token: string; url: string; rotated: boolean };
   };
   "remote.devices": { params: undefined; result: RemoteDeviceSummary[] };
   "remote.revoke": { params: { name: string }; result: { revoked: boolean } };

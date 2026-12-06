@@ -344,9 +344,10 @@ pub struct Ctx {
     /// Carries current orchestrator attention and an optional headline, refreshed even when
     /// notifications are disabled.
     pub orchestrator_attention: Mutex<(String, Option<String>)>,
-    /// Caches remote tokens behind a synchronous lock because the WebSocket handshake callback
-    /// cannot await.
-    pub remote_tokens: std::sync::RwLock<Vec<(String, Option<String>)>>,
+    /// Caches the SHA-256 (lowercase hex, see `repomon_core::store::remote_token_hash`) of every
+    /// token the bridge accepts, with the device name (None for the legacy config token), behind a
+    /// synchronous lock because the WebSocket handshake callback cannot await.
+    pub remote_token_hashes: std::sync::RwLock<Vec<(String, Option<String>)>>,
     /// Serializes store mutation and token-cache refresh so a concurrent pair cannot restore a
     /// revoked token from a stale snapshot.
     pub remote_mutate_lock: Mutex<()>,
@@ -519,7 +520,7 @@ impl Ctx {
             orchestrator: Mutex::new(None),
             orchestrator_input_seen: Mutex::new(None),
             orchestrator_attention: Mutex::new(("none".to_string(), None)),
-            remote_tokens: std::sync::RwLock::new(Vec::new()),
+            remote_token_hashes: std::sync::RwLock::new(Vec::new()),
             remote_mutate_lock: Mutex::new(()),
             naming: Arc::new(session_naming::NamingGate::default()),
             inject_latch: Mutex::new(HashMap::new()),

@@ -9,8 +9,8 @@ use repomon_core::agent::{self, shell_quote};
 use repomon_core::git::{diff, reader};
 use repomon_core::model::{
     AgentAddress, AgentChoice, AgentDoctorInfo, AgentKind, AgentSession, AgentStatus, BrowseEntry,
-    BrowseResult, Commit, CreateLaneParams, Lane, RemoteDevice, RepoId, ResolvedAgentAddress,
-    SystemDoctorResult, TimeRange,
+    BrowseResult, Commit, CreateLaneParams, Lane, RepoId, ResolvedAgentAddress, SystemDoctorResult,
+    TimeRange,
 };
 use repomon_core::protocol::RpcError;
 use repomon_core::{Indexer, TmuxRuntime, analytics, config, session};
@@ -46,25 +46,31 @@ fn to_value<T: serde::Serialize>(v: T) -> Result<Value, RpcError> {
 }
 
 /// Rebuild the authentication cache from paired devices and the configured token while the caller
-/// holds `remote_mutate_lock` across both the store mutation and this refresh.
+/// holds `remote_mutate_lock` across both the store mutation and this refresh. The cache holds only
+/// SHA-256 digests: paired devices' tokens are stored hashed, and the legacy `[remote] token` is
+/// hashed here so every entry is compared the same way.
 pub async fn refresh_remote_tokens(ctx: &Ctx) -> Result<(), RpcError> {
-    let devices = ctx.store.remote_device_list().await.map_err(internal)?;
+    let devices = ctx
+        .store
+        .remote_device_token_hashes()
+        .await
+        .map_err(internal)?;
     let config_token = ctx.config.read().await.remote.token.clone();
-    let mut tokens: Vec<(String, Option<String>)> = devices
+    let mut hashes: Vec<(String, Option<String>)> = devices
         .into_iter()
-        .map(|d| (d.token, Some(d.name)))
+        .map(|(hash, name)| (hash, Some(name)))
         .collect();
     if let Some(t) = config_token {
         if !t.is_empty() {
-            tokens.push((t, None));
+            hashes.push((repomon_core::store::remote_token_hash(&t), None));
         }
     }
-    *ctx.remote_tokens.write().unwrap() = tokens;
+    *ctx.remote_token_hashes.write().unwrap() = hashes;
     Ok(())
 }
 
 /// Builds a pairing URL with the encoded device name in the query and the bare token in the fragment.
-async fn remote_pair_url(ctx: &Ctx, dev: &RemoteDevice) -> String {
+async fn remote_pair_url(ctx: &Ctx, name: &str, token: &str) -> String {
     let bind = ctx
         .config
         .read()
@@ -73,11 +79,7 @@ async fn remote_pair_url(ctx: &Ctx, dev: &RemoteDevice) -> String {
         .bind
         .clone()
         .unwrap_or_default();
-    format!(
-        "repomon://{bind}?name={}#{}",
-        percent_encode(&dev.name),
-        dev.token,
-    )
+    format!("repomon://{bind}?name={}#{token}", percent_encode(name))
 }
 
 /// Percent-encodes the device-name query value while preserving URL-unreserved bytes.
@@ -4885,19 +4887,27 @@ pub async fn dispatch(
             // Serialize the store mutation and the cache rebuild together (see
             // `Ctx::remote_mutate_lock`): a concurrent `remote.revoke` must not interleave a stale
             // refresh between our write and rebuild and resurrect a revoked token.
-            let dev = {
+            let pairing = {
                 let _guard = ctx.remote_mutate_lock.lock().await;
-                let dev = ctx
+                let pairing = ctx
                     .store
                     .remote_device_pair(&p.name)
                     .await
                     .map_err(internal)?;
-                // Refresh the auth cache so the freshly minted token authenticates immediately.
+                // Refresh the auth cache so the freshly minted token authenticates immediately
+                // and, on a rotation, the replaced one stops.
                 refresh_remote_tokens(ctx).await?;
-                dev
+                pairing
             };
-            let url = remote_pair_url(ctx, &dev).await;
-            Ok(json!({ "name": dev.name, "token": dev.token, "url": url }))
+            // The store keeps only the token's hash, so this response is the one time the token is
+            // shown. Re-pairing an existing name therefore rotates it (`rotated: true`).
+            let url = remote_pair_url(ctx, &pairing.device.name, &pairing.token).await;
+            Ok(json!({
+                "name": pairing.device.name,
+                "token": pairing.token,
+                "url": url,
+                "rotated": pairing.rotated,
+            }))
         }
         "remote.devices" => {
             let devices = ctx.store.remote_device_list().await.map_err(internal)?;

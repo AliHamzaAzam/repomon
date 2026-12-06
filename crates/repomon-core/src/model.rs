@@ -185,17 +185,25 @@ pub struct Repo {
     pub description: Option<String>,
 }
 
-/// Stores a named revocable device token locally, excluding plaintext tokens from device listings
-/// and remote responses while the bridge allowlist enforces authority.
+/// A named, individually revocable paired device. The store keeps only a SHA-256 of its bridge
+/// token, so the token itself is never part of this record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export))]
 pub struct RemoteDevice {
     pub name: String,
-    pub token: String,
     pub role: String,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+/// The result of pairing a device: the only moment its plaintext token exists outside the device.
+/// `rotated` is true when the name was already paired and this token replaced its previous one.
+#[derive(Debug, Clone)]
+pub struct RemotePairing {
+    pub device: RemoteDevice,
+    pub token: String,
+    pub rotated: bool,
 }
 
 /// A single worktree of a repo (the main checkout is also a worktree).

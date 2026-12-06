@@ -1782,7 +1782,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                   </div>
 
                   <p class="text-[11px] leading-snug text-muted">
-                    The token is never shown in full. Pairing creates individually revocable device tokens below; bridge changes intentionally apply after a daemon restart.
+                    The legacy token is never shown in full. Pairing creates individually revocable device tokens below; bridge changes intentionally apply after a daemon restart.
                   </p>
                 </section>
 
@@ -1791,7 +1791,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                     <div>
                       <p class="settings-heading">Paired devices</p>
                       <p class="mt-0.5 text-xs text-muted">
-                        Review companion devices that can access this bridge and revoke them individually.
+                        Review companion devices that can access this bridge and revoke them individually. A device's token is shown only once, when you pair it, and cannot be shown again; to re-pair a device, run the pair command for it again, which replaces its token.
                       </p>
                     </div>
                     <button

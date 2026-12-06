@@ -93,10 +93,19 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/0035_repo_description.sql"),
     ),
     (
+        REMOTE_TOKEN_HASH_MIGRATION,
+        include_str!("../../migrations/0036_remote_device_token_hash.sql"),
+    ),
+    (
         37,
         include_str!("../../migrations/0037_controller_credentials.sql"),
     ),
 ];
+
+/// The migration that replaces each paired device's plaintext bridge token with its SHA-256. The
+/// runner scrubs the freed pages and the write-ahead log around it so the plaintext does not
+/// survive in the file.
+const REMOTE_TOKEN_HASH_MIGRATION: i64 = 36;
 
 /// Unreviewed playbook drafts older than this are swept (opportunistically, on save/list) -
 /// an unapproved draft is a proposal, not knowledge, and stale proposals shouldn't pile up.
@@ -694,14 +703,25 @@ impl Store {
         .await
     }
 
-    /// Return an existing named credential or mint a new one, refusing new names at the device cap
-    /// rather than evicting live credentials.
-    pub async fn remote_device_pair(&self, name: &str) -> Result<RemoteDevice> {
+    /// Mint a bridge token for the named device and store only its SHA-256. A new name is refused at
+    /// the device cap rather than evicting a live credential. An existing name cannot have its token
+    /// shown again, because only the hash is kept, so it gets a fresh token that replaces the old
+    /// one (`rotated` is true) and the old token stops authenticating.
+    pub async fn remote_device_pair(&self, name: &str) -> Result<RemotePairing> {
         let name = name.to_string();
         self.call(move |c| {
-            // Existing device: return it as-is (a stable QR for the same phone).
-            if let Some(dev) = remote_device_by_name(c, &name)? {
-                return Ok(dev);
+            let token = generate_remote_token();
+            let token_hash = hash_identity_token(&token);
+            if let Some(device) = remote_device_by_name(c, &name)? {
+                c.execute(
+                    "UPDATE remote_devices SET token_hash = ?2 WHERE name = ?1",
+                    params![name, token_hash],
+                )?;
+                return Ok(RemotePairing {
+                    device,
+                    token,
+                    rotated: true,
+                });
             }
             let count: i64 = c.query_row("SELECT COUNT(*) FROM remote_devices", [], |r| r.get(0))?;
             if count as usize >= MAX_REMOTE_DEVICES {
@@ -710,19 +730,32 @@ impl Store {
                 )));
             }
             let now = Utc::now();
-            let token = generate_remote_token();
             c.execute(
-                "INSERT INTO remote_devices(name, token, role, created_at, last_seen_at)
+                "INSERT INTO remote_devices(name, token_hash, role, created_at, last_seen_at)
                  VALUES(?1, ?2, 'full', ?3, NULL)",
-                params![name, token, to_iso(&now)],
+                params![name, token_hash, to_iso(&now)],
             )?;
-            Ok(RemoteDevice {
-                name,
+            // Read the row back so the returned record matches what later reads see (the stored
+            // timestamp has second precision).
+            let device = remote_device_by_name(c, &name)?
+                .ok_or_else(|| Error::Other("paired device vanished".into()))?;
+            Ok(RemotePairing {
+                device,
                 token,
-                role: "full".into(),
-                created_at: now,
-                last_seen_at: None,
+                rotated: false,
             })
+        })
+        .await
+    }
+
+    /// The SHA-256 (lowercase hex) of every paired device's token with the device's name, for the
+    /// bridge's authentication cache.
+    pub async fn remote_device_token_hashes(&self) -> Result<Vec<(String, String)>> {
+        self.call(|c| {
+            let mut stmt =
+                c.prepare("SELECT token_hash, name FROM remote_devices ORDER BY created_at, id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            collect(rows)
         })
         .await
     }
@@ -731,7 +764,7 @@ impl Store {
     pub async fn remote_device_list(&self) -> Result<Vec<RemoteDevice>> {
         self.call(|c| {
             let mut stmt = c.prepare(
-                "SELECT name, token, role, created_at, last_seen_at FROM remote_devices \
+                "SELECT name, role, created_at, last_seen_at FROM remote_devices \
                  ORDER BY created_at, id",
             )?;
             let rows = stmt.query_map([], remote_device_from_row)?;
@@ -2614,7 +2647,25 @@ fn init(conn: &mut Connection) -> Result<()> {
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<()> {
+    // Migrations that convert stored secrets call this to hash them in SQL.
+    conn.create_scalar_function(
+        "repomon_sha256_hex",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(hash_identity_token(&ctx.get::<String>(0)?)),
+    )?;
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let scrub = current < REMOTE_TOKEN_HASH_MIGRATION;
+    let secure_delete_before: i64 = if scrub {
+        let before = conn.pragma_query_value(None, "secure_delete", |r| r.get(0))?;
+        // Overwrite the pages the dropped plaintext table frees instead of leaving its bytes in
+        // the free list.
+        conn.pragma_update(None, "secure_delete", true)?;
+        before
+    } else {
+        0
+    };
     for (target, sql) in MIGRATIONS {
         if current < *target {
             let tx = conn.transaction()?;
@@ -2622,6 +2673,26 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
             tx.pragma_update(None, "user_version", target)?;
             tx.commit()?;
         }
+    }
+    if scrub {
+        conn.pragma_update(None, "secure_delete", secure_delete_before)?;
+        // Older frames of the write-ahead log can still hold the plaintext pages; fold the log
+        // into the database and truncate it. A no-op for a database that is not in WAL mode.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+/// Test support: create a database at `path` migrated only up to schema `version`, the way a
+/// release that stopped there left it, so upgrade tests can seed old-format rows before opening
+/// it with [`Store::open`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_at_schema_version(path: &Path, version: i64) -> Result<()> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    for (target, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= version) {
+        conn.execute_batch(sql)?;
+        conn.pragma_update(None, "user_version", target)?;
     }
     Ok(())
 }
@@ -2688,6 +2759,12 @@ fn random_hex(bytes: usize) -> String {
     let mut value = vec![0u8; bytes];
     getrandom::fill(&mut value).expect("OS entropy source");
     value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The SHA-256 (lowercase hex) under which a paired device's bridge token is stored. The bridge
+/// hashes a presented token with this and compares the result against the stored hashes.
+pub fn remote_token_hash(token: &str) -> String {
+    hash_identity_token(token)
 }
 
 fn hash_identity_token(token: &str) -> String {
@@ -3131,17 +3208,16 @@ fn oid_col(row: &Row, idx: usize) -> rusqlite::Result<gix::ObjectId> {
 fn remote_device_from_row(r: &Row) -> rusqlite::Result<RemoteDevice> {
     Ok(RemoteDevice {
         name: r.get(0)?,
-        token: r.get(1)?,
-        role: r.get(2)?,
-        created_at: dt_col(r, 3)?,
-        last_seen_at: opt_dt_col(r, 4)?,
+        role: r.get(1)?,
+        created_at: dt_col(r, 2)?,
+        last_seen_at: opt_dt_col(r, 3)?,
     })
 }
 
 /// Look up a single remote device by its unique name, if present.
 fn remote_device_by_name(c: &Connection, name: &str) -> rusqlite::Result<Option<RemoteDevice>> {
     match c.query_row(
-        "SELECT name, token, role, created_at, last_seen_at FROM remote_devices WHERE name = ?1",
+        "SELECT name, role, created_at, last_seen_at FROM remote_devices WHERE name = ?1",
         params![name],
         remote_device_from_row,
     ) {
@@ -3474,21 +3550,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_device_pair_mints_or_returns() {
+    async fn remote_device_pair_mints_then_rotates_and_stores_only_a_hash() {
         let s = store().await;
         let a = s.remote_device_pair("phone").await.unwrap();
-        assert_eq!(a.name, "phone");
-        assert_eq!(a.role, "full");
+        assert_eq!(a.device.name, "phone");
+        assert_eq!(a.device.role, "full");
+        assert!(!a.rotated);
         assert!(a.token.len() >= 32, "token is 32+ bytes of entropy");
-        assert!(a.last_seen_at.is_none());
-        // Re-pairing the SAME name returns the identical row (a stable QR), no new insert.
+        assert!(a.device.last_seen_at.is_none());
+        assert_eq!(
+            s.remote_device_token_hashes().await.unwrap(),
+            vec![(remote_token_hash(&a.token), "phone".to_string())],
+            "only the hash of the token is stored"
+        );
+
+        // Re-pairing the same name cannot re-show the token, so it issues a new one in place: the
+        // old hash is gone, no second row is added, and the device keeps its creation time.
         let again = s.remote_device_pair("phone").await.unwrap();
-        assert_eq!(a.token, again.token);
+        assert!(again.rotated);
+        assert_ne!(a.token, again.token);
+        assert_eq!(again.device.created_at, a.device.created_at);
+        assert_eq!(
+            s.remote_device_token_hashes().await.unwrap(),
+            vec![(remote_token_hash(&again.token), "phone".to_string())]
+        );
         assert_eq!(s.remote_device_list().await.unwrap().len(), 1);
 
         let b = s.remote_device_pair("ipad").await.unwrap();
-        assert_ne!(a.token, b.token);
+        assert!(!b.rotated);
+        assert_ne!(again.token, b.token);
         assert_eq!(s.remote_device_list().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn remote_token_hash_is_lowercase_hex_sha256() {
+        // The well-known SHA-256 of "abc".
+        assert_eq!(
+            remote_token_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// The owner's already paired phone must keep connecting after an upgrade: a database written
+    /// before the hashing migration, holding a plaintext token, is converted in place and the
+    /// original token still matches.
+    #[tokio::test]
+    async fn plaintext_device_tokens_are_hashed_in_place_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repomon.db");
+        let token = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        {
+            create_at_schema_version(&path, REMOTE_TOKEN_HASH_MIGRATION - 1).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO remote_devices(name, token, role, created_at, last_seen_at)
+                 VALUES('phone', ?1, 'full', '2026-11-01T10:00:00Z', '2026-12-01T09:30:00Z')",
+                params![token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO remote_devices(name, token, role, created_at, last_seen_at)
+                 VALUES('ipad', 'second-device-token', 'full', '2026-11-02T10:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let s = Store::open(&path).unwrap();
+        let hashes = s.remote_device_token_hashes().await.unwrap();
+        assert_eq!(
+            hashes,
+            vec![
+                (remote_token_hash(token), "phone".to_string()),
+                (remote_token_hash("second-device-token"), "ipad".to_string()),
+            ]
+        );
+        // Authenticating the way the bridge does: hash the presented token, match the stored hash.
+        let presented = remote_token_hash(token);
+        assert_eq!(
+            hashes
+                .iter()
+                .find(|(h, _)| *h == presented)
+                .map(|(_, n)| n.as_str()),
+            Some("phone")
+        );
+        let devices = s.remote_device_list().await.unwrap();
+        assert_eq!(devices[0].name, "phone");
+        assert!(devices[0].last_seen_at.is_some(), "metadata survives");
+        // A rotation after the upgrade still works on the converted row.
+        let rotated = s.remote_device_pair("phone").await.unwrap();
+        assert!(rotated.rotated);
+        // Pairing a new device after the upgrade does not collide with a carried-over id.
+        assert!(!s.remote_device_pair("laptop").await.unwrap().rotated);
+        drop(s);
+
+        let conn = Connection::open(&path).unwrap();
+        let plaintext_column: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('remote_devices') WHERE name = 'token'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plaintext_column, 0, "the plaintext column is gone");
+        drop(conn);
+        // Neither the database nor its write-ahead log keeps the plaintext bytes.
+        for file in crate::private_fs::database_files(&path) {
+            if let Ok(bytes) = std::fs::read(&file) {
+                for needle in [token, "second-device-token"] {
+                    assert!(
+                        !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                        "{} still holds a plaintext token",
+                        file.display()
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3924,6 +4101,15 @@ mod tests {
                  created_at    TEXT NOT NULL,
                  agent_kind    TEXT,
                  UNIQUE(repo_id, worktree_path)
+             );
+             -- Every version-10 database has this table from migration 6; migration 36 rebuilds it.
+             CREATE TABLE remote_devices (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name         TEXT NOT NULL UNIQUE,
+                 token        TEXT NOT NULL UNIQUE,
+                 role         TEXT NOT NULL DEFAULT 'full',
+                 created_at   TEXT NOT NULL,
+                 last_seen_at TEXT
              );
              PRAGMA user_version = 10;",
         )
