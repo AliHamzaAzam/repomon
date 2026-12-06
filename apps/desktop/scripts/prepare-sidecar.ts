@@ -48,10 +48,10 @@ const PINNED = {
     minSizeBytes: 500_000,
   },
   tmuxSource: {
-    url: "https://github.com/tmux/tmux/releases/download/3.4/tmux-3.4.tar.gz",
-    sha256: "551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa",
-    version: "3.4",
-    dirName: "tmux-3.4",
+    url: "https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz",
+    sha256: "e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e",
+    version: "3.8",
+    dirName: "tmux-3.8",
     minSizeBytes: 500_000,
   },
 };
@@ -200,7 +200,7 @@ function verifyMacOsDylibs(binaryPath: string) {
 async function acquireTmuxForLinux(destination: string): Promise<void> {
   const isArm64 = target.startsWith("aarch64");
   const pin = isArm64 ? PINNED.linuxArm64StaticTmux : PINNED.linuxX64StaticTmux;
-  const cachedBinary = resolve(cacheDir, `tmux-${target}`);
+  const cachedBinary = resolve(cacheDir, `tmux-${pin.version}-${target}`);
 
   if (!existsSync(cachedBinary) || statSync(cachedBinary).size < 500_000) {
     const gzPath = resolve(
@@ -244,7 +244,8 @@ async function acquireTmuxForLinux(destination: string): Promise<void> {
 }
 
 async function acquireTmuxForMacOs(destination: string): Promise<void> {
-  const cachedBinary = resolve(cacheDir, `tmux-${target}`);
+  // The version is part of the name so a binary built from an older pin is never reused.
+  const cachedBinary = resolve(cacheDir, `tmux-${PINNED.tmuxSource.version}-${target}`);
   let isCacheValid = false;
 
   if (existsSync(cachedBinary) && statSync(cachedBinary).size >= 500_000) {
