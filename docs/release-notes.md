@@ -1,4 +1,4 @@
-# Release notes draft
+# Release notes: 0.11.0
 
 ## Fixes
 
