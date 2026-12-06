@@ -6249,6 +6249,11 @@ pub(crate) async fn lanes_with_agents_fresh(ctx: &Ctx) -> Result<Vec<Lane>, RpcE
     Ok(lanes)
 }
 
+/// The most threads one fleet scan spreads its lanes across.
+const OVERLAY_SCAN_THREADS: usize = 4;
+/// A thread is only worth starting for at least this many lanes.
+const OVERLAY_SCAN_MIN_PER_THREAD: usize = 8;
+
 async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     let paths: Vec<std::path::PathBuf> = lanes.iter().map(|l| l.worktree.path.clone()).collect();
     // All recently-active Claude sessions per worktree (one per transcript), so several
@@ -6257,34 +6262,55 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     let scan_paths = paths.clone();
     let fresh_sessions: Result<Vec<Vec<_>>, String> = match tokio::task::spawn_blocking(move || {
         let within = chrono::Duration::hours(SESSION_WINDOW_HOURS);
-        paths
-            .iter()
-            .map(|p| {
-                // Catch a panic in one lane's transcript parse so it can't empty the whole batch
-                // (the outer join would otherwise return `Err` and drop every lane's sessions).
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut recent = agent::claude::summaries_for(p, within, MAX_SESSIONS_PER_LANE);
-                    recent.extend(agent::opencode::summaries_for(
-                        p,
-                        within,
-                        MAX_SESSIONS_PER_LANE,
-                    ));
-                    // Antigravity's last-conversation cwd map is not a window identity.
-                    // Chat discovers its exported transcripts using unique pane evidence.
-                    recent.sort_by_key(|summary| std::cmp::Reverse(summary.last_activity));
-                    recent.truncate(MAX_SESSIONS_PER_LANE);
-                    if recent.is_empty() {
-                        agent::summary_for(p)
-                            .filter(|s| s.kind != AgentKind::Antigravity)
-                            .into_iter()
-                            .collect()
-                    } else {
-                        recent
-                    }
-                }))
-                .unwrap_or_default()
-            })
-            .collect::<Vec<Vec<_>>>()
+        let scan = |p: &std::path::PathBuf| {
+            // Catch a panic in one lane's transcript parse so it can't empty the whole batch
+            // (the outer join would otherwise return `Err` and drop every lane's sessions).
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut recent = agent::claude::summaries_for(p, within, MAX_SESSIONS_PER_LANE);
+                recent.extend(agent::opencode::summaries_for(
+                    p,
+                    within,
+                    MAX_SESSIONS_PER_LANE,
+                ));
+                // Antigravity's last-conversation cwd map is not a window identity.
+                // Chat discovers its exported transcripts using unique pane evidence.
+                recent.sort_by_key(|summary| std::cmp::Reverse(summary.last_activity));
+                recent.truncate(MAX_SESSIONS_PER_LANE);
+                if recent.is_empty() {
+                    agent::summary_for(p)
+                        .filter(|s| s.kind != AgentKind::Antigravity)
+                        .into_iter()
+                        .collect()
+                } else {
+                    recent
+                }
+            }))
+            .unwrap_or_default()
+        };
+        // Split across a few threads. Once warm each lane costs a handful of `stat` calls, but
+        // the first scan after a start folds every lane's transcripts from the beginning, and
+        // one thread doing that for a large fleet kept the first fleet read waiting.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(OVERLAY_SCAN_THREADS)
+            .min(paths.len().div_ceil(OVERLAY_SCAN_MIN_PER_THREAD))
+            .max(1);
+        if workers == 1 {
+            return paths.iter().map(scan).collect::<Vec<Vec<_>>>();
+        }
+        let scan = &scan;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = paths
+                .chunks(paths.len().div_ceil(workers))
+                .map(|chunk| scope.spawn(move || chunk.iter().map(scan).collect::<Vec<_>>()))
+                .collect();
+            handles
+                .into_iter()
+                // `scan` catches its own panics, so a join failure is not expected; if one
+                // happens anyway the whole batch fails and the last good sessions are reused.
+                .flat_map(|handle| handle.join().expect("lane scan thread"))
+                .collect::<Vec<Vec<_>>>()
+        })
     })
     .await
     {
@@ -9005,12 +9031,17 @@ fn write_agent_mcp_config(window: &str) -> std::io::Result<PathBuf> {
             }
         }
     });
+    // Owner only, like the rest of what the daemon writes: these name the daemon's socket and
+    // the lane's identity, and only this user's agents read them.
     let dir = repomon_core::config::config_dir().join("agent-mcp");
-    std::fs::create_dir_all(&dir)?;
+    repomon_core::private_fs::create_dir_all(&dir)?;
+    let _ = repomon_core::private_fs::restrict_dir(&dir);
     let path = dir.join(format!("{window}.json"));
-    std::fs::write(
+    repomon_core::private_fs::write(
         &path,
-        serde_json::to_string_pretty(&config).unwrap_or_default(),
+        serde_json::to_string_pretty(&config)
+            .unwrap_or_default()
+            .as_bytes(),
     )?;
     Ok(path)
 }
@@ -9578,11 +9609,14 @@ pub(crate) fn write_orchestrator_mcp_config_named(
         }
     });
     let cfg_dir = repomon_core::config::config_dir();
-    std::fs::create_dir_all(&cfg_dir)?;
+    repomon_core::private_fs::create_dir_all(&cfg_dir)?;
     let path = cfg_dir.join(filename);
-    std::fs::write(
+    // Owner only: it carries the orchestrator's environment and the daemon's socket.
+    repomon_core::private_fs::write(
         &path,
-        serde_json::to_string_pretty(&mcp_config).unwrap_or_default(),
+        serde_json::to_string_pretty(&mcp_config)
+            .unwrap_or_default()
+            .as_bytes(),
     )?;
     Ok(path)
 }

@@ -697,6 +697,45 @@ pub fn summary_for_root(root: &Path, cwd: &Path) -> Option<TranscriptSummary> {
     rescan_by_cwd(root, cwd)
 }
 
+/// How much of a transcript's head is searched for the working directory it records.
+const CWD_HEAD_BYTES: u64 = 1024 * 1024;
+
+/// The working directory a transcript records: the first `cwd` any of its records carries, which
+/// is what [`parse_transcript`] reports too.
+///
+/// Nearly every record names it, so it is read from the head of the file alone. Indexing a
+/// projects root asks this of the newest transcript in every project directory, and folding each
+/// of those whole made the first fleet read after a start cost the size of the user's entire
+/// transcript history. Only a transcript whose first [`CWD_HEAD_BYTES`] name no cwd at all is
+/// folded in full.
+fn recorded_cwd(path: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.take(CWD_HEAD_BYTES).read_to_end(&mut head).ok()?;
+    note_read(head.len());
+    #[derive(serde::Deserialize)]
+    struct Record {
+        cwd: Option<PathBuf>,
+    }
+    let mut rest = head.as_slice();
+    while let Some(end) = rest.iter().position(|b| *b == b'\n') {
+        let (line, tail) = rest.split_at(end + 1);
+        rest = tail;
+        if let Some(cwd) = serde_json::from_slice::<Record>(line)
+            .ok()
+            .and_then(|record| record.cwd)
+        {
+            return Some(cwd);
+        }
+    }
+    if len <= CWD_HEAD_BYTES {
+        return None;
+    }
+    parse_transcript(path)?.cwd
+}
+
 /// How long an index goes between sweeps of its root when the root's own stamp has not moved.
 const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 /// How long an index goes between re-examining every project directory regardless of stamps.
@@ -752,8 +791,7 @@ impl CwdIndex {
         let newest = newest_transcript_in(dir);
         let cwd = newest
             .as_deref()
-            .and_then(parse_transcript)
-            .and_then(|summary| summary.cwd)
+            .and_then(recorded_cwd)
             .map(|cwd| canonical(&cwd));
         let pending = newest.filter(|_| cwd.is_none()).map(|path| {
             let meta = std::fs::metadata(&path).ok();
@@ -1842,6 +1880,49 @@ mod tests {
             0,
             "the index answers from one stat of the root"
         );
+    }
+
+    /// Indexing a root must not cost the size of the transcripts under it: the working directory
+    /// is on the first records, so a long transcript is read at its head only.
+    #[cfg(unix)]
+    #[test]
+    fn indexing_reads_only_the_head_of_each_transcript() {
+        let root = tempfile::tempdir().unwrap();
+        let line = format!(
+            r#"{{"type":"user","cwd":"/code/long","message":{{"content":"{}"}}}}"#,
+            "x".repeat(4000)
+        );
+        let lines = vec![line.as_str(); 2000];
+        for i in 0..3 {
+            let dir = root.path().join(format!("project-{i}"));
+            write_complete_transcript(&dir, "sess.jsonl", &lines);
+            settle(&dir);
+        }
+        settle(root.path());
+
+        let start = bytes_read();
+        assert!(summary_for_root(root.path(), Path::new("/code/absent")).is_none());
+        assert!(
+            bytes_read() - start <= 3 * CWD_HEAD_BYTES,
+            "read {} bytes to index three 8 MB transcripts",
+            bytes_read() - start
+        );
+    }
+
+    /// A transcript whose head names no working directory is still resolved, by folding it whole.
+    #[cfg(unix)]
+    #[test]
+    fn a_cwd_past_the_head_of_a_transcript_is_still_found() {
+        let root = tempfile::tempdir().unwrap();
+        let filler = format!(r#"{{"type":"summary","summary":"{}"}}"#, "y".repeat(4000));
+        let mut lines = vec![filler.as_str(); 400];
+        lines.push(r#"{"type":"user","cwd":"/code/late","message":{"content":"x"}}"#);
+        let dir = root.path().join("project");
+        write_complete_transcript(&dir, "sess.jsonl", &lines);
+        settle(&dir);
+        settle(root.path());
+
+        assert!(summary_for_root(root.path(), Path::new("/code/late")).is_some());
     }
 
     #[cfg(unix)]

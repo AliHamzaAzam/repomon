@@ -70,6 +70,9 @@
   Programs in a terminal can write to the clipboard only after a new Settings switch is turned on, and can never
   read it.
 
+- The MCP configuration files the daemon writes for agents and the orchestrator (`agent-mcp/` and
+  `repomind-mcp.json`) are now owner only, like the rest of its files.
+
 ## Efficiency
 
 - Session naming with the local model is admitted one job at a time, paused once when the model is unavailable
@@ -95,7 +98,18 @@
   daemon in place of empty lists.
 - The iOS app keeps its fleet through a slow connection and received a matching design and security pass.
 
+- The first fleet read after the daemon starts no longer costs the size of the user's whole Claude transcript
+  history. Working out which project folder belongs to which lane reads only the head of each transcript, and
+  the first scan of every lane's sessions is spread over a few threads. With 6 GB of transcripts and 42 lanes
+  the first `lane.list` went from about 40 s to 5 to 8 s on a debug build; later reads were already milliseconds.
+
 ## Tooling
+
+- Integration tests run with a home directory of their own, so they no longer read the developer's real
+  `~/.claude` or write into their real data directory. Ten tests that timed out on a machine with a large
+  transcript history now pass there.
+- The frontend tests pass on Node 25 and later, and the tmux tests pass on tmux 3.8. The macOS app bundles
+  tmux 3.8.
 
 - `scripts/stress` reproduces a starved machine on demand (slow, hung and failing `tmux` and `git`) and measures
   whether the fleet survives it.
