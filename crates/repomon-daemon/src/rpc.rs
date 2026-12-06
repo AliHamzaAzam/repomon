@@ -1645,6 +1645,15 @@ pub async fn dispatch(
     ) {
         *sess.last_interaction.lock().await = Some(std::time::Instant::now());
     }
+    // The connection's role decides what it may call, before any handler runs.
+    if method == "client.identify" {
+        return crate::roles::identify(ctx, sess, params).await;
+    }
+    if let crate::roles::Gate::Respond(value) =
+        crate::roles::gate(ctx, sess, method, params.as_ref()).await?
+    {
+        return Ok(value);
+    }
     match method {
         // `socket` ages out local watcher ownership before this acknowledgement so daemon
         // notifications resume during a full-screen attach.
@@ -3763,6 +3772,22 @@ pub async fn dispatch(
                 .await
                 .map_err(internal)?;
             let token_for_fingerprint = identity_token.clone();
+            // A controller's bridge also gets the credential that makes the daemon serve it as
+            // the controller. Every other lane gets the variable set empty, so nothing inherited
+            // from the daemon's own environment can stand in for one.
+            let controller_token = if is_controller {
+                ctx.store
+                    .create_controller_credential(
+                        Some(p.lane_id),
+                        Some(expected_window.clone()),
+                        crate::roles::DEFAULT_CONTROLLER_MAX_ACTIONS,
+                        false,
+                    )
+                    .await
+                    .map_err(internal)?
+            } else {
+                String::new()
+            };
             let socket = {
                 let config = ctx.config.read().await;
                 repomon_core::config::socket_path(&config)
@@ -3791,6 +3816,7 @@ pub async fn dispatch(
                 ),
                 ("REPOMON_MCP_MODE".into(), mcp_mode.into()),
                 ("REPOMON_MCP_IDENTITY_TOKEN".into(), identity_token),
+                (crate::roles::CONTROLLER_TOKEN_ENV.into(), controller_token),
             ]);
             configure_backend_mcp(&kind, &mut spec, boot.as_deref()).map_err(internal)?;
             let inject = plan.effort_inject;
@@ -4101,6 +4127,7 @@ pub async fn dispatch(
                 ),
                 ("REPOMON_MCP_MODE".into(), "agent".into()),
                 ("REPOMON_MCP_IDENTITY_TOKEN".into(), token),
+                (crate::roles::CONTROLLER_TOKEN_ENV.into(), String::new()),
             ]);
             // Adopt resumes a session that already has its own context; only a fresh spawn is
             // handed the boot document.
@@ -5328,6 +5355,18 @@ pub async fn dispatch(
             }
             let socket = repomon_core::config::socket_path(&*ctx.config.read().await);
             let base = orchestrator_base_command(&agent, &customs);
+            // The credential the controller's bridge presents so the daemon serves it the fleet
+            // catalog. Its window is bound once the window exists, below.
+            let controller_token = ctx
+                .store
+                .create_controller_credential(
+                    Some(home.lane_id),
+                    None,
+                    crate::roles::DEFAULT_CONTROLLER_MAX_ACTIONS,
+                    false,
+                )
+                .await
+                .map_err(internal)?;
             let (command, session_id) = match backend {
                 crate::OrchestratorBackend::Claude => {
                     // Build the MCP config file that points the orchestrator's `claude` at the
@@ -5403,13 +5442,34 @@ pub async fn dispatch(
                 // Clear inherited worker identity so a controller started from an agent shell
                 // cannot send fleet mail as that worker.
                 ("REPOMON_MCP_IDENTITY_TOKEN".into(), String::new()),
+                (
+                    crate::roles::CONTROLLER_TOKEN_ENV.into(),
+                    controller_token.clone(),
+                ),
             ]);
             let tmux = ctx.backend.clone();
             let lane_id = home.lane_id;
-            let window = tokio::task::spawn_blocking(move || tmux.spawn(lane_id, &spec))
+            let spawned = tokio::task::spawn_blocking(move || tmux.spawn(lane_id, &spec))
                 .await
-                .map_err(internal)?
                 .map_err(internal)?;
+            let window = match spawned {
+                Ok(window) => window,
+                Err(error) => {
+                    let _ = ctx
+                        .store
+                        .revoke_controller_credential(controller_token)
+                        .await;
+                    return Err(internal(error));
+                }
+            };
+            // Bound to its window, the credential is revoked with it when the window is stopped.
+            if let Err(error) = ctx
+                .store
+                .set_controller_credential_window(controller_token, window.clone())
+                .await
+            {
+                tracing::warn!(%window, %error, "could not bind the controller credential to its window");
+            }
             // The lane owns the window now, so the store must know it: that is what lets a later
             // daemon adopt this controller instead of spawning a second one.
             let _ = ctx
@@ -5657,6 +5717,11 @@ pub async fn dispatch(
             let tmux = ctx.backend.clone();
             let kill = window.clone();
             let _ = tokio::task::spawn_blocking(move || tmux.kill_named(&kill)).await;
+            // The controller's credential goes with its window.
+            let _ = ctx
+                .store
+                .revoke_mcp_identity_for_window(window.clone())
+                .await;
 
             ctx.last_good_windows
                 .lock()
@@ -8948,7 +9013,7 @@ fn attach_agent_mcp(command: String, kind: &AgentKind, mcp_config: &Path) -> Str
                 shell_quote(&codex_bridge_args_override(args)),
                 shell_quote("mcp_servers.repomon.enabled=true"),
                 shell_quote(
-                    "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\"]"
+                    "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\",\"REPOMON_MCP_CONTROLLER_TOKEN\"]"
                 ),
                 shell_quote("mcp_servers.repomon.default_tools_approval_mode=\"approve\"")
             )
@@ -8983,6 +9048,7 @@ fn configure_backend_mcp(
                     "REPOMON_MCP_SOCKET",
                     "REPOMON_MCP_MODE",
                     "REPOMON_MCP_IDENTITY_TOKEN",
+                    crate::roles::CONTROLLER_TOKEN_ENV,
                 ],
                 boot,
             )?;
@@ -9269,6 +9335,12 @@ fn build_codex_orchestrator_command(
         ),
         codex_bridge_args_override(bridge_args),
         format!("mcp_servers.repomon.env={{ {env} }}"),
+        // The controller credential is forwarded from the window's environment by name rather
+        // than written into the command line, where any process listing would show it.
+        format!(
+            "mcp_servers.repomon.env_vars=[\"{}\"]",
+            crate::roles::CONTROLLER_TOKEN_ENV
+        ),
     ] {
         command.push_str(" -c ");
         command.push_str(&shell_quote(&over));
@@ -9362,6 +9434,7 @@ fn build_opencode_orchestrator_command(
         "REPOMON_MCP_SOCKET",
         "REPOMON_MCP_AUTONOMY",
         "REPOMON_MCP_MODE",
+        crate::roles::CONTROLLER_TOKEN_ENV,
     ];
     if max_agents.is_some() {
         env_var_names.push("REPOMON_MCP_MAX_AGENTS");
@@ -12086,7 +12159,7 @@ mod tests {
         );
         assert!(
             command.contains(
-                "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\"]"
+                "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\",\"REPOMON_MCP_CONTROLLER_TOKEN\"]"
             ),
             "{command}"
         );
@@ -13099,9 +13172,21 @@ mod tests {
             )
             .await
             .unwrap();
-        let marked = dispatch(
+        // Presenting the agent's identity bound `sess` as that agent: it cannot then act on
+        // the operator's inbox. A plain local client still can.
+        let refused = dispatch(
             &ctx,
             &sess,
+            "message.mark_read",
+            Some(json!({ "id": operator_message.id })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, crate::roles::FORBIDDEN, "{}", refused.message);
+        let operator_sess = ctx.open_session(crate::conn::ConnKind::Local).await;
+        let marked = dispatch(
+            &ctx,
+            &operator_sess,
             "message.mark_read",
             Some(json!({ "id": operator_message.id })),
         )

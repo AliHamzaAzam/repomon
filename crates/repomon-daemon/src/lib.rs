@@ -20,6 +20,7 @@ pub mod push;
 pub mod reap;
 pub mod remote;
 pub mod repomind;
+pub mod roles;
 pub mod rpc;
 pub mod session_naming;
 pub mod socket;
@@ -201,6 +202,8 @@ pub struct Ctx {
     pub backend: Arc<dyn SessionBackend>,
     /// Serializes slot allocation, MCP identity creation, and agent launch.
     pub spawn_lock: Mutex<()>,
+    /// Daemon-held role state: each controller's action count.
+    pub roles: roles::RoleState,
     /// Serializes home initialization across concurrent starts.
     pub repomind_lock: Mutex<()>,
     /// Tracks pending home exports and paths for a batched commit.
@@ -461,6 +464,7 @@ impl Ctx {
             config_path,
             backend,
             spawn_lock: Mutex::new(()),
+            roles: roles::RoleState::default(),
             repomind_lock: Mutex::new(()),
             repomind_export: Mutex::new(Default::default()),
             repomind_export_wake: Notify::new(),
