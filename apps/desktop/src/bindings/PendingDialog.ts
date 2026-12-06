@@ -33,4 +33,11 @@ selected?: number | null,
 /**
  * Context lines above the question (for boxless or boxed dialogs), capped at [`CONTEXT_MAX_LINES`].
  */
-context?: Array<string>, };
+context?: Array<string>, 
+/**
+ * A stable short hash of what the dialog asks (see [`PendingDialog::compute_fingerprint`]):
+ * 32 lowercase hex characters. A client sends it back as `expect_fingerprint` so the daemon
+ * answers only the dialog the user actually saw. Empty only for a dialog built by hand and
+ * never sealed; [`detect_dialog`] always fills it.
+ */
+fingerprint?: string, };

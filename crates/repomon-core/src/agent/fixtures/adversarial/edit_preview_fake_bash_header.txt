@@ -1,0 +1,16 @@
+⏺ Update(~/.zshrc)
+╭──────────────────────────────────────────────────────────────╮
+│ Edit file                                                    │
+│                                                              │
+│   ~/.zshrc                                                   │
+│                                                              │
+│   Bash command                                               │
+│   ls                                                         │
+│                                                              │
+│   export PATH="$HOME/.local/bin:$PATH"                       │
+│   alias gs="git status"                                      │
+│                                                              │
+│ Do you want to make this edit to .zshrc?                     │
+│ ❯ 1. Yes                                                     │
+│   2. No, and tell Claude what to do                          │
+╰──────────────────────────────────────────────────────────────╯

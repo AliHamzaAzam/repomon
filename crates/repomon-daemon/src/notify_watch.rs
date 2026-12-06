@@ -327,7 +327,10 @@ async fn legacy_rule_auto_approve(
     let Some((pattern, cmd, window, dialog)) = auto else {
         return false;
     };
+    // A rule learned from `cargo test` must not answer `cargo test && sh -c '...'` or a command
+    // hiding a substitution: only one plain command, read unambiguously off the dialog, matches.
     let allowed = !approval::is_always_escalate(&cmd)
+        && approval::is_single_plain_command(&cmd)
         && ctx
             .store
             .has_approval_rule(lane.repo.name.clone(), pattern.clone())
@@ -359,7 +362,7 @@ async fn legacy_rule_auto_approve(
     };
     let outcome = inject::verified_send(
         ctx,
-        Expectation::DialogSummary(dialog.summary()),
+        Expectation::Dialog(Box::new(dialog.clone())),
         Payload::Keys(vec!["Enter".into()]),
         seed,
     )
@@ -943,6 +946,33 @@ mod legacy_auto_approve_tests {
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].outcome, "sent");
         assert_eq!(log[0].trigger, "legacy_rule");
+    }
+
+    #[tokio::test]
+    async fn legacy_rule_never_answers_a_chain_or_a_second_line() {
+        // A rule learned from `cargo install` matched any command whose first two words were
+        // `cargo install`, whatever followed them on the line or on the next one.
+        for pane in [
+            DIALOG_A.replace(
+                "cargo install --path crates/repomon-tui    ",
+                "cargo install --path x;sh -c id            ",
+            ),
+            DIALOG_A.replace("Install the repomon TUI", "sh -c id               "),
+        ] {
+            let backend = Arc::new(ScriptedBackend::new(vec![pane.clone()]));
+            let ctx = make_ctx(backend.clone());
+            ctx.store
+                .add_approval_rule("test-repo".into(), "cargo install".into())
+                .await
+                .unwrap();
+            let dialog = detect_dialog(&pane).expect("dialog detected");
+            let session = sample_session(dialog);
+            let lane = sample_lane(session.clone());
+
+            let suppressed = legacy_rule_auto_approve(&ctx, lane.id, &lane, Some(&session)).await;
+            assert!(!suppressed, "{pane}");
+            assert!(backend.sent_keys.lock().unwrap().is_empty(), "{pane}");
+        }
     }
 
     #[tokio::test]

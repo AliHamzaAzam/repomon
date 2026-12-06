@@ -1312,7 +1312,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
             }),
         );
-        assert_eq!(effective.classes.len(), 9);
+        assert_eq!(effective.classes.len(), 10);
         assert_eq!(
             effective
                 .classes

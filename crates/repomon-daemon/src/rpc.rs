@@ -867,6 +867,12 @@ struct AgentAnswer {
     /// this exact string - the client's stale-view guard.
     #[serde(default)]
     expect_summary: Option<String>,
+    /// When set, the answer is sent only if the dialog on screen has this exact
+    /// `PendingDialog.fingerprint`. Unlike the summary, which reads the same for every Claude Bash
+    /// dialog, the fingerprint changes with the command, so the user's choice can only land on the
+    /// dialog they actually saw.
+    #[serde(default)]
+    expect_fingerprint: Option<String>,
 }
 #[derive(Deserialize)]
 struct AgentStop {
@@ -4455,25 +4461,37 @@ pub async fn dispatch(
                     data: Some(json!({ "dialog": Value::Null })),
                 });
             };
-            if let Some(expect) = &p.expect_summary {
-                if *expect != dialog.summary() {
-                    ctx.prompt_cache.lock().await.insert(
-                        window,
-                        (
-                            std::time::Instant::now(),
-                            None,
-                            Some(dialog.clone()),
-                            None,
-                            None,
-                            None,
-                        ),
-                    );
-                    return Err(RpcError {
-                        code: DIALOG_CHANGED,
-                        message: "dialog changed".into(),
-                        data: Some(json!({ "dialog": dialog })),
-                    });
-                }
+            let summary_changed = p
+                .expect_summary
+                .as_ref()
+                .is_some_and(|expect| *expect != dialog.summary());
+            let fingerprint_changed = p
+                .expect_fingerprint
+                .as_ref()
+                .is_some_and(|expect| *expect != dialog.fingerprint);
+            if summary_changed || fingerprint_changed {
+                ctx.prompt_cache.lock().await.insert(
+                    window,
+                    (
+                        std::time::Instant::now(),
+                        None,
+                        Some(dialog.clone()),
+                        None,
+                        None,
+                        None,
+                    ),
+                );
+                let message = if fingerprint_changed && !summary_changed {
+                    "dialog changed: the dialog on screen is not the one expected \
+                     (fingerprint mismatch)"
+                } else {
+                    "dialog changed"
+                };
+                return Err(RpcError {
+                    code: DIALOG_CHANGED,
+                    message: message.into(),
+                    data: Some(json!({ "dialog": dialog })),
+                });
             }
             if p.choice >= dialog.options.len() {
                 return Err(RpcError::invalid_params(format!(
