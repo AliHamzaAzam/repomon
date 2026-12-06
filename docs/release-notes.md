@@ -40,6 +40,8 @@
   `config.toml`, or approve a learned rule. Expect more holds than before on a supervised lane.
 - Each pending dialog carries a `fingerprint`, and `agent.answer` accepts `expect_fingerprint`, so an answer from
   the desktop or iOS app is refused if a different dialog has appeared since it was shown.
+- Fetch the session-naming model and its tokenizer from fixed commits and check each file's SHA-256 before
+  loading it. A file that does not match is refused with a message naming it; delete it to download it again.
 - Serve the full MCP tool catalog only to a bridge started with `REPOMON_MCP_MODE=orchestrator`; anything else
   gets the worker catalog. A hand-written MCP config that relied on the old default needs that variable set.
 - Desktop: a content security policy with no inline script, remote images that load only on click, links and

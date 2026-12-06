@@ -8,8 +8,8 @@ use candle_core::quantized::gguf_file;
 use candle_core::{Device, Tensor};
 use candle_transformers::generation::LogitsProcessor;
 use candle_transformers::models::quantized_qwen2::ModelWeights as Qwen2Model;
-use hf_hub::Repo;
 use hf_hub::api::sync::Api;
+use hf_hub::{Repo, RepoType};
 use serde::{Deserialize, Serialize};
 use tokenizers::Tokenizer;
 
@@ -19,6 +19,102 @@ pub const DEFAULT_MODEL_REPO: &str = "Qwen/Qwen2.5-0.5B-Instruct-GGUF";
 pub const DEFAULT_MODEL_FILE: &str = "qwen2.5-0.5b-instruct-q4_k_m.gguf";
 pub const DEFAULT_TOKENIZER_REPO: &str = "Qwen/Qwen2.5-0.5B-Instruct";
 pub const DEFAULT_TOKENIZER_FILE: &str = "tokenizer.json";
+
+/// The exact commits the default files are fetched from, and the SHA-256 each must have. The hub
+/// library names a cached file by its ETag and never hashes it, and its cache is shared with
+/// every other tool on the machine, so without these a moved branch or a replaced cache file
+/// would be loaded as the model.
+const DEFAULT_MODEL_REVISION: &str = "9217f5db79a29953eb74d5343926648285ec7e67";
+const DEFAULT_MODEL_SHA256: &str =
+    "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db";
+const DEFAULT_TOKENIZER_REVISION: &str = "7ae557604adf67be50417f59c2c2f167def9a775";
+const DEFAULT_TOKENIZER_SHA256: &str =
+    "c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539";
+
+/// The pinned commit and expected hash for `repo`/`file`, when it is one of the defaults. A
+/// model the user configured themselves has no known hash and is fetched as before.
+fn pin_for(repo: &str, file: &str) -> Option<(&'static str, &'static str)> {
+    if repo == DEFAULT_MODEL_REPO && file == DEFAULT_MODEL_FILE {
+        Some((DEFAULT_MODEL_REVISION, DEFAULT_MODEL_SHA256))
+    } else if repo == DEFAULT_TOKENIZER_REPO && file == DEFAULT_TOKENIZER_FILE {
+        Some((DEFAULT_TOKENIZER_REVISION, DEFAULT_TOKENIZER_SHA256))
+    } else {
+        None
+    }
+}
+
+fn sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// Checks `path` against `expected`. Hashing the model reads half a gigabyte, so a file that
+/// passed is remembered by size and modification time and only hashed again when either changes.
+fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()> {
+    type Seen = (PathBuf, u64, Option<std::time::SystemTime>);
+    static VERIFIED: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
+    let meta = std::fs::metadata(path)
+        .map_err(|e| Error::LocalLlm(format!("Failed to stat {}: {e}", path.display())))?;
+    let key: Seen = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    if VERIFIED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&key)
+    {
+        return Ok(());
+    }
+    let actual = sha256_hex(path)
+        .map_err(|e| Error::LocalLlm(format!("Failed to hash {}: {e}", path.display())))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(Error::LocalLlm(format!(
+            "{} does not match the expected SHA-256 (got {actual}); refusing to load it. \
+             Delete the file to download it again.",
+            path.display()
+        )));
+    }
+    let mut verified = VERIFIED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    verified.retain(|(seen, _, _)| seen != path);
+    verified.push(key);
+    Ok(())
+}
+
+/// Fetches `file` from `repo`, at the pinned commit and checked against the pinned hash when it
+/// is a default file.
+fn fetch_checked(api: &Api, repo: &str, file: &str, what: &str) -> Result<PathBuf> {
+    let pin = pin_for(repo, file);
+    let handle = match pin {
+        Some((revision, _)) => api.repo(Repo::with_revision(
+            repo.to_string(),
+            RepoType::Model,
+            revision.to_string(),
+        )),
+        None => api.repo(Repo::model(repo.to_string())),
+    };
+    let path = handle
+        .get(file)
+        .map_err(|e| Error::LocalLlm(format!("Failed to retrieve {what} {file}: {e}")))?;
+    if let Some((_, expected)) = pin {
+        verify_sha256(&path, expected)?;
+    }
+    Ok(path)
+}
 
 /// Threads one inference may use. The model is tiny and naming is never urgent, so it must not
 /// take the whole machine: unbounded, the tensor library fans out across every core.
@@ -102,21 +198,13 @@ impl Default for LocalLlmConfig {
 pub fn resolve_model_files(config: &LocalLlmConfig) -> Result<(PathBuf, PathBuf)> {
     let api = Api::new()
         .map_err(|e| Error::LocalLlm(format!("HF Hub API initialization failed: {e}")))?;
-    let model_repo = api.repo(Repo::model(config.model_repo.clone()));
-    let model_path = model_repo.get(&config.model_file).map_err(|e| {
-        Error::LocalLlm(format!(
-            "Failed to retrieve model weight {}: {e}",
-            config.model_file
-        ))
-    })?;
-
-    let tokenizer_repo = api.repo(Repo::model(config.tokenizer_repo.clone()));
-    let tokenizer_path = tokenizer_repo.get(&config.tokenizer_file).map_err(|e| {
-        Error::LocalLlm(format!(
-            "Failed to retrieve tokenizer {}: {e}",
-            config.tokenizer_file
-        ))
-    })?;
+    let model_path = fetch_checked(&api, &config.model_repo, &config.model_file, "model weight")?;
+    let tokenizer_path = fetch_checked(
+        &api,
+        &config.tokenizer_repo,
+        &config.tokenizer_file,
+        "tokenizer",
+    )?;
 
     Ok((model_path, tokenizer_path))
 }
@@ -304,6 +392,68 @@ pub async fn generate_session_slug_async(user_prompt: String) -> Result<String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Needs the network: fetches the pinned tokenizer into a fresh cache and checks its hash.
+    /// Run with `cargo test -p repomon-core --lib pinned_tokenizer -- --ignored`.
+    #[test]
+    #[ignore]
+    fn pinned_tokenizer_downloads_and_matches_its_hash() {
+        let cache = tempfile::tempdir().unwrap();
+        let api = hf_hub::api::sync::ApiBuilder::new()
+            .with_cache_dir(cache.path().to_path_buf())
+            .build()
+            .unwrap();
+        let path = fetch_checked(
+            &api,
+            DEFAULT_TOKENIZER_REPO,
+            DEFAULT_TOKENIZER_FILE,
+            "tokenizer",
+        )
+        .unwrap();
+        assert!(path.to_string_lossy().contains(DEFAULT_TOKENIZER_REVISION));
+    }
+
+    #[test]
+    fn only_the_default_files_are_pinned() {
+        assert_eq!(
+            pin_for(DEFAULT_MODEL_REPO, DEFAULT_MODEL_FILE),
+            Some((DEFAULT_MODEL_REVISION, DEFAULT_MODEL_SHA256))
+        );
+        assert_eq!(
+            pin_for(DEFAULT_TOKENIZER_REPO, DEFAULT_TOKENIZER_FILE),
+            Some((DEFAULT_TOKENIZER_REVISION, DEFAULT_TOKENIZER_SHA256))
+        );
+        assert_eq!(pin_for(DEFAULT_MODEL_REPO, "other.gguf"), None);
+        assert_eq!(pin_for("someone/else", DEFAULT_MODEL_FILE), None);
+        for pinned in [DEFAULT_MODEL_REVISION, DEFAULT_TOKENIZER_REVISION] {
+            assert_eq!(pinned.len(), 40);
+        }
+        for hash in [DEFAULT_MODEL_SHA256, DEFAULT_TOKENIZER_SHA256] {
+            assert_eq!(hash.len(), 64);
+        }
+    }
+
+    #[test]
+    fn a_file_is_loaded_only_when_its_hash_matches_and_is_rechecked_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weights.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        // SHA-256 of "abc".
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        verify_sha256(&path, abc).unwrap();
+        // Remembered: asking again does not fail.
+        verify_sha256(&path, abc).unwrap();
+
+        let wrong = "0000000000000000000000000000000000000000000000000000000000000000";
+        let other = dir.path().join("other.bin");
+        std::fs::write(&other, b"abc").unwrap();
+        let error = verify_sha256(&other, wrong).unwrap_err();
+        assert!(error.to_string().contains("SHA-256"), "{error}");
+
+        // A replaced file is hashed again even though it passed before.
+        std::fs::write(&path, b"replaced, and longer").unwrap();
+        assert!(verify_sha256(&path, abc).is_err());
+    }
 
     #[test]
     fn a_long_non_ascii_prompt_is_cut_on_a_character_boundary() {
