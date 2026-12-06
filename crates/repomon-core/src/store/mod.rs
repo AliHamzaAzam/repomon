@@ -93,8 +93,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../../migrations/0035_repo_description.sql"),
     ),
     (
-        36,
-        include_str!("../../migrations/0036_controller_credentials.sql"),
+        37,
+        include_str!("../../migrations/0037_controller_credentials.sql"),
     ),
 ];
 
