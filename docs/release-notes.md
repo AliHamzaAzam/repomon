@@ -30,6 +30,10 @@
   older release left looser. The daemon accepts local connections only from the same user, refuses to bind in a
   directory other users can write to, and no longer falls back to a socket in `/tmp`.
 - Run read-only git commands (diffs, logs, worktree listings) so a repository's own config cannot start programs.
+- Store only a SHA-256 of each paired device's bridge token, checked in constant time. Existing databases are
+  converted on the first start, so devices you already paired keep connecting. A device token is now shown once,
+  at pairing: `repomon remote pair --name <device>` for a device that is already paired issues a new token (the
+  old one stops working) instead of showing the old QR again.
 - Hold every agent call to the windows of the lane it names, refuse a paired device spawning into the controller
   lane, cap unauthenticated bridge connections and message sizes, and require push tokens to be hex.
 - Supervision no longer trusts what a dialog looks like. A command is auto-approved only when it is a single
