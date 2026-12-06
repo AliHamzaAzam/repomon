@@ -333,6 +333,8 @@ describe("Settings auto-save persistence", () => {
     expect(screen.getByText("ws://100.121.102.39:7878")).toBeInTheDocument();
     expect(screen.getByText("abcd…wxyz")).toBeInTheDocument();
     expect(screen.getByText("iPhone")).toBeInTheDocument();
+    // Device tokens are stored hashed, so the UI says plainly that they cannot be shown again.
+    expect(screen.getByText(/shown only once, when you pair it, and cannot be shown again/)).toBeInTheDocument();
 
     const toggle = screen.getByRole("switch", { name: "Enable companion bridge" });
     fireEvent.click(toggle);

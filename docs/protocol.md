@@ -72,13 +72,22 @@ shared bearer token, detects the Tailscale address, and writes `[remote] enabled
 daemon restart).
 
 - **Auth: per-device tokens.** `repomon remote pair --name <device>` mints that device its own named,
-  individually revocable token (re-running it for the same name re-shows the same token rather than
-  minting a second one; capped at 16 paired devices) and renders a
-  `repomon://<host:port>#<token>&name=<device>` QR. `repomon remote devices` lists paired devices (name,
-  role, created/last-seen - never the token); `repomon remote revoke <name>` revokes one, and a live
-  connection authenticated with that token is kicked on its very next request with `-32000` `"device
-  revoked"`. The legacy shared `[remote] token` from config still authenticates exactly as before (it
-  isn't a row in `remote.devices`'s list - the CLI calls it out separately as the shared config token).
+  individually revocable token (capped at 16 paired devices) and renders a
+  `repomon://<host:port>?name=<device>#<token>` QR. **The token is shown once, at pairing.** The daemon
+  stores only its SHA-256 (in `remote_devices.token_hash`), so it cannot show it again: re-running
+  `pair --name` for a name that is already paired issues a new token, the old one stops authenticating
+  at once (a live connection holding it is kicked on its next request), and the CLI says so. Databases
+  from earlier releases are converted in place on the first start (migration 36 hashes each stored
+  token and drops the plaintext), so devices paired before the upgrade keep connecting without
+  re-pairing. `repomon remote devices` lists paired devices (name, role, created/last-seen - never the
+  token); `repomon remote revoke <name>` revokes one, and a live connection authenticated with that
+  token is kicked on its very next request with `-32000` `"device revoked"`. The legacy shared
+  `[remote] token` from config still authenticates exactly as before and stays in `config.toml` as
+  written, because `repomon remote pair` (without `--name`) renders it as the shared QR; it isn't a row
+  in `remote.devices`'s list (the CLI calls it out separately as the shared config token), and
+  `config.get` and `repomon remote status` show it only masked. The daemon hashes it when it builds its
+  authentication cache, so every presented token is hashed and compared against SHA-256 digests in
+  constant time.
   `remote.pair`, `remote.devices`, and `remote.revoke` are themselves local-socket only: no client can
   mint or enumerate tokens over the same network it authenticates onto.
 - **Checked before the WS upgrade completes** - `Authorization: Bearer <token>` header or a
@@ -219,7 +228,7 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `viewport.set` | `{ lane_ids, focus_lane?, focus_window?, windows? }` | `null` (`focus_lane`/`focus_window` pick which agent window the focused lane streams; others stream their first slot. `windows` names plain-terminal windows - `term-{lane}-{n}` - to stream as extra panes alongside the lanes, e.g. the Grid's shell tiles; non-terminal names are ignored. Per-connection: each connection owns its own viewport and focus; the capture loop streams the union across every live connection, and `event.agent.output` is filtered to the connections whose viewport actually covers it) |
 | `subscribe` | `{ topics? }` | `null` |
 | `ping` | - | `"pong"` (remote keep-alive / connectivity probe) |
-| `remote.pair` | `{ name }` | `{ name, token, url }` - mints (or, for a name already paired, re-shows) that device's own revocable token and its `repomon://` pairing URL. Capped at 16 paired devices. Local socket only. |
+| `remote.pair` | `{ name }` | `{ name, token, url, rotated }` - mints that device's own revocable token and its `repomon://` pairing URL. Only the token's SHA-256 is stored, so this response is the one time it is shown; for a name already paired it issues a new token that replaces the old one and returns `rotated: true`. Capped at 16 paired devices. Local socket only. |
 | `remote.devices` | - | `[{ name, role, created_at, last_seen_at? }]` - never includes the token. Local socket only. |
 | `remote.revoke` | `{ name }` | `{ revoked }` - `true` if a device by that name existed; drops it from the auth cache so live connections holding its token are kicked on their next request. Local socket only. |
 | `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent). The token must be 64 to 200 hex characters, or the call fails with invalid params |
