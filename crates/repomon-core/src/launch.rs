@@ -370,6 +370,10 @@ pub fn spawn_daemon(socket: &Path) -> std::result::Result<Child, DaemonLaunchErr
 }
 
 fn append_daemon_log(msg: &str) {
+    // This crate's own tests exercise the launch retries; they must not write to the real log.
+    if cfg!(test) {
+        return;
+    }
     let _ = crate::private_fs::create_dir_all(&service::log_dir());
     if let Ok(mut f) = crate::private_fs::open_append(&service::log_file()) {
         use std::io::Write;

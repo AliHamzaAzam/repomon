@@ -26,6 +26,9 @@ const MAX_BYTES: u64 = 256 * 1024;
 
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 
+/// Set by [`install`]. Until then nothing is written.
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Where the operator reads the result.
 pub fn path() -> std::path::PathBuf {
     repomon_core::config::data_dir().join("chat-open-trace.log")
@@ -76,6 +79,11 @@ fn write(fields: std::fmt::Arguments<'_>) {
 
 /// The append itself, shared by the chat-open and stall budgets.
 fn write_line(fields: std::fmt::Arguments<'_>) {
+    // Only a daemon that was started as one keeps a trace. A daemon served in-process by a test
+    // never calls `install`, so its chat opens leave the operator's real file alone.
+    if !INSTALLED.load(Ordering::Relaxed) {
+        return;
+    }
     append_line(&path(), fields);
 }
 
@@ -182,6 +190,7 @@ fn short(name: &'static str) -> &'static str {
 
 /// Install the store reporter. Called once at daemon start.
 pub fn install() {
+    INSTALLED.store(true, Ordering::Relaxed);
     repomon_core::store::set_slow_call_hook(store_wait);
 }
 

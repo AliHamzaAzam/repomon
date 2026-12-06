@@ -2591,7 +2591,8 @@ mod tests {
         let rt = TmuxRuntime::isolated(format!("repomon-deadpid-{}", std::process::id()));
         let cwd = std::env::temp_dir();
         rt.spawn_named("lane-1", &cwd, "sleep 60").unwrap();
-        // A retained pane keeps reporting the pid of a process that no longer exists.
+        // A retained pane's process is gone. Older tmux (3.4) keeps reporting its pid; newer
+        // tmux (3.8) reports none. Either way no pid may be offered.
         let target = rt.exact_target("lane-1");
         rt.run(&["set-option", "-p", "-t", &target, "remain-on-exit", "on"])
             .unwrap();
@@ -2607,8 +2608,6 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the pane never died");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let stale = rt.display_for_window("lane-1", "#{pane_pid}").unwrap();
-        assert!(stale.is_some_and(|pid| pid.trim().parse::<u32>().is_ok()));
         assert_eq!(rt.pane_pid("lane-1"), None);
         assert!(!SessionBackend::window_is_alive(&rt, "lane-1").unwrap());
         // Teardown of the dead window still works; it just signals nothing.
