@@ -42,6 +42,12 @@
   the desktop or iOS app is refused if a different dialog has appeared since it was shown.
 - Serve the full MCP tool catalog only to a bridge started with `REPOMON_MCP_MODE=orchestrator`; anything else
   gets the worker catalog. A hand-written MCP config that relied on the old default needs that variable set.
+- The daemon now decides what each local connection is. A controller's MCP bridge presents a credential the daemon
+  minted when it launched that controller, and gets the fleet tools only when the daemon confirms it; a worker's
+  bridge presents its identity and is then refused every fleet change and any mail as the operator or repomind; a
+  controller cannot mail as the operator. A controller started before this upgrade has no credential: it falls
+  back to the worker tools and asks you to restart it. A process that presents nothing is still treated as you
+  (the TUI and desktop present nothing), so this stops a bridge promoting itself, not every local process.
 - Desktop: a content security policy with no inline script, remote images that load only on click, links and
   terminal hyperlinks limited to web addresses with the real destination shown, new windows and stray file drops
   refused, thumbnails and "open" limited to lanes and attachments, and no web inspector in release builds.

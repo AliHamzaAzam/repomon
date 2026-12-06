@@ -111,9 +111,15 @@ repomind home repo (`~/repomind` by default, `[repomind] home`). The daemon ensu
 already exists, registers it like any other repo, and marks its lane `role = "controller"` (`lanes.role`, migration
 0022).
 
-Every agent in that lane is a controller: it is launched with `REPOMON_MCP_MODE=orchestrator`, so `repomon-mcp` serves
-it the full fleet catalog rather than the restricted worker one, and `[repomind] max_controllers` caps how many may run
-there at once.
+Every agent in that lane is a controller: it is launched with `REPOMON_MCP_MODE=orchestrator` and a controller credential
+the daemon mints for it (`REPOMON_MCP_CONTROLLER_TOKEN`). Its `repomon-mcp` bridge presents the credential with
+`client.identify`, and serves the full fleet catalog rather than the restricted worker one only when the daemon confirms
+it. `[repomind] max_controllers` caps how many may run there at once.
+
+The daemon enforces the role of every local connection (see "Connection roles" in `docs/protocol.md`): a connection that
+identified as a worker agent cannot change the fleet or speak as the operator or repomind, and a controller cannot speak
+as the operator or release its own held actions. A process that presents nothing is still a plain local client; roles
+stop a bridge from promoting itself, not every local process.
 
 A worker agent (one holding an MCP identity bound to some other lane) cannot spawn into the controller lane, and
 `delete_lane`/`merge_lane` on it are refused outright in the MCP policy layer, before the two-phase confirm and at every
@@ -163,9 +169,9 @@ wires up as a tool server; it connects back to the same daemon socket as an ordi
 refreshed by poll-and-diff (`lane.list` on a ~1.5s cadence, woken early on a structural event - a lane created/deleted).
 
 Because the orchestrator session pre-approves its own fleet tool calls (`--allowedTools` on Claude, the approval policy
-on Codex - no permission dialog to intercept, unlike a worker agent), the MCP server's own policy layer - autonomy
-level, a per-session action cap, a send-dedupe window, two-phase confirm tokens for destructive actions - is the *sole*
-gate on what repomind can do.
+on Codex - no permission dialog to intercept, unlike a worker agent), the gates on what repomind can do sit in the MCP
+server's policy layer (autonomy level, a send-dedupe window, the unattended refusal of merges and deletes) and in the
+daemon, which holds the controller's action cap per credential and enforces the connection roles above.
 
 The daemon's `notify_watch` tick, the same one that fires desktop alerts for lane agents, also classifies repomind's own
 attention (a pending dialog, or - Claude only - an idle end-of-turn) each pass and broadcasts it as

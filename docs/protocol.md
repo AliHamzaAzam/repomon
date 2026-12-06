@@ -7,7 +7,7 @@ JSON-RPC 2.0 over a Unix domain socket on macOS/Linux or a named pipe on Windows
 
 | Topic | Sections |
 |---|---|
-| Transport | [Remote bridge](#remote-transport-websocket), [envelope](#envelope) |
+| Transport | [Remote bridge](#remote-transport-websocket), [envelope](#envelope), [connection roles](#connection-roles) |
 | API | [Methods](#methods), [events](#events) |
 | Usage | [Ledger and recount](#usage-ledger-and-recount), [model rates](#usage-model-rates), [manual refresh](#manual-usage-refresh) |
 
@@ -148,12 +148,47 @@ daemon restart).
 { "jsonrpc": "2.0", "method": "event.agent.output", "params": { "lane_id": 7, "content": "…" } }
 ```
 
-Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid params, `-32000` internal.
+Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid params, `-32000` internal,
+`-32003` refused for this connection's role (see below).
+
+## Connection roles
+
+The daemon decides what each local connection is, and enforces it, instead of believing what a call claims.
+A connection starts as a plain local client and can only ever become more restricted.
+
+| Role | How a connection gets it | What it may do |
+|---|---|---|
+| `local` | Presents nothing. The TUI, the desktop app and the `repomon` CLI. | Everything the local socket offers, including releasing held actions. |
+| `controller` | `client.identify { controller_token }` with a credential the daemon minted when it launched that controller. | Steer the fleet. Mail goes out as `repomind`; claiming `source: "operator"` is refused. Its fleet-changing calls count against an action cap the daemon holds per credential. |
+| `agent` | `client.identify { identity_token }` with a managed agent's identity, `client.identify { restricted: true }`, an unrecognized token in either field, or any call that carries a valid `identity_token`. | Only `ping`, `client.identify`, `subscribe`, `lane.list`, `message.send`, `message.inbox`, `message.mark_read`, `supervision.status` and `supervision.audit`. Mail must carry its own `identity_token`: mail without one (which would be the operator) and any `source: "operator"` or `"repomind"` is refused. Everything else is refused with `-32003`, including every fleet-changing method the orchestrator tools use (`agent.spawn`, `agent.send_input`, `agent.key`, `agent.signal`, `agent.stop`, `approval.record`, `approval.allow`, `lane.create`, `lane.delete`, `lane.merge`, `journal.append`, `playbook.save`, `repo.notes.set`) and the operator settings (`config.set`, `supervision.set`, `remote.pair` and the rest). |
+
+Where the credentials come from: when the daemon launches a controller (`orchestrator.start`, `agent.spawn` into
+the controller lane, or a standing run) it mints a controller credential, stores only its SHA-256 hash beside the
+managed-agent identities (the same table, under a role of its own, so neither kind of token resolves as the
+other), and hands it to the controller's process in `REPOMON_MCP_CONTROLLER_TOKEN`, the way managed agents get
+`REPOMON_MCP_IDENTITY_TOKEN`. Every other agent window gets that variable set empty. Stopping the controller's
+window revokes its credential; a standing run's credential is revoked when the run ends.
+
+The MCP bridge (`repomond mcp`) identifies as soon as it connects, and again first thing after every reconnect.
+It serves the full fleet catalog only when it was launched with `REPOMON_MCP_MODE=orchestrator` and the daemon
+answers `role: "controller"`. Otherwise it serves the worker catalog; a bridge with nothing to present asks to be
+restricted, so it never holds a plain local client's rights. A controller started by an older daemon has no
+credential: after the upgrade it gets the worker tools and a notice (in the MCP `initialize` instructions, in
+`fleet_status` and on tool errors) asking the human to restart it.
+
+The limit: any process running as the user can still open the socket and present nothing, which makes it a plain
+local client, because the TUI and the desktop present nothing either. Closing that would need a credential for
+the human clients too, and is not attempted. What roles close is self-promotion: a bridge, and the agent behind
+it, cannot turn a worker identity into a controller or a controller into the operator.
+
+`client.identify` is answered before the daemon reads the connection's next frame, so every request after it is
+judged by the role it settled. A remote (paired device) connection cannot identify.
 
 ## Methods
 
 | Method | Params | Result |
 |---|---|---|
+| `client.identify` | `{ identity_token?, controller_token?, restricted=false }` | `{ role: "local" \| "agent" \| "controller", address?, lane_id?, max_actions?, actions_used?, unattended?, notice? }`. Records this connection's role (see [connection roles](#connection-roles)). `notice` says why a presented token did not count, or that a connection already holding a more restricted role kept it. Local socket only. |
 | `repo.list` | - | `[Repo]` |
 | `repo.add` | `{ path }` | `Repo` |
 | `repo.remove` | `{ repo_id }` | `null` |
@@ -181,8 +216,8 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `agent.add` | `{ name, command }` | `null` (upsert a custom agent; rejects built-in names; persists to config.toml) |
 | `agent.remove` | `{ name }` | `null` (drop a custom agent; clears it as default; rejects built-ins) |
 | `agent.set_default` | `{ name? }` | `null` (set/clear the New Lane default; `name` may be a built-in or custom) |
-| `agent.spawn` | `{ lane_id, agent, task?, effort?, mode?, model?, identity_token? }` | `{ lane_id, window, agent, role? }`. `role` is `"controller"` when `lane_id` is the repomind controller lane, and absent otherwise. A controller is launched with `REPOMON_MCP_MODE=orchestrator` (the full fleet catalog) and counted against `[repomind] max_controllers`. The MCP bridge serves the full catalog only when
-`REPOMON_MCP_MODE=orchestrator` is set; unset, `agent`, or any other value gets the restricted worker catalog; `identity_token` is the caller's own MCP identity, and a caller whose identity belongs to another lane is refused with `invalid_params` when it targets the controller lane. |
+| `agent.spawn` | `{ lane_id, agent, task?, effort?, mode?, model?, identity_token? }` | `{ lane_id, window, agent, role? }`. `role` is `"controller"` when `lane_id` is the repomind controller lane, and absent otherwise. A controller is launched with `REPOMON_MCP_MODE=orchestrator` and a fresh controller credential in `REPOMON_MCP_CONTROLLER_TOKEN`, and counted against `[repomind] max_controllers`. The MCP bridge serves the full catalog only when
+`REPOMON_MCP_MODE=orchestrator` is set and the daemon confirms the credential; anything else gets the restricted worker catalog; `identity_token` is the caller's own MCP identity, and a caller whose identity belongs to another lane is refused with `invalid_params` when it targets the controller lane. |
 | `agent.capture` | `{ lane_id, lines?, window?, include_state=false }` | `{ content }` normally. With `include_state=true`, also returns `{ alternate, cols, rows, cursor?, generation?, sequence?, stable }` as a terminal checkpoint. A sequenced client must only resume with stream chunks after the checkpoint cursor and recapture when `stable=false`. |
 | `agent.transcript` | `{ lane_id, session_id?, limit=50 }` | `[TranscriptItem]` - `{ role, text, at? }` with role `user`/`assistant`/`tools`; full unwrapped message text for clients that lay text out themselves (the mobile chat view). Claude sessions only (empty otherwise). |
 | `agent.transcript_page` | `{ lane_id, window?, session_id?, kind?, before? }` | `{ items: [TranscriptItem], next_before: number?, page_count, older_message_count?, order, removed_ids }`. Claude, Codex, Antigravity and OpenCode use their transcript source; other kinds use an explicit `terminal_block` pane excerpt. `window` is authoritative: a contradictory `kind` or `session_id`, or an unavailable/foreign-lane window, returns `invalid_params` (-32602), never a fallback success. Omit `session_id` for window-only addressing; `win:<window>` must match that exact window. Session-only historical reads remain supported. `next_before` is an opaque exclusive cursor, not bytes scanned; pass it as `before` to prepend earlier rows. |
