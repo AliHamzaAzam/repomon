@@ -126,6 +126,16 @@ pub struct FleetRow {
     pub orchestrator: bool,
 }
 
+/// One action a controller asked for that the daemon is holding for a human
+/// (`pending_approval.list`). Only the fields the popup shows; the rest is ignored.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct HeldApproval {
+    pub id: String,
+    pub action: String,
+    pub summary: String,
+    pub expires_at: DateTime<Utc>,
+}
+
 /// The prompt-peek popup's state (`v`): which lane/agent it shows and the dialog as last read.
 #[derive(Debug, Clone)]
 pub struct PeekState {
@@ -218,6 +228,11 @@ pub struct App {
     /// The prompt-peek popup (`v`): the waiting agent's parsed dialog, answerable in place.
     /// An overlay, not a `View` - the underlying view stays rendered beneath it.
     pub peek: Option<PeekState>,
+    /// Actions repomind asked for that wait on a human (`P` opens the popup to release them).
+    pub approvals: Vec<HeldApproval>,
+    /// Whether the held-approvals popup is open, and its cursor.
+    pub approvals_open: bool,
+    pub approval_sel: usize,
     /// The `?` help overlay: the current view's key hints, expanded. Any key closes it.
     pub help_open: bool,
     /// The Focus view's embedded terminal (a vt100 emulator fed by `event.agent.bytes`);
@@ -485,6 +500,9 @@ impl App {
             rename_target: None,
             peek: None,
             help_open: false,
+            approvals: Vec::new(),
+            approvals_open: false,
+            approval_sel: 0,
             emu: None,
             status: String::new(),
             nl_repo_idx: 0,
@@ -627,6 +645,7 @@ impl App {
     pub async fn refresh(&mut self) {
         self.refresh_lanes().await;
         self.refresh_mail().await;
+        self.refresh_approvals().await;
         match self
             .client
             .call_typed::<Vec<Commit>>("commit.today", None)
@@ -639,6 +658,83 @@ impl App {
             self.repos = r;
         }
         self.refresh_orchestrator().await;
+    }
+
+    /// Pull the actions waiting for a human. Best-effort: an older daemon has no such method.
+    async fn refresh_approvals(&mut self) {
+        let Ok(v) = self.client.call("pending_approval.list", None).await else {
+            return;
+        };
+        let items: Vec<HeldApproval> = v
+            .get("approvals")
+            .and_then(|a| a.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter(|i| i.get("status").and_then(|s| s.as_str()) == Some("pending"))
+                    .filter_map(|i| serde_json::from_value(i.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.approvals = items;
+        self.approval_sel = self
+            .approval_sel
+            .min(self.approvals.len().saturating_sub(1));
+        if self.approvals.is_empty() {
+            self.approvals_open = false;
+        }
+    }
+
+    /// `P`: open the held-approvals popup.
+    fn open_approvals(&mut self) {
+        if self.approvals.is_empty() {
+            self.status = "nothing waiting for approval".into();
+            return;
+        }
+        self.approval_sel = self.approval_sel.min(self.approvals.len() - 1);
+        self.approvals_open = true;
+    }
+
+    /// Keys while the held-approvals popup is open (modal): y approves, n/x rejects, ↑↓ move,
+    /// esc/q/P close.
+    pub async fn approvals_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('P') => self.approvals_open = false,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.approval_sel = self.approval_sel.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                let max = self.approvals.len().saturating_sub(1);
+                self.approval_sel = (self.approval_sel + 1).min(max);
+            }
+            KeyCode::Char('y') => self.resolve_approval(true).await,
+            KeyCode::Char('n') | KeyCode::Char('x') => self.resolve_approval(false).await,
+            _ => {}
+        }
+    }
+
+    /// Approve (runs the held call now) or reject the selected held action.
+    async fn resolve_approval(&mut self, approve: bool) {
+        let Some(item) = self.approvals.get(self.approval_sel).cloned() else {
+            return;
+        };
+        let method = if approve {
+            "pending_approval.approve"
+        } else {
+            "pending_approval.reject"
+        };
+        let res = self
+            .client
+            .call(method, Some(json!({ "id": item.id })))
+            .await;
+        self.status = match (&res, approve) {
+            (Ok(_), true) => format!("approved: {}", item.summary),
+            (Ok(_), false) => format!("rejected: {}", item.summary),
+            (Err(e), _) => format!("{method} failed: {e}"),
+        };
+        self.refresh_approvals().await;
+        if approve && res.is_ok() {
+            self.refresh_lanes().await;
+        }
     }
 
     async fn refresh_mail(&mut self) {
@@ -2060,6 +2156,19 @@ impl App {
     }
 
     async fn on_notification(&mut self, note: Notification) {
+        if note.method.starts_with("event.pending_approval.") {
+            if note.method == "event.pending_approval.created" {
+                if let Some(summary) = note
+                    .params
+                    .pointer("/approval/summary")
+                    .and_then(|v| v.as_str())
+                {
+                    self.status = format!("repomind wants to {summary}: P to approve or reject");
+                }
+            }
+            self.refresh_approvals().await;
+            return;
+        }
         if note.method == "event.agent.output" {
             if let (Some(id), Some(content)) = (
                 note.params.get("lane_id").and_then(|v| v.as_i64()),
@@ -2255,6 +2364,8 @@ impl App {
             _ if self.renaming => self.rename_key(key).await,
             // So is the prompt-peek popup - it answers/steers/closes, whatever the view below.
             _ if self.peek.is_some() => self.peek_key(key).await,
+            // And the held-approvals popup.
+            _ if self.approvals_open => self.approvals_key(key).await,
 
             _ if self.help_open => self.help_open = false,
             View::NewLane => self.new_lane_key(key).await,
@@ -4844,6 +4955,7 @@ impl App {
             Action::AttachNeedsYou => self.jump_attention_attach(),
             Action::FindLane => self.enter_lane_jump(),
             Action::PeekPrompt => self.open_peek().await,
+            Action::Approvals => self.open_approvals(),
             Action::Help => self.help_open = true,
             Action::ToggleUrgent => {
                 self.urgent_only = !self.urgent_only;
@@ -6489,6 +6601,57 @@ mod tests {
         });
         let client = DaemonClient::connect(&sock).await.expect("connect");
         App::new(client)
+    }
+
+    fn held(id: &str, summary: &str) -> HeldApproval {
+        HeldApproval {
+            id: id.into(),
+            action: "lane.delete".into(),
+            summary: summary.into(),
+            expires_at: Utc::now() + chrono::Duration::minutes(15),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_approvals_popup_opens_only_with_something_waiting_and_closes_on_esc() {
+        let mut app = app_with_dummy_client().await;
+        app.open_approvals();
+        assert!(!app.approvals_open);
+        assert_eq!(app.status, "nothing waiting for approval");
+
+        app.approvals = vec![held("pa-1", "delete lane a"), held("pa-2", "delete lane b")];
+        app.approval_sel = 9;
+        app.open_approvals();
+        assert!(app.approvals_open);
+        assert_eq!(app.approval_sel, 1, "the cursor is clamped to the list");
+
+        let key = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        app.approvals_key(key(KeyCode::Up)).await;
+        assert_eq!(app.approval_sel, 0);
+        app.approvals_key(key(KeyCode::Down)).await;
+        app.approvals_key(key(KeyCode::Down)).await;
+        assert_eq!(app.approval_sel, 1);
+        app.approvals_key(key(KeyCode::Esc)).await;
+        assert!(!app.approvals_open);
+    }
+
+    #[test]
+    fn held_approvals_parse_from_the_daemon_shape() {
+        let v = json!({
+            "id": "pa-0123456789abcdef",
+            "action": "lane.merge",
+            "params": { "lane_id": 3 },
+            "summary": "merge lane 3 (repo/feat)",
+            "lane_id": 3,
+            "requested_by": "repomind",
+            "created_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-01T00:15:00Z",
+            "status": "pending",
+        });
+        let h: HeldApproval = serde_json::from_value(v).unwrap();
+        assert_eq!(h.id, "pa-0123456789abcdef");
+        assert_eq!(h.action, "lane.merge");
+        assert_eq!(h.summary, "merge lane 3 (repo/feat)");
     }
 
     #[tokio::test]

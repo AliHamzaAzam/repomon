@@ -17,7 +17,7 @@ use crate::keybinds::View;
 use crate::notify::NotifKind;
 use crate::theme;
 
-const FLEET_KEYS: &str = "↑↓ ↵ open · click select · dbl terminal  ·  n new · e spawn · t term · R rename  ·  a add-repo · A agents · , settings · d del · X rm-repo  ·  / filter · f find · ! urgent · v peek · g/G needs-you · C auto-cont  ·  O repomind · 2 timeline · 3 sessions · 4 search  ·  spc grid · ? help · q";
+const FLEET_KEYS: &str = "↑↓ ↵ open · click select · dbl terminal  ·  n new · e spawn · t term · R rename  ·  a add-repo · A agents · , settings · d del · X rm-repo  ·  / filter · f find · ! urgent · v peek · P approvals · g/G needs-you · C auto-cont  ·  O repomind · 2 timeline · 3 sessions · 4 search  ·  spc grid · ? help · q";
 const SPLIT_KEYS: &str = "↑↓ lane · tab session  ·  click focus · wheel/PgUp scroll · dbl terminal · ↵ open · → focus · i quick-type  ·  v peek · e spawn · o adopt · R rename · C auto-cont  ·  ←/esc back";
 const SPLIT_INSERT_KEYS: &str =
     "keys → agent (esc · ⇧⇥ · ^C sent) · PgUp/PgDn scroll  ·  ^O / click-out blur";
@@ -30,7 +30,7 @@ const GRID_KEYS: &str = "←→ move · click focus (type in place) · dbl termi
 const NOTIF_KEYS: &str =
     "↑↓ move · ↵ open · t attach · d dismiss · c clear  ·  1 fleet · ←/esc back · q quit";
 /// Keys that work from (almost) every view - the help overlay's second section.
-const GLOBAL_KEYS: &str = "1 fleet · 2 timeline · 3 sessions · 4 search · 5 notifications · 6/O repomind  ·  v peek · f find · ? help · q quit";
+const GLOBAL_KEYS: &str = "1 fleet · 2 timeline · 3 sessions · 4 search · 5 notifications · 6/O repomind  ·  v peek · P approvals · f find · ? help · q quit";
 const GRID_INSERT_KEYS: &str = "keys → agent (esc · ⇧⇥ · ^C sent)  ·  ^O / click-out blur";
 const NEWLANE_KEYS: &str =
     "↑↓ repo · tab agent · ^a manage  ·  type branch · ↵ create + spawn  ·  esc cancel";
@@ -86,6 +86,7 @@ pub fn render(f: &mut Frame, app: &App) {
     }
     // The prompt-peek popup floats over whatever view is beneath it; the help overlay over that.
     render_prompt_popup(f, app);
+    render_approvals_popup(f, app);
     render_help(f, app);
     // Drawn last, over the free right end of the bottom row, so it overlays every view.
     corner(f, app);
@@ -217,6 +218,78 @@ fn render_help(f: &mut Frame, app: &App) {
         ),
         rect,
     );
+}
+
+/// The held-approvals popup (`P`): actions repomind asked for that the daemon holds until a
+/// human approves or rejects them, each with its time left.
+fn render_approvals_popup(f: &mut Frame, app: &App) {
+    use ratatui::widgets::{Block, Borders, Clear};
+    if !app.approvals_open || app.approvals.is_empty() {
+        return;
+    }
+    let area = f.area();
+    if area.width < 24 || area.height < 8 {
+        return;
+    }
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            "  repomind asked for these. Nothing runs until you say so.".to_string(),
+            app.theme.dim(),
+        )),
+        Line::raw(""),
+    ];
+    for (i, a) in app.approvals.iter().enumerate() {
+        let cursor = if i == app.approval_sel { "▸" } else { " " };
+        let text = format!(
+            "  {cursor} {}  ({}, {})",
+            a.summary,
+            a.action,
+            expires_in(a.expires_at)
+        );
+        lines.push(Line::from(Span::styled(
+            trunc(&text, 70),
+            if i == app.approval_sel {
+                app.theme.selected()
+            } else {
+                Style::default()
+            },
+        )));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "  y approve · n reject · ↑↓ move · esc close".to_string(),
+        app.theme.dim(),
+    )));
+    let w = 74.min(area.width.saturating_sub(4)).max(24);
+    let h = ((lines.len() + 2) as u16).min(area.height.saturating_sub(2));
+    let rect = Rect {
+        x: (area.width - w) / 2,
+        y: (area.height.saturating_sub(h)) / 2,
+        width: w,
+        height: h,
+    };
+    let title = format!(" waiting for your approval: {} ", app.approvals.len());
+    f.render_widget(Clear, rect);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(Span::styled(title, app.theme.needs_you())),
+        ),
+        rect,
+    );
+}
+
+/// Time left before a held action expires, e.g. "12m left" or "expired".
+fn expires_in(t: DateTime<Utc>) -> String {
+    let secs = (t - Utc::now()).num_seconds();
+    if secs <= 0 {
+        "expired".into()
+    } else if secs < 60 {
+        format!("{secs}s left")
+    } else {
+        format!("{}m left", secs / 60)
+    }
 }
 
 /// The prompt-peek popup (`v`): the waiting agent's dialog - title, body, options with the
@@ -2002,10 +2075,17 @@ fn corner(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), rect);
 }
 
-/// What the corner should show, if anything: scraped usage for the focused agent's account
+/// What the corner should show, if anything: the count of held approvals, else scraped usage for the focused agent's account
 /// (matched by key, so a Codex agent never shows Claude's numbers), else that lane's rate-limit
 /// countdown, else nothing.
 fn corner_text(app: &App) -> Option<(String, Style)> {
+    // Held actions outrank usage: nothing else in the corner needs a human to act.
+    if !app.approvals.is_empty() {
+        return Some((
+            format!("⚑ {} to approve (P)", app.approvals.len()),
+            app.theme.needs_you(),
+        ));
+    }
     if let Some(key) = app.focused_account_key() {
         if let Some(u) = app.usage.iter().find(|u| u.key == key) {
             if let Some(found) = format_usage(app, u) {
@@ -3224,6 +3304,17 @@ pub fn buffer_to_string(buf: &ratatui::buffer::Buffer) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_approval_expiry_reads_as_time_left() {
+        let now = chrono::Utc::now();
+        assert_eq!(expires_in(now - chrono::Duration::seconds(1)), "expired");
+        assert!(expires_in(now + chrono::Duration::seconds(30)).ends_with("s left"));
+        assert_eq!(
+            expires_in(now + chrono::Duration::seconds(14 * 60 + 30)),
+            "14m left"
+        );
+    }
 
     fn repo_with(name: &str, label: Option<&str>, accent: Option<u8>) -> Repo {
         Repo {
