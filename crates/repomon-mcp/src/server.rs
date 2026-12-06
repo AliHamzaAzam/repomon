@@ -100,6 +100,7 @@ impl ToolHandler for Server {
             "playbook_search" => self.playbook_search(args).await,
             "approval_allow" => self.approval_allow(args).await,
             "approval_rules" => self.approval_rules(args).await,
+            "pending_approval_status" => self.pending_approval_status(args).await,
             other => Err(format!("unknown tool: {other}")),
         };
         if let Some(jargs) = journal_args {
@@ -301,7 +302,7 @@ impl Server {
 
     async fn spawn_agent(&self, args: Value) -> Result<Value, String> {
         let a: SpawnAgentArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
 
         let (_, lanes) = self.fleet.current().await;
         // Count every active managed session, not one per lane: a lane can host several agents at
@@ -376,7 +377,7 @@ impl Server {
 
     async fn send_to_agent(&self, args: Value) -> Result<Value, String> {
         let a: SendToAgentArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
         let submit = a.submit.unwrap_or(true);
         self.policy.check_send_dedupe(a.lane_id, &a.text)?;
         // Target the session the orchestrator reasons about (the primary), not the daemon's default
@@ -404,7 +405,7 @@ impl Server {
 
     async fn approve_agent(&self, args: Value) -> Result<Value, String> {
         let a: ApproveAgentArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
 
         // Re-read fresh state: only routine permission dialogs may be auto-answered.
         let lane: Lane = self
@@ -479,8 +480,8 @@ impl Server {
                         "'{pattern}' has now been approved {} times in a row in {}. Ask the \
                          human whether to allowlist it (the daemon would auto-approve matching \
                          permissions from now on); ONLY after they explicitly agree, call \
-                         approval_allow {{repo: \"{}\", pattern: \"{pattern}\"}} and then \
-                         confirm with the returned token.",
+                         approval_allow {{repo: \"{}\", pattern: \"{pattern}\"}}; Repomon \
+                         then holds the rule until the human approves it there.",
                         res["approvals"], lane.repo.name, lane.repo.name
                     ));
                 }
@@ -491,7 +492,7 @@ impl Server {
 
     async fn interrupt_agent(&self, args: Value) -> Result<Value, String> {
         let a: InterruptAgentArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
         // Approval-policy learning, best-effort: interrupting a pending Bash permission dialog
         // is a deny verdict (denies reset streaks and never generalize). Read the dialog
         // BEFORE the interrupt clears it.
@@ -545,7 +546,7 @@ impl Server {
 
     async fn stop_agent(&self, args: Value) -> Result<Value, String> {
         let a: StopAgentArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
         // Target the session the orchestrator reasons about (the primary), same as
         // send_to_agent - killing the daemon's default (first) window in a multi-agent lane
         // could end the wrong session.
@@ -567,7 +568,7 @@ impl Server {
 
     async fn create_lane(&self, args: Value) -> Result<Value, String> {
         let a: CreateLaneArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
         if !self.policy.autonomy.allows_structural() {
             return Err(
                 "creating a lane needs the human's go-ahead at this autonomy level. Ask \
@@ -604,13 +605,11 @@ impl Server {
         Ok(out)
     }
 
-    /// Two-phase destructive delete: no `confirm` mints an impact summary + token (a normal,
-    /// non-error tool result - the point is to hand the orchestrator something to relay to the
-    /// human, not to fail); a matching `confirm` redeems the token and performs the delete.
+    /// Destructive: the daemon holds the delete for a human. The tool result says an approval is
+    /// pending and how to learn its outcome; nothing is deleted until someone at the computer
+    /// running Repomon approves it.
     async fn delete_lane(&self, args: Value) -> Result<Value, String> {
         let a: DeleteLaneArgs = parse(args)?;
-        // Read the lane up front (both phases need it) so the controller-lane refusal below lands
-        // before a confirmation token is ever minted.
         let lane: Lane = self
             .client
             .call_typed("lane.get", Some(json!({ "lane_id": a.lane_id })))
@@ -627,69 +626,32 @@ impl Server {
                     .into(),
             );
         }
-        // Defense-in-depth on top of the two-phase confirm below: gate on the same
-        // structural-autonomy check create_lane/merge_lane use, checked before either phase so
-        // supervised/read-only mode refuses early - before a token is ever minted.
         if !self.policy.autonomy.allows_structural() {
             return Err(
                 "deleting a lane needs the human's go-ahead at this autonomy level. Ask them \
-                 to confirm the delete, then proceed (or relaunch with --autonomy autonomous)."
+                 to delete it themselves (or relaunch with --autonomy autonomous)."
                     .into(),
             );
         }
+        self.policy.check_mutation()?;
         let delete_branch = a.delete_branch.unwrap_or(false);
-        // The discriminator a token is bound to: a token minted for delete_branch=false must not
-        // confirm a delete_branch=true call on the same lane, or vice versa.
-        let flags = format!("delete_branch={delete_branch}");
-
-        match a.confirm {
-            None => {
-                let primary = fleet::primary_agent(&lane);
-                let impact = json!({
+        let res: Value = self
+            .client
+            .call(
+                "lane.delete",
+                Some(json!({
                     "lane_id": a.lane_id,
-                    "repo": lane.repo.name,
-                    "branch": lane.state.branch.clone().unwrap_or_else(|| "(detached)".into()),
-                    "worktree_path": lane.worktree.path,
-                    "dirty_counts": {
-                        "staged": lane.state.dirty.staged,
-                        "unstaged": lane.state.dirty.unstaged,
-                        "untracked": lane.state.dirty.untracked,
-                    },
-                    "ahead": lane.state.ahead,
-                    "behind": lane.state.behind,
-                    "active_agent": primary.map(|s| json!({
-                        "kind": format!("{:?}", s.agent),
-                        "status": format!("{:?}", s.status),
-                    })),
-                    "delete_branch": delete_branch,
-                });
-                let token = self.policy.mint_confirm(a.lane_id, &flags);
-                Ok(json!({
-                    "confirmation_required": true,
-                    "impact": impact,
-                    "token": token,
-                    "instructions": "Show this impact to the human verbatim. Only after they \
-                        explicitly approve, call delete_lane again with confirm=<token>.",
-                }))
-            }
-            Some(token) => {
-                self.policy.take_confirm(&token, a.lane_id, &flags)?;
-                self.policy.record_mutation()?;
-                self.client
-                    .call(
-                        "lane.delete",
-                        Some(json!({
-                            "lane_id": a.lane_id,
-                            "also_delete_branch": delete_branch,
-                        })),
-                    )
-                    .await
-                    .map_err(rpc_err)?;
-                Ok(json!({ "ok": true, "lane_id": a.lane_id, "delete_branch": delete_branch }))
-            }
-        }
+                    "also_delete_branch": delete_branch,
+                })),
+            )
+            .await
+            .map_err(rpc_err)?;
+        Ok(held_result(&res, "deleted").unwrap_or_else(
+            || json!({ "ok": true, "lane_id": a.lane_id, "delete_branch": delete_branch }),
+        ))
     }
 
+    /// Destructive: held for a human exactly like [`Server::delete_lane`].
     async fn merge_lane(&self, args: Value) -> Result<Value, String> {
         let a: MergeLaneArgs = parse(args)?;
         let lane: Lane = self
@@ -708,11 +670,11 @@ impl Server {
                     .into(),
             );
         }
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
         if !self.policy.autonomy.allows_structural() {
             return Err(
                 "merging a lane needs the human's go-ahead at this autonomy level. Ask them \
-                 to confirm the merge, then proceed (or relaunch with --autonomy autonomous)."
+                 to merge it themselves (or relaunch with --autonomy autonomous)."
                     .into(),
             );
         }
@@ -731,7 +693,42 @@ impl Server {
             )
             .await
             .map_err(rpc_err)?;
-        Ok(res)
+        Ok(held_result(&res, "merged").unwrap_or(res))
+    }
+
+    /// Read-only: the outcome of an action the daemon held for a human.
+    async fn pending_approval_status(&self, args: Value) -> Result<Value, String> {
+        let a: PendingApprovalStatusArgs = parse(args)?;
+        let res: Value = self
+            .client
+            .call("pending_approval.get", Some(json!({ "id": a.id })))
+            .await
+            .map_err(rpc_err)?;
+        let approval = &res["approval"];
+        let status = approval["status"].as_str().unwrap_or("unknown");
+        let next = match status {
+            "pending" => {
+                "still waiting for the human; do not ask again. Carry on with other work and check back later."
+            }
+            "running" => "approved; the action is running now.",
+            "approved" => "approved and done.",
+            "failed" => "approved, but the action failed: see error. Tell the human.",
+            "rejected" => "the human said no. Do not ask again unless they bring it up.",
+            "expired" => {
+                "nobody answered in time, so nothing was done. Ask again only if it still matters, and tell the human first."
+            }
+            _ => "unknown status.",
+        };
+        Ok(json!({
+            "approval_id": approval["id"],
+            "action": approval["action"],
+            "summary": approval["summary"],
+            "status": status,
+            "expires_at": approval["expires_at"],
+            "result": approval["result"],
+            "error": approval["error"],
+            "next": next,
+        }))
     }
 
     /// Read-only: no `record_mutation()` - this only inspects the lane, it changes nothing.
@@ -904,7 +901,7 @@ impl Server {
 
     async fn playbook_save(&self, args: Value) -> Result<Value, String> {
         let a: PlaybookSaveArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
         let book: Value = self
             .client
             .call(
@@ -960,39 +957,20 @@ impl Server {
         Ok(out)
     }
 
+    /// Allowlisting bypasses standing permissions, so the daemon holds it for a human.
     async fn approval_allow(&self, args: Value) -> Result<Value, String> {
         let a: ApprovalAllowArgs = parse(args)?;
-        self.policy.record_mutation()?;
-        // Allowlisting bypasses standing permissions, so the controller must relay an impact-bound
-        // token for operator confirmation before redeeming it.
-        let flags = format!("approval:{}:{}", a.repo, a.pattern);
-        match a.confirm {
-            None => {
-                let token = self.policy.mint_confirm(0, &flags);
-                Ok(json!({
-                    "impact": format!(
-                        "Allowlisting '{}' in {} means the daemon will auto-approve matching \
-                         Bash permission dialogs from now on, attended or not, without asking \
-                         anyone (force-push / rm -rf / reset --hard still always escalate). \
-                         Relay this to the human; only after they explicitly agree, re-call \
-                         approval_allow with confirm=<token>.",
-                        a.pattern, a.repo
-                    ),
-                    "confirm_token": token,
-                }))
-            }
-            Some(token) => {
-                self.policy.take_confirm(&token, 0, &flags)?;
-                self.client
-                    .call(
-                        "approval.allow",
-                        Some(json!({ "repo": a.repo, "pattern": a.pattern })),
-                    )
-                    .await
-                    .map_err(rpc_err)?;
-                Ok(json!({ "ok": true, "repo": a.repo, "pattern": a.pattern }))
-            }
-        }
+        self.policy.check_mutation()?;
+        let res: Value = self
+            .client
+            .call(
+                "approval.allow",
+                Some(json!({ "repo": a.repo, "pattern": a.pattern })),
+            )
+            .await
+            .map_err(rpc_err)?;
+        Ok(held_result(&res, "allowlisted")
+            .unwrap_or_else(|| json!({ "ok": true, "repo": a.repo, "pattern": a.pattern })))
     }
 
     async fn approval_rules(&self, _args: Value) -> Result<Value, String> {
@@ -1062,7 +1040,7 @@ impl Server {
 
     async fn repo_notes_write(&self, args: Value) -> Result<Value, String> {
         let a: RepoNotesWriteArgs = parse(args)?;
-        self.policy.record_mutation()?;
+        self.policy.check_mutation()?;
         let repo = self.resolve_repo(&a.repo).await?;
         let res: Value = self
             .client
@@ -1209,10 +1187,6 @@ struct DeleteLaneArgs {
     lane_id: i64,
     #[serde(default)]
     delete_branch: Option<bool>,
-    /// Carries the impact-bound confirmation token, omitted when requesting an impact summary
-    /// without deletion.
-    #[serde(default)]
-    confirm: Option<String>,
 }
 #[derive(Deserialize)]
 struct MergeLaneArgs {
@@ -1244,8 +1218,10 @@ struct FleetHistoryArgs {
 struct ApprovalAllowArgs {
     repo: String,
     pattern: String,
-    #[serde(default)]
-    confirm: Option<String>,
+}
+#[derive(Deserialize)]
+struct PendingApprovalStatusArgs {
+    id: String,
 }
 #[derive(Deserialize)]
 struct PlaybookSaveArgs {
@@ -1438,6 +1414,32 @@ pub fn target_window(
     p.tmux_window
         .clone()
         .ok_or_else(|| "the lane's active session has no tmux window to target".into())
+}
+
+/// What the controller is told when the daemon held its call for a human, or `None` when the
+/// daemon ran it. Replaces the old self-redeemed confirmation token: there is nothing for the
+/// controller to pass back, only an outcome to check.
+pub fn held_result(resp: &Value, done: &str) -> Option<Value> {
+    if resp.get("held") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let approval = &resp["pending_approval"];
+    Some(json!({
+        "pending_approval": true,
+        "approval_id": approval["id"],
+        "status": approval["status"],
+        "summary": approval["summary"],
+        "expires_at": approval["expires_at"],
+        "instructions": format!(
+            "Nothing has been {done} yet: this needs a human's approval in Repomon itself (the \
+             desktop Home screen, or the TUI). Tell the human it is waiting and what it does. \
+             Check the outcome with pending_approval_status {{ \"id\": \"{}\" }}. Unanswered, \
+             it expires at {} and nothing happens. Asking again while it waits returns the \
+             same approval.",
+            approval["id"].as_str().unwrap_or_default(),
+            approval["expires_at"].as_str().unwrap_or("its deadline"),
+        ),
+    }))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
@@ -1707,14 +1709,13 @@ fn tool_catalog() -> Vec<ToolDef> {
         ToolDef {
             name: "delete_lane",
             description: "Delete a lane (its worktree; with delete_branch also its branch, a \
-                force delete). DESTRUCTIVE: requires explicit human approval. First call returns \
-                an impact summary and a confirmation token; relay the impact to the human and \
-                re-call with confirm=<token> only after they say yes. Refuses dirty worktrees.",
+                force delete). DESTRUCTIVE: nothing is deleted when you call this. Repomon holds \
+                the request until a human approves it in Repomon itself; the result carries an \
+                approval_id to check with pending_approval_status. Refuses dirty worktrees.",
             input_schema: obj(
                 json!({
                     "lane_id": { "type": "integer", "description": "The lane to delete." },
-                    "delete_branch": { "type": "boolean", "description": "Also force-delete the lane's branch (default false)." },
-                    "confirm": { "type": "string", "description": "The token from a prior call without confirm. Omit to get the impact summary + token first." }
+                    "delete_branch": { "type": "boolean", "description": "Also force-delete the lane's branch (default false)." }
                 }),
                 &["lane_id"],
             ),
@@ -1724,7 +1725,9 @@ fn tool_catalog() -> Vec<ToolDef> {
             description: "Merge a lane's branch into the repo's main checkout (a normal, \
                 no-force git merge; conflicts abort cleanly and are reported as an error). The \
                 main checkout must be clean and already on the target branch. Verify the work \
-                first (read_agent, lane_diff) and make sure the worker committed everything. On \
+                first (read_agent, lane_diff) and make sure the worker committed everything. \
+                Like delete_lane, the merge is held until a human approves it in Repomon; the \
+                result carries an approval_id to check with pending_approval_status. On \
                 conflict, stop and tell the human.",
             input_schema: obj(
                 json!({
@@ -1834,16 +1837,28 @@ fn tool_catalog() -> Vec<ToolDef> {
             name: "approval_allow",
             description: "Allowlist a routine Bash command pattern for a repo, after explicit \
                 human agreement: the daemon will then auto-approve matching permission dialogs \
-                (they stop reaching anyone). Two-phase: call without confirm to get an impact \
-                summary + token to relay to the human; re-call with confirm=<token> only after \
-                they say yes. Force-push / rm -rf / reset --hard always escalate regardless.",
+                (they stop reaching anyone). The rule is held until a human approves it in \
+                Repomon; the result carries an approval_id to check with \
+                pending_approval_status. Force-push / rm -rf / reset --hard always escalate \
+                regardless.",
             input_schema: obj(
                 json!({
                     "repo": { "type": "string", "description": "Repo name the rule applies to." },
-                    "pattern": { "type": "string", "description": "The command pattern from approve_agent's proposal (first two tokens, e.g. 'cargo test')." },
-                    "confirm": { "type": "string", "description": "The token from a prior call without confirm. Omit to get the impact summary + token first." }
+                    "pattern": { "type": "string", "description": "The command pattern from approve_agent's proposal (first two tokens, e.g. 'cargo test')." }
                 }),
                 &["repo", "pattern"],
+            ),
+        },
+        ToolDef {
+            name: "pending_approval_status",
+            description: "Check an action Repomon is holding for the human (from delete_lane, \
+                merge_lane or approval_allow): pending, approved (with the result), failed, \
+                rejected or expired. Read-only.",
+            input_schema: obj(
+                json!({
+                    "id": { "type": "string", "description": "The approval_id a held tool result gave you." }
+                }),
+                &["id"],
             ),
         },
         ToolDef {
@@ -2062,6 +2077,65 @@ mod tests {
         let cur = vec![lane(1, "r", "waiting", Attention::Decision)];
         assert!(diff(&base, &cur, Some(&[2])).is_empty());
         assert_eq!(diff(&base, &cur, Some(&[1])).len(), 1);
+    }
+
+    /// A held call tells the controller that a human approval is pending and how to check it,
+    /// with nothing to pass back: the old token is gone.
+    #[test]
+    fn a_held_call_reports_a_pending_approval_and_how_to_check_it() {
+        let resp = json!({
+            "held": true,
+            "pending_approval": {
+                "id": "pa-1",
+                "status": "pending",
+                "summary": "Delete lane 7 (api on feat)",
+                "expires_at": "2026-12-06T12:15:00Z",
+            }
+        });
+        let out = held_result(&resp, "deleted").unwrap();
+        assert_eq!(out["pending_approval"], true);
+        assert_eq!(out["approval_id"], "pa-1");
+        assert_eq!(out["status"], "pending");
+        assert_eq!(out["summary"], "Delete lane 7 (api on feat)");
+        let instructions = out["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("Nothing has been deleted"),
+            "{instructions}"
+        );
+        assert!(
+            instructions.contains("pending_approval_status"),
+            "{instructions}"
+        );
+        assert!(instructions.contains("pa-1"), "{instructions}");
+        assert!(
+            instructions.contains("2026-12-06T12:15:00Z"),
+            "{instructions}"
+        );
+        assert!(out.get("token").is_none() && out.get("confirm_token").is_none());
+    }
+
+    #[test]
+    fn a_call_the_daemon_ran_is_not_reported_as_held() {
+        assert!(held_result(&json!({ "message": "merged" }), "merged").is_none());
+        assert!(held_result(&json!(null), "deleted").is_none());
+        assert!(held_result(&json!({ "held": "yes" }), "deleted").is_none());
+    }
+
+    #[test]
+    fn the_catalog_offers_the_status_check_and_no_confirm_tokens() {
+        let catalog = tool_catalog();
+        assert!(catalog.iter().any(|t| t.name == "pending_approval_status"));
+        for name in ["delete_lane", "merge_lane", "approval_allow"] {
+            let tool = catalog.iter().find(|t| t.name == name).unwrap();
+            assert!(
+                tool.input_schema["properties"].get("confirm").is_none(),
+                "{name} still takes a confirm token"
+            );
+            assert!(
+                tool.description.contains("pending_approval_status"),
+                "{name} does not say how to check the outcome"
+            );
+        }
     }
 
     #[test]

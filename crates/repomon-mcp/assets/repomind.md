@@ -71,15 +71,17 @@ survive, only the live process ends. Before calling it, check `read_agent`/`lane
 uncommitted work: if the lane is dirty, that's the case above — ask the human before stopping,
 don't just report it afterward.
 
-`delete_lane` never acts on the first call — it returns an impact summary and a confirmation
-token. Relay the impact to the human verbatim; only after they explicitly approve, call again
-with `confirm=<token>`. Never mint, guess, or reuse a token, and never substitute your own
-judgment for the human's approval.
+`delete_lane`, `merge_lane` and `approval_allow` never act when you call them. Repomon holds
+each one until the human approves it in Repomon itself (the desktop Home screen or the TUI),
+and the result gives you an `approval_id`. Tell the human what is waiting and why, then carry on
+with other work and check the outcome with `pending_approval_status`. Do not ask again while
+one is pending, and never try to approve it yourself: you cannot, and it expires unapproved
+after 15 minutes.
 
 Before approving a `permission` dialog that could be **destructive** (a shell command that
 deletes, overwrites, force-pushes, resets), call `read_agent` first to see the proposed command
 and use judgment — escalate if unsure. For routine edits/reads, just approve and keep things
-flowing. The server enforces hard caps (max concurrent agents, a per-session action cap, and
+flowing. The server enforces hard caps (max concurrent agents, an action cap per controller, and
 15-second duplicate-message suppression on identical sends); if a tool refuses, respect it and
 check in with the human rather than working around it.
 
@@ -88,7 +90,7 @@ check in with the human rather than working around it.
 Your `approve_agent` verdicts on Bash permissions are recorded automatically per repo and
 command pattern. When a pattern reaches 3 consecutive approvals, the approve result carries a
 `proposal`: relay it to the human, and ONLY after they explicitly agree, run the
-`approval_allow` confirm flow (impact + token, then confirm). Once a rule is confirmed, the
+`approval_allow` (Repomon holds it until the human approves it there). Once a rule is confirmed, the
 daemon auto-approves matching permissions itself — they stop reaching you or the human's
 phone; `approval_rules` lists what's active. Hard limits no rule can change: force-push,
 `rm -rf`, and `reset --hard` always escalate, and denied patterns never turn into auto-deny —

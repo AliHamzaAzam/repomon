@@ -583,7 +583,7 @@ async fn mcp_stdio_end_to_end() {
     mcp_request(&mut stdin, 2, "tools/list", json!({})).await;
     let resp = mcp_read(&mut lines).await;
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23, "tools/list returned: {tools:?}");
+    assert_eq!(tools.len(), 24, "tools/list returned: {tools:?}");
     let names: BTreeSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     let expected: BTreeSet<&str> = [
         "fleet_status",
@@ -609,6 +609,7 @@ async fn mcp_stdio_end_to_end() {
         "playbook_search",
         "approval_allow",
         "approval_rules",
+        "pending_approval_status",
     ]
     .into_iter()
     .collect();
@@ -1330,104 +1331,182 @@ async fn mcp_stdio_unattended_refuses_merge_and_delete() {
     let _ = std::fs::remove_file(&sock);
 }
 
+/// One tool call, parsed: the result JSON (or the error text as a string) and whether it is an
+/// error.
+async fn tool(
+    stdin: &mut ChildStdin,
+    lines: &mut tokio::io::Lines<BufReader<ChildStdout>>,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> (Value, bool) {
+    mcp_request(
+        stdin,
+        id,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )
+    .await;
+    let resp = mcp_read(lines).await;
+    let (text, is_error) = tool_result(&resp);
+    (
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        is_error,
+    )
+}
+
+/// `approval_allow` no longer hands the controller a token to pass back: the daemon holds the
+/// rule until a plain local client approves it, and the controller can only watch the outcome.
 #[tokio::test]
-async fn mcp_stdio_approval_allow_two_phase() {
+async fn mcp_stdio_approval_allow_waits_for_a_human() {
     let (sock, mut control, _state_dir) = boot_daemon("approval").await;
     let (_repo_dir, _lane_id) = seed_repo_lane(&mut control).await;
 
     let (child, mut stdin, mut lines) = init_mcp_child(&sock, &[]).await;
+    let (rules, is_error) = tool(&mut stdin, &mut lines, 2, "approval_rules", json!({})).await;
+    assert!(!is_error, "approval_rules errored: {rules}");
+    assert_eq!(rules["rules"], json!([]));
 
-    mcp_request(
+    let (held, is_error) = tool(
         &mut stdin,
-        2,
-        "tools/call",
-        json!({ "name": "approval_rules", "arguments": {} }),
-    )
-    .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(!is_error, "approval_rules errored: {text}");
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(parsed["rules"], json!([]));
-
-    mcp_request(
-        &mut stdin,
+        &mut lines,
         3,
-        "tools/call",
-        json!({
-            "name": "approval_allow",
-            "arguments": { "repo": "api", "pattern": "cargo test" },
-        }),
+        "approval_allow",
+        json!({ "repo": "api", "pattern": "cargo test" }),
     )
     .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(!is_error, "phase 1 errored: {text}");
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    let token = parsed["confirm_token"].as_str().expect("token").to_string();
+    assert!(!is_error, "approval_allow errored: {held}");
+    assert_eq!(held["pending_approval"], true, "{held}");
+    assert_eq!(held["status"], "pending");
+    assert!(held.get("confirm_token").is_none() && held.get("token").is_none());
     assert!(
-        parsed["impact"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("auto-approve"),
-        "impact must explain the consequence: {parsed}"
+        held["summary"].as_str().unwrap().contains("cargo test"),
+        "{held}"
     );
-    mcp_request(
-        &mut stdin,
-        4,
-        "tools/call",
-        json!({ "name": "approval_rules", "arguments": {} }),
-    )
-    .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, _) = tool_result(&resp);
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        parsed["rules"],
-        json!([]),
-        "phase 1 must not store the rule"
+    let instructions = held["instructions"].as_str().unwrap();
+    assert!(
+        instructions.contains("pending_approval_status"),
+        "{instructions}"
     );
+    let id = held["approval_id"].as_str().unwrap().to_string();
 
-    mcp_request(
+    let (rules, _) = tool(&mut stdin, &mut lines, 4, "approval_rules", json!({})).await;
+    assert_eq!(rules["rules"], json!([]), "holding must not store the rule");
+    let (status, _) = tool(
         &mut stdin,
+        &mut lines,
         5,
-        "tools/call",
-        json!({
-            "name": "approval_allow",
-            "arguments": { "repo": "api", "pattern": "cargo test", "confirm": "deadbeef" },
-        }),
+        "pending_approval_status",
+        json!({ "id": id }),
     )
     .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(is_error, "bogus token must fail: {text}");
+    assert_eq!(status["status"], "pending", "{status}");
 
-    mcp_request(
-        &mut stdin,
-        6,
-        "tools/call",
-        json!({
-            "name": "approval_allow",
-            "arguments": { "repo": "api", "pattern": "cargo test", "confirm": token },
-        }),
+    // A human at the computer approves it on a plain local connection.
+    let approved = daemon_call(
+        &mut control,
+        50,
+        "pending_approval.approve",
+        Some(json!({ "id": id })),
     )
     .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, is_error) = tool_result(&resp);
-    assert!(!is_error, "phase 2 errored: {text}");
-    mcp_request(
-        &mut stdin,
-        7,
-        "tools/call",
-        json!({ "name": "approval_rules", "arguments": {} }),
-    )
-    .await;
-    let resp = mcp_read(&mut lines).await;
-    let (text, _) = tool_result(&resp);
-    let parsed: Value = serde_json::from_str(&text).unwrap();
-    let rules = parsed["rules"].as_array().unwrap();
+    assert!(approved.error.is_none(), "{:?}", approved.error);
+
+    let (rules, _) = tool(&mut stdin, &mut lines, 6, "approval_rules", json!({})).await;
+    let rules = rules["rules"].as_array().unwrap().clone();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0]["pattern"], json!("cargo test"));
+    let (status, _) = tool(
+        &mut stdin,
+        &mut lines,
+        7,
+        "pending_approval_status",
+        json!({ "id": id }),
+    )
+    .await;
+    assert_eq!(status["status"], "approved", "{status}");
+
+    shutdown_mcp_child(child, stdin).await;
+    let _ = std::fs::remove_file(&sock);
+}
+
+/// `delete_lane` and `merge_lane` are held the same way; nothing changes until a human approves.
+#[tokio::test]
+async fn mcp_stdio_delete_and_merge_wait_for_a_human() {
+    let (sock, mut control, _state_dir) = boot_daemon("held").await;
+    let (_repo_dir, main_lane) = seed_repo_lane(&mut control).await;
+    let lanes = daemon_call(&mut control, 10, "lane.list", None).await;
+    let repo_id = lanes.result.unwrap()[0]["repo"]["id"].as_i64().unwrap();
+    let created = daemon_call(
+        &mut control,
+        11,
+        "lane.create",
+        Some(json!({ "repo_id": repo_id, "branch": "to-delete" })),
+    )
+    .await;
+    let lane_id = created.result.expect("lane.create")["id"].as_i64().unwrap();
+
+    let (child, mut stdin, mut lines) = init_mcp_child(&sock, &[]).await;
+    let (held, is_error) = tool(
+        &mut stdin,
+        &mut lines,
+        2,
+        "delete_lane",
+        json!({ "lane_id": lane_id }),
+    )
+    .await;
+    assert!(!is_error, "delete_lane errored: {held}");
+    assert_eq!(held["pending_approval"], true, "{held}");
+    let id = held["approval_id"].as_str().unwrap().to_string();
+    assert!(
+        held["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Nothing has been deleted"),
+        "{held}"
+    );
+    // Asking again returns the same approval rather than a second one.
+    let (again, _) = tool(
+        &mut stdin,
+        &mut lines,
+        3,
+        "delete_lane",
+        json!({ "lane_id": lane_id }),
+    )
+    .await;
+    assert_eq!(again["approval_id"], json!(id));
+
+    let lane_ids = |v: &Value| -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].as_i64().unwrap())
+            .collect()
+    };
+    let lanes = daemon_call(&mut control, 12, "lane.list", None).await;
+    assert!(lane_ids(&lanes.result.unwrap()).contains(&lane_id));
+
+    let (merge, is_error) = tool(
+        &mut stdin,
+        &mut lines,
+        4,
+        "merge_lane",
+        json!({ "lane_id": main_lane }),
+    )
+    .await;
+    assert!(!is_error, "merge_lane errored: {merge}");
+    assert_eq!(merge["pending_approval"], true, "{merge}");
+
+    let approved = daemon_call(
+        &mut control,
+        13,
+        "pending_approval.approve",
+        Some(json!({ "id": id })),
+    )
+    .await;
+    assert!(approved.error.is_none(), "{:?}", approved.error);
+    let lanes = daemon_call(&mut control, 14, "lane.list", None).await;
+    assert!(!lane_ids(&lanes.result.unwrap()).contains(&lane_id));
 
     shutdown_mcp_child(child, stdin).await;
     let _ = std::fs::remove_file(&sock);
