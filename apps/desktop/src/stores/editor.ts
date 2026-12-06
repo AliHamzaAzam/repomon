@@ -874,6 +874,18 @@ export function createEditorStore(fleet: FleetStore) {
       const op = params.op;
       const from = params.from;
 
+      if ((params as { bulk?: boolean }).bulk === true) {
+        // Too many files changed to name them (a checkout, a build, an install). Nothing shown
+        // can be trusted: refetch the index, every listed directory and every open file.
+        indexCacheByLane.delete(laneId);
+        queueDirReload(laneId, "");
+        if (laneId === activeLaneId) {
+          for (const dir of expandedDirs()) queueDirReload(laneId, dir);
+          for (const file of openFiles()) void syncExternalChange(file.path, laneId);
+        }
+        return;
+      }
+
       const parentDir = path.split("/").slice(0, -1).join("/");
       queueDirReload(laneId, parentDir);
 

@@ -58,6 +58,34 @@ afterEach(() => {
 });
 
 describe("EditorStore lane-routed rename/delete events (item 8)", () => {
+  it("a bulk event re-reads every open file of the lane, since no path is named", async () => {
+    rpcMock.mockImplementation((method: string) => {
+      if (method === "file.read") {
+        return Promise.resolve({ content: "content", mtime_ms: 1000, size: 7, kind: "text" });
+      }
+      if (method === "file.list") return Promise.resolve({ entries: [], truncated: false });
+      return Promise.resolve({});
+    });
+
+    await createRoot(async (dispose) => {
+      const [selectedId] = createSignal<number | null>(1);
+      const editor = createEditorStore(fleetStub(selectedId));
+      await editor.openFile("a.ts");
+      await editor.openFile("b.ts");
+      const reads = () => rpcMock.mock.calls.filter(([method]) => method === "file.read").map(([, params]) => (params as { path: string }).path);
+      const before = reads().length;
+
+      emitDaemonEvent({
+        method: "event.file.changed",
+        params: { lane_id: 1, path: "", op: "modified", bulk: true, changed: 250 },
+      });
+      await Promise.resolve();
+
+      expect(reads().slice(before).sort()).toEqual(["a.ts", "b.ts"]);
+      dispose();
+    });
+  });
+
   it("a removed event for a background lane updates that lane's state without touching the active lane's tabs", async () => {
     rpcMock.mockImplementation((method: string) => {
       if (method === "file.read") {
