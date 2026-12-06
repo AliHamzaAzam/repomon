@@ -55,22 +55,21 @@ harness exists to catch.
 
 ## What it found
 
-`results/` holds the two runs taken while the fixes were made: `before.json` from the daemon as it was and
-`after.json` from the fixed one, on the same four-core machine, six agents each. Other builds were running on that
-machine both times, so read the latencies as rough.
+`results/` holds three runs on the same four-core machine, six agents each: `before.json` from the daemon as it
+was, `after.json` once failed probes stopped being read as missing agents, and `final.json` once fleet reads were
+also given a 750 ms budget before answering from the last known state. Other builds were running on that machine
+during the first two, so read their latencies as rough.
 
-| Scenario | Before | After |
-|---|---|---|
-| `git_flaky` | 21 of 90 polls missing agents, 29 missing lanes, as few as 2 of 6 agents listed | none missing; 6 of 6 in every poll |
-| `tmux_slow` | 3 polls in 45 s, 2 of them timed out at 15 s | 35 polls, none failed, median 2 ms, p95 6.3 s |
-| `tmux_hang` | 3 polls, 2 timed out; still timing out after the fault was removed | 16 polls, 1 timed out, median 27 ms, p95 10 s; clean once the fault was removed |
-| `tmux_flaky` | 1 poll timed out, slowest answer 15 s | none failed, slowest answer 0.3 s |
-| `cpu_hogs` | no agents lost, p95 1.8 s | no agents lost, p95 2.2 s |
-| `starved_band` | no agents lost, p95 2.3 s | no agents lost, p95 1.3 s |
+| Scenario | Before | After | Final |
+|---|---|---|---|
+| `git_flaky` | 21 of 90 polls missing agents, 29 missing lanes, as few as 2 of 6 agents listed | none missing | none missing, p95 52 ms |
+| `tmux_slow` | 3 polls in 45 s, 2 timed out at 15 s | 35 polls, none failed, p95 6.3 s | 85 polls, none failed, p95 0.75 s |
+| `tmux_hang` | 3 polls, 2 timed out; still timing out after the fault was removed | 16 polls, 1 timed out, p95 10 s | 87 polls, none failed, p95 42 ms, slowest 0.75 s |
+| `tmux_flaky` | 1 poll timed out, slowest answer 15 s | none failed, slowest 0.3 s | none failed, slowest 0.1 s |
+| `cpu_hogs` | no agents lost, p95 1.8 s | no agents lost, p95 2.2 s | no agents lost, p95 0.33 s |
+| `starved_band` | no agents lost, p95 2.3 s | no agents lost, p95 1.3 s | no agents lost, p95 0.35 s |
 
-Over the whole run the daemon recovered its tmux socket 203 times before and 30 times after.
+In the final run every poll of every scenario listed all six agents and all seven lanes, and no poll failed.
 
-Two things the table does not show. The tmux backend never lost agents to plain CPU contention in either run; it lost
-them to the failures contention causes, which is what the other scenarios isolate. And `tmux_hang` is not finished:
-a hung `tmux list-windows` still holds a fleet request for its full 10 second deadline before the last known answer
-is served.
+One thing the table does not show: the tmux backend never lost agents to plain CPU contention in any run; it lost
+them to the failures contention causes, which is what the other scenarios isolate.

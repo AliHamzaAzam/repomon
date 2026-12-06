@@ -26,6 +26,19 @@
 - Verify downloads in `install.sh` and `install.ps1` against the published SHA-256 files, which releases now
   attach. Set `REPOMON_REQUIRE_CHECKSUM=1` to fail when a checksum is unavailable.
 - Pin every GitHub Actions step to a commit and give CI read-only repository permissions.
+- Keep the config, database, logs, traces and daemon socket readable by their owner only, including files an
+  older release left looser. The daemon accepts local connections only from the same user, refuses to bind in a
+  directory other users can write to, and no longer falls back to a socket in `/tmp`.
+- Run read-only git commands (diffs, logs, worktree listings) so a repository's own config cannot start programs.
+- Hold every agent call to the windows of the lane it names, refuse a paired device spawning into the controller
+  lane, cap unauthenticated bridge connections and message sizes, and require push tokens to be hex.
+- Serve the full MCP tool catalog only to a bridge started with `REPOMON_MCP_MODE=orchestrator`; anything else
+  gets the worker catalog. A hand-written MCP config that relied on the old default needs that variable set.
+- Desktop: a content security policy with no inline script, remote images that load only on click, links and
+  terminal hyperlinks limited to web addresses with the real destination shown, new windows and stray file drops
+  refused, thumbnails and "open" limited to lanes and attachments, and no web inspector in release builds.
+  Programs in a terminal can write to the clipboard only after a new Settings switch is turned on, and can never
+  read it.
 
 ## Efficiency
 
@@ -33,6 +46,11 @@
   instead of being retried for every session, and can be turned off with `session_naming = false`.
 - Poll less and do less per poll: file watching reports a burst of changes as one bulk event, an event storm from
   the watcher reading its own files is gone, and injected input is verified before it is reported as delivered.
+- Fleet reads answer within 750 ms from the last known state while a slow recompute finishes in the background,
+  so a hung `tmux` call no longer freezes the view for ten seconds.
+- Read only the new bytes of a transcript, skip the project-folder walk for lanes with no session, sleep the
+  streamer until a pane is due, and slow a quiet chat to one tick a second. With one viewer attached and six idle
+  agents, daemon CPU over a minute fell from 760 ms to 470 ms.
 - Answer fleet requests within 750 ms even when a `tmux` call hangs: the daemon serves the last known fleet while
   the slow probe finishes in the background, instead of holding the request for the probe's 10 s deadline.
 - Cut the cost of a working agent and an open view: Claude transcript summaries read only the appended bytes,
