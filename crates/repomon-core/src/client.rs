@@ -59,6 +59,10 @@ struct Inner {
     connected: AtomicBool,
     /// Serializes reconnects so a burst of concurrent calls opens exactly one new socket.
     reconnecting: tokio::sync::Mutex<()>,
+    /// Params of the last `client.identify`, if any. `reconnect` replays it before anything
+    /// else: the daemon keeps a connection's role per connection, and a bridge that came back
+    /// unidentified would otherwise be judged as a plain local client.
+    identify_params: Mutex<Option<Value>>,
     /// Params of the last successful `subscribe` call, if any. `reconnect` replays it on the new
     /// connection - the daemon only forwards events to connections that asked for them.
     subscribe_params: Mutex<Option<Option<Value>>>,
@@ -103,6 +107,7 @@ impl DaemonClient {
             out_tx: Mutex::new(placeholder),
             connected: AtomicBool::new(false),
             reconnecting: tokio::sync::Mutex::new(()),
+            identify_params: Mutex::new(None),
             subscribe_params: Mutex::new(None),
             active_watches: Mutex::new(HashMap::new()),
             active_transcript_watches: Mutex::new(HashMap::new()),
@@ -150,6 +155,13 @@ impl DaemonClient {
         limit: Duration,
     ) -> Result<Value> {
         self.inner.call_within(method, params, limit).await
+    }
+
+    /// Tell the daemon what this connection is (`client.identify`) and return its answer. The
+    /// params are kept and replayed first on every reconnect, so the role outlives the socket.
+    pub async fn identify(&self, params: Value) -> Result<Value> {
+        *self.inner.identify_params.lock().unwrap() = Some(params.clone());
+        self.call("client.identify", Some(params)).await
     }
 
     /// Call a method and deserialize the result.
@@ -364,7 +376,18 @@ impl Inner {
         self.spawn_io(stream);
 
         // Replay subscriptions directly on the new channel: calling self.call while holding the
-        // reconnect lock could recursively reconnect and deadlock.
+        // reconnect lock could recursively reconnect and deadlock. Identification goes first:
+        // the daemon settles it before reading the next frame, so everything after it is judged
+        // by the role it records.
+        let identify = self.identify_params.lock().unwrap().clone();
+        if let Some(params) = identify {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let req = Request::new(id, "client.identify", Some(params));
+            if let Ok(bytes) = serde_json::to_vec(&req) {
+                let out = self.out_tx.lock().unwrap().clone();
+                let _ = out.send(bytes).await;
+            }
+        }
         let recorded = self.subscribe_params.lock().unwrap().clone();
         if let Some(params) = recorded {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -752,6 +775,63 @@ mod tests {
         );
     }
 
+    /// A bridge's role lives on its connection, so a reconnect must identify again, and before
+    /// anything else it replays.
+    #[tokio::test]
+    async fn reconnect_replays_identify_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("d.sock");
+        let mut listener = transport::listen(&Endpoint::from_path(&sock))
+            .await
+            .unwrap();
+        let latest: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        {
+            let latest = latest.clone();
+            tokio::spawn(async move {
+                loop {
+                    let stream = listener.accept().await.unwrap();
+                    latest.lock().unwrap().clear();
+                    let latest = latest.clone();
+                    tokio::spawn(async move {
+                        let (mut rd, mut wr) = tokio::io::split(stream);
+                        while let Ok(Some(frame)) = read_frame(&mut rd).await {
+                            if let Ok(req) = serde_json::from_slice::<Request>(&frame) {
+                                latest.lock().unwrap().push(req.method.clone());
+                                let _ = write_message(&mut wr, &Response::ok(req.id, Value::Null))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        let client = DaemonClient::connect_inner(&sock, None).await.unwrap();
+        client
+            .call("subscribe", Some(serde_json::json!({})))
+            .await
+            .unwrap();
+        client
+            .identify(serde_json::json!({ "identity_token": "t" }))
+            .await
+            .unwrap();
+        client.inner.connected.store(false, Ordering::SeqCst);
+        client.call("ping", None).await.unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..100 {
+            seen = latest.lock().unwrap().clone();
+            if seen.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            seen.first().map(String::as_str),
+            Some("client.identify"),
+            "identify must be the first frame on the new connection, got {seen:?}"
+        );
+        assert!(seen.iter().any(|m| m == "subscribe"), "{seen:?}");
+    }
+
     /// A watch turned off (`on:false`) must NOT be replayed on reconnect.
     #[tokio::test]
     async fn reconnect_does_not_replay_a_stopped_watch() {
@@ -828,6 +908,7 @@ mod tests {
             out_tx: Mutex::new(placeholder),
             connected: AtomicBool::new(false),
             reconnecting: tokio::sync::Mutex::new(()),
+            identify_params: Mutex::new(None),
             subscribe_params: Mutex::new(None),
             active_watches: Mutex::new(HashMap::new()),
             active_transcript_watches: Mutex::new(HashMap::new()),

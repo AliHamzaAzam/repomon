@@ -57,6 +57,21 @@ pub struct ResolvedAgentAddress {
     pub agent_kind: Option<String>,
 }
 
+/// A controller credential resolved from its plaintext token. Daemon-internal: it never goes on
+/// the wire, so it carries no TypeScript binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerCredential {
+    /// The stored hash of the token: a stable key for per-controller state (the action cap)
+    /// that is not itself the secret.
+    pub key: String,
+    pub lane_id: Option<LaneId>,
+    pub window: Option<String>,
+    /// The controller's action cap; `None` takes the daemon's default.
+    pub max_actions: Option<u64>,
+    /// A headless standing run, with no human watching.
+    pub unattended: bool,
+}
+
 /// The durable delivery state of a fleet message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
