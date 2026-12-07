@@ -16,7 +16,30 @@ import { gunzipSync } from "node:zlib";
 
 const desktopRoot = resolve(import.meta.dir, "..");
 const repoRoot = resolve(desktopRoot, "../..");
+// The tmux build cache stays in the repo's own target/ whatever cargo uses: it holds no cargo
+// output, and a shared cargo target dir is shared between worktrees that may pin other tmux builds.
 const cacheDir = resolve(repoRoot, "target", "sidecar-cache");
+
+/** Where cargo writes build output. `CARGO_TARGET_DIR` and `build.target-dir` in any cargo
+ * config (scripts/setup-shared-cargo-target.sh sets the latter) both move it out of
+ * `<repo>/target`, so ask cargo rather than assume. */
+function cargoTargetDir(): string {
+  try {
+    const metadata = Bun.spawnSync(["cargo", "metadata", "--format-version", "1", "--no-deps"], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (metadata.exitCode === 0) {
+      const dir = JSON.parse(metadata.stdout.toString()).target_directory;
+      if (typeof dir === "string" && dir) return dir;
+    }
+  } catch {
+    // cargo missing or unreadable output: fall through to what the environment says.
+  }
+  const fromEnv = process.env.CARGO_TARGET_DIR;
+  return fromEnv ? resolve(repoRoot, fromEnv) : resolve(repoRoot, "target");
+}
 
 const isStrict = Boolean(
   process.env.CI ||
@@ -86,11 +109,12 @@ const build = Bun.spawnSync(
 );
 if (build.exitCode !== 0) throw new Error("desktop sidecar release build failed");
 
+const cargoTarget = cargoTargetDir();
+
 function copySidecar(name: string) {
   const executable = `${name}${windows ? ".exe" : ""}`;
   const source = resolve(
-    repoRoot,
-    "target",
+    cargoTarget,
     targetArgs.length ? target : "",
     "release",
     executable

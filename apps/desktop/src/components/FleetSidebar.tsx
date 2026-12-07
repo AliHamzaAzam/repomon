@@ -47,6 +47,7 @@ import {
   type IconProps,
 } from "./icons";
 import { LaneAgentRosterPopover } from "./LaneAgentRosterPopover";
+import LastKnownMark from "./LastKnownMark";
 
 interface FleetSidebarProps {
   fleet: FleetStore;
@@ -325,6 +326,7 @@ function LaneRow(props: {
                   merged
                 </span>
               </Show>
+              <LastKnownMark lane={props.lane} />
               <span class="flex shrink-0 items-center gap-1">
                 <Show when={sessionCount() > 1}>
                   <span
@@ -416,6 +418,7 @@ function LaneRow(props: {
               merged
             </span>
           </Show>
+          <LastKnownMark lane={props.lane} />
         </div>
         <div class="flex items-center gap-1 shrink-0 font-mono text-[10px] text-muted">
           <Show when={dirty() > 0}>

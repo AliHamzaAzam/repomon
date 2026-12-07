@@ -14,9 +14,14 @@ tmux_server="desktop-e2e-$$"
 driver_pid=""
 daemon_pid=""
 
-desktop_bin="${REPOMON_DESKTOP_BIN:-$repo_root/target/debug/repomon-desktop}"
-cli_bin="${REPOMON_CLI_BIN:-$repo_root/target/debug/repomon}"
-daemon_bin="${REPOMON_DAEMON_BIN:-$repo_root/target/debug/repomond}"
+# Cargo's output may live outside the repo (CARGO_TARGET_DIR, or build.target-dir as set by
+# scripts/setup-shared-cargo-target.sh), so ask cargo where it is.
+cargo_target="$(cd "$repo_root" && cargo metadata --format-version 1 --no-deps 2>/dev/null \
+  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' || true)"
+cargo_target="${cargo_target:-${CARGO_TARGET_DIR:-$repo_root/target}}"
+desktop_bin="${REPOMON_DESKTOP_BIN:-$cargo_target/debug/repomon-desktop}"
+cli_bin="${REPOMON_CLI_BIN:-$cargo_target/debug/repomon}"
+daemon_bin="${REPOMON_DAEMON_BIN:-$cargo_target/debug/repomond}"
 
 cleanup() {
   if [[ -n "$driver_pid" ]]; then kill "$driver_pid" 2>/dev/null || true; fi

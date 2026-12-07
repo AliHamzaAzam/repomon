@@ -40,6 +40,7 @@ import { applyAccent, applyTheme, nextTheme, readTheme, type Theme } from "./the
 import { createExtensionsStore } from "./stores/extensions";
 import { createUsageStore } from "./stores/usage";
 import { createEditorStore } from "./stores/editor";
+import { createDaemonStats } from "./stores/daemonStats";
 import { createFleetStore, type FleetSource } from "./stores/fleet";
 import { provideAttentionQueue } from "./stores/home";
 import { createNotificationStore } from "./stores/notifications";
@@ -149,7 +150,14 @@ function App(props: AppProps) {
   const source = props.connectionSource ?? tauriConnectionSource;
   const fleet = createFleetStore(props.fleetSource);
   const workspace = createWorkspaceStore(fleet);
-  const editor = createEditorStore(fleet);
+  const isEditorActive = () =>
+    workspace.editorWorkspace() || (repomindOpen() && rightPanelTab() === "editor");
+  // The store defers a lane's first directory listing until an Editor is on screen. The full
+  // screen Repomind view covers the rail, so its Editor tab is not visible then.
+  const daemonStats = createDaemonStats({ connection, fetchCurrent: () => source.current() });
+  const editor = createEditorStore(fleet, {
+    visible: () => workspace.editorWorkspace() || (isEditorActive() && !repomindFull()),
+  });
   const actions = createActionsStore(fleet, workspace);
   // Chat panes are not handed the fleet. Provided here, not from Home, so the "next lane that
   // needs you" offer works even when the app opens straight into a lane and Home never mounts.
@@ -336,9 +344,6 @@ function App(props: AppProps) {
       setPanelTabRequest({ id, token: ++panelTabRequestToken });
     }
   };
-
-  const isEditorActive = () =>
-    workspace.editorWorkspace() || (repomindOpen() && rightPanelTab() === "editor");
 
   // Multitasking spans the whole fleet rather than one lane, so it keeps its own view regardless
   // of selection; the home screen only replaces the single-lane view.
@@ -1098,11 +1103,18 @@ function App(props: AppProps) {
           </Show>
           {/* Only what the daemon actually reported: an unreachable daemon has no counts and no
               uptime, and printing zeros beside a sidebar full of lanes contradicts the screen. */}
-          <Show when={connection().daemon}>
+          <Show when={daemonStats.status()}>
             {(daemon) => (
               <>
-                <span>{`${plural(daemon().repos, "repo")} / ${plural(daemon().lanes, "lane")}`}</span>
-                <span>Uptime {formatUptime(daemon().uptime_secs)}</span>
+                {/* Lanes are the listed ones, what the sidebar counts: the daemon's own count is
+                    database rows, long-gone lanes included. Until the fleet has loaded there is
+                    no listed count to show. */}
+                <span>
+                  {fleet.synced()
+                    ? `${plural(daemon().repos, "repo")} / ${plural(fleet.lanes().length, "lane")}`
+                    : plural(daemon().repos, "repo")}
+                </span>
+                <span>Uptime {formatUptime(daemonStats.uptimeSecs())}</span>
               </>
             )}
           </Show>

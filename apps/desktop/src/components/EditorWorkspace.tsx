@@ -193,6 +193,9 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
   const activeFile = () => props.editor.activeFile();
   const expandedDirs = () => props.editor.expandedDirs();
   const dirCache = () => props.editor.dirCache();
+  // The flat tree below only lists loaded folders, so the root's own loading and failure states
+  // need a row of their own or a failed listing leaves the tree blank.
+  const rootListing = () => dirCache().get("");
 
   const [filterQuery, setFilterQuery] = createSignal("");
   const [closeConfirmPath, setCloseConfirmPath] = createSignal<string | null>(null);
@@ -735,6 +738,30 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
                 />
               </div>
             </Show>
+
+            <Switch>
+              <Match when={rootListing()?.status === "error" && rootListing()}>
+                {(entry) => (
+                  <div role="alert" class="flex items-start gap-2 px-1.5 py-1 text-xs text-fault">
+                    <span class="min-w-0 flex-1 break-words">
+                      {(entry() as { status: "error"; error: { friendly: string } }).error.friendly}
+                    </span>
+                    <button
+                      type="button"
+                      class="focus-ring shrink-0 rounded px-1.5 text-[11px] text-muted hover:bg-raised hover:text-foreground"
+                      onClick={() => props.editor.retryDir("")}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+              </Match>
+              <Match when={lane() && rootListing()?.status !== "loaded"}>
+                <p class="px-1.5 py-1 text-xs text-muted" role="status">
+                  Loading files...
+                </p>
+              </Match>
+            </Switch>
 
             <For each={visibleTreeItems()}>
               {(item, idx) => {

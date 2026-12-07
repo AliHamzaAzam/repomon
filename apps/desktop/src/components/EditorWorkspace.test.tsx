@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileEntry, Lane, Repo } from "../bindings";
 import type { FleetStore } from "../stores/fleet";
 import { createEditorStore, EDITOR_STORAGE_KEY } from "../stores/editor";
+import { DaemonRpcError } from "../ipc/rpc";
 import EditorWorkspace from "./EditorWorkspace";
 
 function getView(container: HTMLElement): EditorView {
@@ -748,5 +749,38 @@ describe("EditorWorkspace component", () => {
     fireEvent.click(screen.getByText("small.txt"));
     await waitFor(() => expect(editor.activePath()).toBe("small.txt"));
     expect(screen.queryByText("Large file: read-only")).not.toBeInTheDocument();
+  });
+});
+
+describe("EditorWorkspace root listing states", () => {
+  it("shows a loading row while the root folder is being listed", async () => {
+    daemonCallMock.mockImplementation(() => new Promise(() => {}));
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    expect(await screen.findByText("Loading files...")).toBeInTheDocument();
+  });
+
+  it("shows the daemon's error and a Retry that lists the folder again", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => {
+        if (fail) throw new DaemonRpcError({ code: -32000, message: "This folder is not answering", data: null });
+        return { entries: [entry({ name: "README.md", path: "README.md", is_dir: false })], truncated: false };
+      },
+    });
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This folder is not answering");
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("README.md")).toBeInTheDocument();
+    expect(screen.queryByText("This folder is not answering")).not.toBeInTheDocument();
+    expect(calls.list.filter((c) => c.method === "file.list")).toHaveLength(2);
   });
 });

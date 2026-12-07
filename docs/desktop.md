@@ -8,7 +8,7 @@ fleet at once.
 
 | Topic | Sections |
 |---|---|
-| Setup | [Install](#install), [icons](#the-app-icon) |
+| Setup | [Install](#install), [building from source](#building-from-source), [icons](#the-app-icon) |
 | Controls | [Keyboard](#keyboard-control), [settings](#settings), [boot diagnostics](#when-the-daemon-will-not-start), [busy machines](#when-the-machine-is-busy) |
 | Projects | [Hidden projects](#hiding-projects), [notes](#repo-notes), [`repo.json`](#what-a-repository-says-about-itself) |
 | Orchestration | [Journal](#the-orchestration-journal), [playbooks](#playbooks), [duties](#standing-orchestrations), [approvals](#approval-policy), [Repomind](#repomind) |
@@ -58,6 +58,46 @@ rather than at the start. Settings > General > Replay Onboarding reopens it from
 
 On Windows, one custom title bar contains the app toolbar and native-style minimize, maximize, and close controls. There
 is no second system title bar above it.
+
+## Building from source
+
+From `apps/desktop`, after `bun install --frozen-lockfile`:
+
+```sh
+bun run tauri:build
+```
+
+`bun run tauri:build` is the command that produces a complete app. It builds the daemon and CLI, prepares the
+sidecars in `src-tauri/binaries`, and bundles them through the release config. Plain `bun tauri build` produces an app
+with no `repomond`, `repomon` or `tmux` inside it: the base `tauri.conf.json` declares no bundled binaries, only the
+release config (and the preview config CI uses) list them under `bundle.externalBin`, and nothing runs the sidecar step.
+
+Without `TAURI_SIGNING_PRIVATE_KEY` set, `tauri:build` builds with updater artifacts turned off (it passes
+`--config '{"bundle":{"createUpdaterArtifacts":false}}'` last). The checked-in config carries the preview channel's
+updater public key, and Tauri otherwise writes the app and DMG and then exits 1 with "A public key has been found, but
+no private key". A local build has no use for signed update bundles. With the key set, nothing changes: release CI
+sets it and builds through `tauri-action` with its own `--config`, not through this script.
+
+### Running a second, isolated daemon
+
+`REPOMON_DATA_DIR` gives a daemon its own database, but on its own it does not isolate a second daemon from your real
+one. The runtime directory, which holds the default socket and the tmux sockets, comes from `XDG_RUNTIME_DIR`; when
+that is unset it falls back to `~/Library/Application Support/repomon/run` on macOS and `~/.local/share/repomon/run`
+on Linux, the same place your real daemon uses. Config, including `tmux_session`, comes from `XDG_CONFIG_HOME`. An
+isolated daemon needs all of these:
+
+```sh
+iso=/tmp/repomon-iso          # keep it short: macOS limits a socket path to 104 bytes
+mkdir -p "$iso/run" "$iso/config/repomon" "$iso/data" && chmod 700 "$iso/run"
+printf 'tmux_session = "iso"\n' > "$iso/config/repomon/config.toml"   # not your real session's name
+export XDG_RUNTIME_DIR="$iso/run" XDG_CONFIG_HOME="$iso/config" REPOMON_DATA_DIR="$iso/data"
+export REPOMON_SOCKET="$iso/run/repomon.sock"   # the desktop app connects here
+repomond --socket "$REPOMON_SOCKET" &
+repomon --socket "$REPOMON_SOCKET"              # every CLI call needs --socket too
+```
+
+Run `bun run tauri dev` from the same shell to point the app at it. `scripts/stress/` sets up its isolated daemon
+the same way.
 
 ## The app icon
 

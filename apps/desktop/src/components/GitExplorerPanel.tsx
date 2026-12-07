@@ -10,6 +10,7 @@ import type { EditorStore } from "../stores/editor";
 import type { FleetStore } from "../stores/fleet";
 import type { WorkspaceStore } from "../stores/workspace";
 import { formatRelativeTime } from "./relativeTime";
+import LastKnownMark from "./LastKnownMark";
 import {
   IconArrowDown,
   IconArrowUp,
@@ -409,6 +410,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
                   <IconGitBranch size={10} class="shrink-0 text-muted" />
                   <span class="min-w-0 truncate" title={l.worktree.branch ?? "detached"}>{l.worktree.branch ?? "detached"}</span>
                 </span>
+                <LastKnownMark lane={l} />
                 <Show when={l.state.ahead || l.state.behind}>
                   <span
                     class="inline-flex shrink-0 items-center gap-0.5 text-[10px] leading-none"

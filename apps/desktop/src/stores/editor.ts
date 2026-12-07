@@ -4,6 +4,7 @@ import {
   createSignal,
   onCleanup,
   onMount,
+  untrack,
 } from "solid-js";
 
 import type { FileEntry, FileReadResult, Lane } from "../bindings";
@@ -102,8 +103,14 @@ function writePersistedStorage(data: PersistedEditorStorage) {
   } catch {}
 }
 
-export function createEditorStore(fleet: FleetStore) {
+export interface EditorStoreOptions {
+  /// Whether an Editor surface is on screen. Defaults to always visible.
+  visible?: () => boolean;
+}
+
+export function createEditorStore(fleet: FleetStore, options: EditorStoreOptions = {}) {
   const persisted = readPersistedStorage();
+  const isVisible = options.visible ?? (() => true);
 
   const [treeColumnWidth, setTreeColumnWidthSignal] = createSignal<number>(
     typeof persisted.treeColumnWidth === "number" && persisted.treeColumnWidth >= MIN_TREE_WIDTH_PX
@@ -352,6 +359,12 @@ export function createEditorStore(fleet: FleetStore) {
       return next;
     });
     persistCurrentLane();
+  }
+
+  function retryDir(path: string) {
+    const laneId = currentLaneId();
+    if (laneId == null) return;
+    void loadDir(laneId, path);
   }
 
   function refreshTree() {
@@ -665,6 +678,8 @@ export function createEditorStore(fleet: FleetStore) {
       setActivePathSignal(cached.activePath);
       setExpandedDirs(new Set<string>(cached.expandedDirs));
       setDirCache(new Map(cached.dirCache));
+      // A lane visited while the Editor was hidden still owes its first load.
+      hydrateIfShown();
       return;
     }
 
@@ -695,11 +710,26 @@ export function createEditorStore(fleet: FleetStore) {
     setExpandedDirs(restoredExpanded);
     setDirCache(new Map());
 
-    void loadDir(newLaneId, "");
+    pendingHydration.set(newLaneId, restoredActive);
+    hydrateIfShown();
+  }
+
+  // Lanes whose root listing and restored tab have not been fetched yet, with the tab to read.
+  // Selecting a lane must not touch its drive while no Editor is on screen: a worktree whose
+  // drive stopped answering held the whole daemon connection on that file.list.
+  const pendingHydration = new Map<number, string | null>();
+
+  function hydrateIfShown() {
+    const laneId = activeLaneId;
+    if (laneId == null || !pendingHydration.has(laneId) || !untrack(isVisible)) return;
+    const restoredActive = pendingHydration.get(laneId) ?? null;
+    pendingHydration.delete(laneId);
+
+    void loadDir(laneId, "");
     if (restoredActive) {
       void (async () => {
         try {
-          const result = await daemonCall("file.read", { lane_id: newLaneId, path: restoredActive });
+          const result = await daemonCall("file.read", { lane_id: laneId, path: restoredActive });
           updateOpenFile(restoredActive, (f) => ({
             ...f,
             ...readFileState(result),
@@ -717,6 +747,10 @@ export function createEditorStore(fleet: FleetStore) {
     const lane = selectedLane();
     const newLaneId = lane?.id ?? null;
     switchLane(newLaneId);
+  });
+
+  createRenderEffect(() => {
+    if (isVisible()) hydrateIfShown();
   });
 
   const [finderOpen, setFinderOpen] = createSignal(false);
@@ -974,6 +1008,7 @@ export function createEditorStore(fleet: FleetStore) {
     expandDir,
     collapseDir,
     refreshTree,
+    retryDir,
     revealFile,
     languageOverrides,
     setLanguageOverride,

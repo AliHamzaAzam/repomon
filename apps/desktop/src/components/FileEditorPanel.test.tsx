@@ -184,6 +184,28 @@ describe("FileEditorPanel file tree", () => {
   });
 });
 
+describe("FileEditorPanel file tree failures", () => {
+  it("shows the daemon's error for a folder with a Retry that lists it again", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => {
+        if (fail) throw new DaemonRpcError({ code: -32000, message: "This folder is not answering", data: null });
+        return { entries: [entry({ name: "README.md", path: "README.md", is_dir: false })], truncated: false };
+      },
+    });
+
+    render(() => <FileEditorPanel fleet={fleetWith(lane())} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This folder is not answering");
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("README.md")).toBeInTheDocument();
+    expect(calls.list.filter((c) => c.method === "file.list")).toHaveLength(2);
+  });
+});
+
 describe("FileEditorPanel open/edit/save", () => {
   it("opens a file into a tab with its content, on the click that lazily loads it via file.read", async () => {
     mockRpc({

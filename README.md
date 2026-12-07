@@ -78,7 +78,7 @@ Live agent processes survive app and daemon restarts, not an operating-system re
 
 ## What Repomon reads and sends
 
-Repomon reads the repositories you register, their Git state, and transcript files from the agents it monitors to show status, history and usage. It writes its own SQLite database in its platform data directory (`REPOMON_DATA_DIR` overrides it) and a Repomind home, normally `~/repomind`, when that feature is enabled. Actions you request, such as creating worktrees, saving files or merging a lane, also write to those repositories.
+Repomon reads the repositories you register, their Git state, and transcript files from the agents it monitors to show status, history and usage. It writes its own SQLite database in its platform data directory (`REPOMON_DATA_DIR` overrides it; that alone does not isolate a second daemon, see [Running a second, isolated daemon](docs/desktop.md#running-a-second-isolated-daemon)) and a Repomind home, normally `~/repomind`, when that feature is enabled. Actions you request, such as creating worktrees, saving files or merging a lane, also write to those repositories.
 
 Repomon itself fetches the LiteLLM price list once a day when price refresh is enabled, checks the updater feed and downloads updates you install. Remote access opens the optional bridge you enable; optional push notifications use Apple's APNs service when configured. Plugin installation and other explicit tool actions can make their own network requests. Usage calculation stays local; it is not an upload of your transcripts.
 
@@ -160,7 +160,8 @@ cd apps/desktop && bun install && bun run test   # desktop frontend
 cd apps/desktop && bun tauri dev                 # run the app against your local daemon
 ```
 
-Local preview bundles use `apps/desktop/src-tauri/tauri.preview.conf.json`. See
+Local preview bundles use `apps/desktop/src-tauri/tauri.preview.conf.json`. To build a complete app, run
+`bun run tauri:build` from `apps/desktop`: plain `bun tauri build` bundles no `repomond`, `repomon` or `tmux`. See
 [apps/desktop/README.md](apps/desktop/README.md) for packaging and signing.
 
 ## License
