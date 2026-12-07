@@ -704,6 +704,7 @@ mod tests {
                 prunable: false,
                 last_change_at: None,
                 merged: false,
+                last_known: false,
             },
             agent_sessions: vec![],
             last_activity_at: Utc::now(),

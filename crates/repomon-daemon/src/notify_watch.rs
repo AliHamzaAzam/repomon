@@ -870,6 +870,7 @@ mod legacy_auto_approve_tests {
                 locked: false,
                 prunable: false,
                 merged: false,
+                last_known: false,
                 last_change_at: None,
             },
             agent_sessions: vec![session],
@@ -1213,6 +1214,7 @@ mod status_tests {
             locked: false,
             prunable: false,
             merged: false,
+            last_known: false,
             last_change_at: None,
         };
         vec![Lane {

@@ -273,6 +273,10 @@ pub struct WorktreeState {
     /// and omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merged: bool,
+    /// Set when this state is the last one read rather than a current one: the worktree's drive
+    /// has not answered, or its repo's `git worktree list` failed. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_known: bool,
 }
 
 /// A single commit, summarized for timelines and the Today view.

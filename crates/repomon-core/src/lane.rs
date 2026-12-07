@@ -341,7 +341,12 @@ impl Lanes {
         }
 
         let mut pending = Vec::new();
+        // Repos whose lanes come from an earlier listing because this one failed.
+        let mut not_current = std::collections::HashSet::new();
         for (repo, entries, authoritative) in repo_entries {
+            if !authoritative {
+                not_current.insert(repo.id);
+            }
             let mut keep = Vec::new();
             for entry in entries {
                 if entry.bare {
@@ -514,9 +519,12 @@ impl Lanes {
                     prunable: !waiting,
                     last_change_at: None,
                     merged: false,
+                    last_known: false,
                 },
             };
             state.locked = entry.locked.is_some();
+            // Told to clients, so a lane shown from memory is not read as the lane's state now.
+            state.last_known = waiting || not_current.contains(&repo.id);
             if entry.prunable.is_some() {
                 state.prunable = true;
             }
@@ -1115,6 +1123,19 @@ mod tests {
             Some("main"),
             "the healthy lane is read as usual"
         );
+        assert!(
+            hung.state.last_known,
+            "the lane that has not answered says so"
+        );
+        assert!(
+            !listed
+                .iter()
+                .find(|l| l.worktree.is_main)
+                .unwrap()
+                .state
+                .last_known,
+            "a lane that was just read is current"
+        );
 
         // Later listings do not wait again, and start no second read of the hung worktree.
         let started = Instant::now();
@@ -1248,6 +1269,7 @@ mod tests {
                 prunable: false,
                 last_change_at: None,
                 merged: false,
+                last_known: false,
             },
         };
         {

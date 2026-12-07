@@ -712,6 +712,7 @@ mod tests {
                 prunable: false,
                 last_change_at: None,
                 merged: false,
+                last_known: false,
             },
             agent_sessions: vec![
                 sess(AgentStatus::Running, None),
@@ -767,6 +768,7 @@ mod tests {
                 prunable: false,
                 last_change_at: None,
                 merged: false,
+                last_known: false,
             },
             agent_sessions: sessions,
             last_activity_at: Utc::now(),

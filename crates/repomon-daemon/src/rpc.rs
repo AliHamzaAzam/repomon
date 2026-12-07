@@ -10370,6 +10370,7 @@ mod tests {
             locked: false,
             prunable: false,
             merged: false,
+            last_known: false,
             last_change_at: None,
         };
         let agent_sessions = labels
@@ -10455,6 +10456,7 @@ mod tests {
             locked: false,
             prunable: false,
             merged: false,
+            last_known: false,
             last_change_at: None,
         };
         let agent_sessions = agents
