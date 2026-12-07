@@ -156,7 +156,7 @@ pub(crate) fn wait_with_timeout(
 }
 
 /// Opens the daemon log with the OS text-file handler, creating its directory for a fresh install.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_daemon_log(app: AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
 
@@ -209,9 +209,14 @@ pub fn diagnostics_report(
     out
 }
 
-#[tauri::command]
+/// Off the main thread: it reads a lock and a log file, and neither may hold up the window.
+#[tauri::command(async)]
 pub fn daemon_diagnostics(app: AppHandle, state: State<'_, AppState>) -> String {
-    let snapshot = state.connection.read().unwrap().clone();
+    let snapshot = state
+        .connection
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let log_path: PathBuf = service::log_file();
     diagnostics_report(
         app.package_info().version.to_string().as_str(),

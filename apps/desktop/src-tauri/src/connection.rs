@@ -360,14 +360,26 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
 
 /// Records `snapshot` as the current state and tells the webview when it has something new to
 /// draw. The poll runs every two seconds; most of the time nothing changed.
-pub async fn publish(app: &AppHandle, mut snapshot: ConnectionSnapshot) {
+pub async fn publish<R: tauri::Runtime>(app: &AppHandle<R>, mut snapshot: ConnectionSnapshot) {
     let state = app.state::<AppState>();
     snapshot.epoch = state.client.get().map_or(0, DaemonClient::connection_epoch);
-    // Stored and sent under one lock, so two publishers cannot store in one order and reach the
-    // webview in the other. With no periodic re-send, the last event has to be the true one.
-    let mut current = state.connection.write().unwrap();
-    let changed = !same_for_display(&current, &snapshot);
-    *current = snapshot.clone();
+    // Stored and sent under `PUBLISHING`, so two publishers cannot store in one order and reach
+    // the webview in the other. With no periodic re-send, the last event has to be the true one.
+    //
+    // Never under `state.connection` itself. `emit` runs the Rust listeners before it returns,
+    // on this thread, and one that reads the snapshot would wait on the write lock its own
+    // caller holds. That worker then never returns, the lock is never released, and the next
+    // `connection_status` call parks the main thread for good: the app froze about 30 seconds
+    // after every launch. `PUBLISHING` is private to this function, so nothing a listener or a
+    // command does can reach it.
+    static PUBLISHING: Mutex<()> = Mutex::new(());
+    let _publishing = PUBLISHING.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = {
+        let mut current = state.connection.write().unwrap_or_else(|e| e.into_inner());
+        let changed = !same_for_display(&current, &snapshot);
+        *current = snapshot.clone();
+        changed
+    };
     let emit = should_emit(
         changed,
         &mut LAST_EMIT.lock().unwrap_or_else(|e| e.into_inner()),
@@ -380,6 +392,53 @@ pub async fn publish(app: &AppHandle, mut snapshot: ConnectionSnapshot) {
 
 #[cfg(test)]
 mod tests {
+    /// A Rust listener that reads the connection state while it is being published. `emit` runs
+    /// listeners on the publishing thread, so if `publish` still held the state's write lock the
+    /// listener would wait on it for ever. That froze the app about 30 seconds after launch.
+    #[test]
+    fn a_listener_that_reads_the_connection_does_not_deadlock_publish() {
+        use tauri::{Listener, Manager};
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let app = tauri::test::mock_app();
+            app.manage(crate::state::AppState::new(PathBuf::from("/tmp/none.sock")));
+            let handle = app.handle().clone();
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (listener_app, counted) = (handle.clone(), reads.clone());
+            handle.listen(super::CONNECTION_EVENT, move |_event| {
+                let state = listener_app.state::<crate::state::AppState>();
+                let _phase = state.connection.read().unwrap().phase.clone();
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                // Two states that differ on screen, so both are sent.
+                super::publish(
+                    &handle,
+                    super::ConnectionSnapshot::retrying("/tmp/none.sock", "first"),
+                )
+                .await;
+                super::publish(
+                    &handle,
+                    super::ConnectionSnapshot::retrying("/tmp/none.sock", "second"),
+                )
+                .await;
+            });
+            // A command reading the state afterwards, as `connection_status` does.
+            let state = handle.state::<crate::state::AppState>();
+            let message = state.connection.read().unwrap().message.clone();
+            let _ = done.send((reads.load(std::sync::atomic::Ordering::SeqCst), message));
+        });
+        let (reads, message) = finished
+            .recv_timeout(Duration::from_secs(20))
+            .expect("publish never returned: a listener is waiting on a lock publish holds");
+        assert!(reads >= 1, "the listener ran");
+        assert_eq!(message.as_deref(), Some("second"));
+    }
+
     // The framed-socket test binds a real Unix socket; on Windows the daemon transport is a
     // named pipe and the equivalent end-to-end path is covered by the daemon's own tests.
     #[cfg(unix)]

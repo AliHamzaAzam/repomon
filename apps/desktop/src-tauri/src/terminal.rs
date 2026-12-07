@@ -12,11 +12,11 @@ use repomon_core::protocol::{Notification, RpcError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Listener, Manager, State};
+use tauri::{AppHandle, Listener, State};
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::Instant;
 
-use crate::connection::{CONNECTION_EVENT, ConnectionSnapshot};
+use crate::connection::CONNECTION_EVENT;
 use crate::ipc::{RpcFailure, energy_trace, lagged_event, map_call_error};
 use crate::state::{AppState, TerminalRoutes};
 
@@ -218,11 +218,16 @@ struct ConnectionMark {
 }
 
 impl ConnectionMark {
-    fn of(snapshot: &ConnectionSnapshot) -> Self {
-        Self {
-            connected: snapshot.phase == "connected",
-            uptime_secs: snapshot.daemon.as_ref().map(|daemon| daemon.uptime_secs),
-        }
+    /// The mark carried by a connection event's JSON payload.
+    fn from_payload(payload: &str) -> Option<Self> {
+        let snapshot: serde_json::Value = serde_json::from_str(payload).ok()?;
+        Some(Self {
+            connected: snapshot.get("phase")?.as_str()? == "connected",
+            uptime_secs: snapshot
+                .get("daemon")
+                .and_then(|daemon| daemon.get("uptime_secs"))
+                .and_then(serde_json::Value::as_u64),
+        })
     }
 }
 
@@ -258,13 +263,12 @@ impl ConnectionWatch {
 /// Asks every watched pane to confirm its stream when the connection supervisor reports the
 /// daemon back. Event driven: an undisturbed connection costs one comparison per status poll.
 fn watch_connection(app: &AppHandle, routes: TerminalRoutes) {
-    let handle = app.clone();
     let seen = Mutex::new(ConnectionWatch::default());
-    app.listen(CONNECTION_EVENT, move |_event| {
-        let mark = {
-            let state = handle.state::<AppState>();
-            let snapshot = state.connection.read().unwrap();
-            ConnectionMark::of(&snapshot)
+    app.listen(CONNECTION_EVENT, move |event| {
+        // Read from the event, not from `AppState`: a listener runs inside `emit`, on the
+        // publisher's thread, and must not take a lock the publisher may hold.
+        let Some(mark) = ConnectionMark::from_payload(event.payload()) else {
+            return;
         };
         let disrupted = seen.lock().unwrap().observe(mark);
         if disrupted {

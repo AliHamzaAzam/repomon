@@ -89,9 +89,15 @@ fn open_windows(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-#[tauri::command]
+/// Off the main thread: a command that waits on a lock there stops the whole app, window and
+/// menu bar included, for as long as it waits.
+#[tauri::command(async)]
 fn connection_status(state: tauri::State<'_, AppState>) -> ConnectionSnapshot {
-    state.connection.read().unwrap().clone()
+    state
+        .connection
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 use connection::ConnectionSnapshot;

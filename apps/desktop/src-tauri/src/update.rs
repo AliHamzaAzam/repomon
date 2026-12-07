@@ -86,7 +86,7 @@ fn copy_daemon(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn mark_daemon_update() -> Result<(), String> {
     let marker = marker_path();
     if let Some(parent) = marker.parent() {
@@ -95,7 +95,7 @@ pub fn mark_daemon_update() -> Result<(), String> {
     std::fs::write(marker, b"pending\n").map_err(|error| error.to_string())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn clear_daemon_update() -> Result<(), String> {
     let marker = marker_path();
     match std::fs::remove_file(marker) {

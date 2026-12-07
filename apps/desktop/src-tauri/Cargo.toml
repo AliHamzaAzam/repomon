@@ -43,3 +43,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# The mock runtime: lets a test publish events to real listeners without a window.
+tauri = { version = "~2.9.0", features = ["test"] }
