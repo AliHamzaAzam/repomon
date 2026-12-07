@@ -200,12 +200,32 @@ pub fn diagnostics_report(
     out.push_str(&format!("daemon binary: {daemon_path}\n"));
     out.push_str(&format!("daemon log: {log_path}\n"));
     out.push_str("\n-- daemon log tail --\n");
-    out.push_str(if log_tail.is_empty() {
-        "(the daemon log is empty)"
+    if log_tail.is_empty() {
+        out.push_str("(the daemon log is empty)");
     } else {
-        log_tail
-    });
+        out.push_str(&without_color_codes(log_tail));
+    }
     out.push('\n');
+    out
+}
+
+/// The log as plain text. The daemon colors its log lines, and a pasted report should not
+/// carry the escape sequences (`ESC [ ... letter`).
+fn without_color_codes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for end in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&end) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
     out
 }
 
@@ -251,6 +271,21 @@ mod tests {
         assert!(report.contains("repomond.exe"));
         assert!(report.contains("repomond.out.log"));
         assert!(report.contains("[launch] daemon exited immediately after launch"));
+    }
+
+    #[test]
+    fn diagnostics_drop_color_codes_from_the_log_tail() {
+        let report = diagnostics_report(
+            "0.11.0",
+            "/tmp/repomon.sock",
+            "connected",
+            None,
+            "/usr/local/bin/repomond",
+            "/tmp/repomond.out.log",
+            "\u{1b}[2m2026-12-07T10:00:00Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m folder not answering",
+        );
+        assert!(!report.contains('\u{1b}'), "{report:?}");
+        assert!(report.contains("2026-12-07T10:00:00Z  WARN folder not answering"));
     }
 
     #[test]
