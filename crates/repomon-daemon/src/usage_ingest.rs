@@ -470,13 +470,29 @@ fn read_dir(path: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// A source directory that is absent is genuinely empty. One that exists but cannot be read is a
 /// failure, and is reported rather than being folded into the same empty listing.
 fn list_sources(path: &Path) -> Vec<PathBuf> {
-    match read_dir(path) {
+    match sources_in(path) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "usage source directory unreadable; its transcripts are not being ingested");
             Vec::new()
         }
+    }
+}
+
+/// The entries of a source directory, or why it could not be read. A path that is missing, or
+/// that is a file, holds no transcripts and is not a failure: the walk hands every entry of a
+/// sessions folder here, and Finder leaves a `.DS_Store` in each one it has shown.
+fn sources_in(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    match read_dir(path) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        listed => listed,
     }
 }
 
@@ -1370,6 +1386,38 @@ mod tests {
                 .offset,
             4096
         );
+    }
+
+    /// Finder's `.DS_Store` sits beside the session folders. It is not a source that failed to
+    /// read, so it must not be reported as one every ten minutes.
+    #[test]
+    fn a_file_among_the_source_folders_is_empty_and_not_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let stray = root.path().join(".DS_Store");
+        std::fs::write(&stray, b"\0\0\0\x01Bud1").unwrap();
+        assert_eq!(sources_in(&stray).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(
+            sources_in(&root.path().join("missing")).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(sources_in(root.path()).unwrap(), vec![stray]);
+    }
+
+    /// A real directory that cannot be read is still a failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_read_is_still_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let read = sources_in(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads anything, so there is nothing to report when the tests run as root.
+        if std::fs::read_dir("/root").is_err() {
+            assert!(read.is_err());
+        }
     }
 
     #[test]
