@@ -260,6 +260,14 @@ fn peer_may_connect(peer: u32, own: u32) -> bool {
     peer == own || peer == 0
 }
 
+/// Whether asking who is on the other end failed only because nobody is there any more. A
+/// client that connects just to see whether the daemon is listening, as the desktop app does
+/// while it waits for a start, is gone before the daemon looks. That is not a refusal.
+#[cfg(unix)]
+fn peer_already_left(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotConnected
+}
+
 /// Bring `parked` up to [`PARKED_INSTANCES`]. A creation failure is tolerated here: the caller
 /// decides what an empty set means.
 #[cfg(windows)]
@@ -299,6 +307,10 @@ impl IpcListener {
                     Ok(peer) => tracing::warn!(
                         peer_uid = peer.uid(),
                         "refused a daemon connection from another user"
+                    ),
+                    Err(error) if peer_already_left(&error) => tracing::debug!(
+                        %error,
+                        "a daemon connection closed before its peer was identified"
                     ),
                     Err(error) => tracing::warn!(
                         %error,
@@ -654,6 +666,21 @@ mod tests {
         assert!(!peer_may_connect(1001, 1000));
         assert!(!peer_may_connect(65534, 1000));
         assert!(peer_may_connect(0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_that_left_before_it_was_identified_is_not_a_refusal() {
+        // ENOTCONN, which macOS reports as "Socket is not connected (os error 57)".
+        assert!(peer_already_left(&io::Error::from(
+            io::ErrorKind::NotConnected
+        )));
+        assert!(peer_already_left(&io::Error::from_raw_os_error(
+            libc::ENOTCONN
+        )));
+        assert!(!peer_already_left(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
     }
 
     #[test]
