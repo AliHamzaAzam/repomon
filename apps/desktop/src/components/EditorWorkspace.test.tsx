@@ -783,4 +783,29 @@ describe("EditorWorkspace root listing states", () => {
     expect(screen.queryByText("This folder is not answering")).not.toBeInTheDocument();
     expect(calls.list.filter((c) => c.method === "file.list")).toHaveLength(2);
   });
+
+  it("says so on the row when an opened subfolder cannot be listed, and retries on click", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": (params) => {
+        const path = (params as { path?: string }).path ?? "";
+        if (path === "") {
+          return { entries: [entry({ name: "src", path: "src", is_dir: true })], truncated: false };
+        }
+        if (fail) throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        return { entries: [entry({ name: "main.rs", path: "src/main.rs", is_dir: false })], truncated: false };
+      },
+    });
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    fireEvent.click(await screen.findByText("src"));
+    expect(await screen.findByText("could not open · retry")).toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByText("src"));
+    expect(await screen.findByText("main.rs")).toBeInTheDocument();
+    expect(screen.queryByText("could not open · retry")).not.toBeInTheDocument();
+  });
 });

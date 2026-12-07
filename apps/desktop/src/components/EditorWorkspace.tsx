@@ -770,6 +770,10 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
                 const isExpanded = () => item.isDir && expandedDirs().has(item.path);
                 const Icon = () => getFileIcon(item.path);
                 const isRenaming = () => inlineRename()?.path === item.path;
+                // An open folder whose listing failed or has not arrived shows no children, which
+                // reads as an empty folder unless the row says otherwise.
+                const listing = () => (isExpanded() ? dirCache().get(item.path) : undefined);
+                const listingFailed = () => listing()?.status === "error";
 
                 return (
                   <div class="group relative flex w-full items-center">
@@ -817,7 +821,9 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
                         style={{ "padding-left": `${item.depth * 14 + 6}px` }}
                         onClick={() => {
                           setFocusedTreeIndex(idx());
-                          if (item.isDir) {
+                          if (listingFailed()) {
+                            props.editor.retryDir(item.path);
+                          } else if (item.isDir) {
                             props.editor.toggleDir(item.path);
                           } else {
                             void props.editor.openFile(item.path);
@@ -858,6 +864,17 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
                           </span>
                         </Show>
                         <span class="truncate font-mono text-[11px]">{item.name}</span>
+                        <Show when={listingFailed()}>
+                          <span
+                            class="shrink-0 text-[10px] text-fault"
+                            title={(listing() as { error: { friendly: string } }).error.friendly}
+                          >
+                            could not open · retry
+                          </span>
+                        </Show>
+                        <Show when={listing()?.status === "loading"}>
+                          <span class="shrink-0 text-[10px] text-muted">loading…</span>
+                        </Show>
                       </button>
 
                       <button
