@@ -108,6 +108,15 @@
   (`-32012`), requests for other lanes go ahead meanwhile, and the desktop app shows the error with a Retry in
   the file tree and the Editor in place of an empty pane. A lane shown from memory carries `last_known` on its
   state, and the desktop marks it.
+- The desktop app no longer freezes about 30 seconds after launch. Publishing the connection state could wait on
+  a lock it already held, which then stopped the main thread; a daemon restart triggered it sooner, so the app
+  never reconnected. Not present in 0.10.1.
+- A lane is marked as last known within seconds of its folder not answering, where it used to take about three
+  minutes, and the second request on such a folder is refused at once. On macOS the error also says that the
+  system may be waiting for access to be allowed in a privacy prompt.
+- The Git rail no longer shows the previous lane's branch and history under a lane that failed to load.
+- `daemon.status` reports the number of lanes the fleet lists; it used to count deleted lanes too.
+- Usage ingest no longer logs a warning for each `.DS_Store` it meets.
 - `daemon.shutdown` now ends the process while a drive is not answering. It used to close the socket and then
   wait on the stuck reads until it was killed.
 - The fleet no longer reads as empty for the first 20 seconds or so after a start. Startup jobs that asked for
