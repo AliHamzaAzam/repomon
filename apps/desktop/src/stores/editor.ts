@@ -361,6 +361,12 @@ export function createEditorStore(fleet: FleetStore, options: EditorStoreOptions
     persistCurrentLane();
   }
 
+  function retryDir(path: string) {
+    const laneId = currentLaneId();
+    if (laneId == null) return;
+    void loadDir(laneId, path);
+  }
+
   function refreshTree() {
     const laneId = currentLaneId();
     if (laneId == null) return;
@@ -1002,6 +1008,7 @@ export function createEditorStore(fleet: FleetStore, options: EditorStoreOptions
     expandDir,
     collapseDir,
     refreshTree,
+    retryDir,
     revealFile,
     languageOverrides,
     setLanguageOverride,

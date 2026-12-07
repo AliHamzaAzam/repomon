@@ -135,3 +135,36 @@ describe("EditorStore defers a lane's first load while no Editor is shown", () =
     });
   });
 });
+
+describe("EditorStore file.list failures", () => {
+  it("records the daemon's error message for the folder and retryDir lists it again", async () => {
+    const { DaemonRpcError } = await import("../ipc/rpc");
+    let fail = true;
+    rpcMock.mockImplementation((method: string) => {
+      if (method === "file.list") {
+        if (fail) {
+          return Promise.reject(
+            new DaemonRpcError({ code: -32000, message: "This folder is not answering", data: null }),
+          );
+        }
+        return Promise.resolve({ entries: [], truncated: false });
+      }
+      return Promise.resolve({});
+    });
+    await createRoot(async (dispose) => {
+      const [laneId] = createSignal<number | null>(1);
+      const editor = createEditorStore(fleetStub(laneId));
+      await flush();
+      const root = editor.dirCache().get("");
+      expect(root?.status).toBe("error");
+      expect(root && root.status === "error" ? root.error.friendly : "").toBe("This folder is not answering");
+
+      fail = false;
+      editor.retryDir("");
+      await flush();
+      expect(editor.dirCache().get("")?.status).toBe("loaded");
+      expect(listCalls()).toHaveLength(2);
+      dispose();
+    });
+  });
+});

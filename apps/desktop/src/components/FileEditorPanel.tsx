@@ -98,6 +98,7 @@ function TreeLevel(props: {
   activePath: () => string | null;
   onToggleDir: (path: string) => void;
   onOpenFile: (path: string) => void;
+  onRetry: (path: string) => void;
 }) {
   const state = createMemo(() => props.dirCache().get(props.dirPath));
 
@@ -109,9 +110,22 @@ function TreeLevel(props: {
             <TreeSkeleton depth={props.depth} />
           </Match>
           <Match when={s().status === "error"}>
-            <p class="px-1.5 py-1 text-[10px] text-fault" style={{ "padding-left": `${props.depth * 12 + 8}px` }}>
-              {(s() as { status: "error"; error: TranslatedError }).error.friendly}
-            </p>
+            <div
+              role="alert"
+              class="flex items-start gap-1.5 px-1.5 py-1 text-[10px] text-fault"
+              style={{ "padding-left": `${props.depth * 12 + 8}px` }}
+            >
+              <span class="min-w-0 flex-1 break-words">
+                {(s() as { status: "error"; error: TranslatedError }).error.friendly}
+              </span>
+              <button
+                type="button"
+                class="focus-ring shrink-0 rounded px-1 text-muted hover:bg-raised hover:text-foreground"
+                onClick={() => props.onRetry(props.dirPath)}
+              >
+                Retry
+              </button>
+            </div>
           </Match>
           <Match when={s().status === "loaded"}>
             {(() => {
@@ -143,6 +157,7 @@ function TreeLevel(props: {
                             activePath={props.activePath}
                             onToggleDir={props.onToggleDir}
                             onOpenFile={props.onOpenFile}
+                            onRetry={props.onRetry}
                           />
                         </Show>
                       </>
@@ -400,6 +415,7 @@ export default function FileEditorPanel(props: FileEditorPanelProps) {
                   expanded={expandedDirs}
                   activePath={activePath}
                   onToggleDir={(path) => editor()?.toggleDir(path)}
+                  onRetry={(path) => editor()?.retryDir(path)}
                   onOpenFile={(path) => {
                     setPanelTreeExpanded(false);
                     void editor()?.openFile(path);
