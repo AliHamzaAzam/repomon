@@ -13,7 +13,6 @@ import FleetSidebar, {
   repoDisplayName,
 } from "./FleetSidebar";
 import { reorderAround } from "./ordering";
-import type { LaneState } from "../ipc/laneState";
 
 vi.mock("../ipc/rpc", () => ({
   daemonCall: vi.fn().mockResolvedValue({ plugins: [] }),
@@ -336,7 +335,7 @@ describe("fleet sidebar hiding", () => {
     const alpha = repo(1, "alpha");
     const hung = lane(10, alpha, [session({ worktree_id: 10 })]);
     hung.worktree = { ...hung.worktree, is_main: false, name: "feat-x", branch: "feat/x" };
-    hung.state = { ...hung.state, last_known: true } as LaneState;
+    hung.state = { ...hung.state, last_known: true };
     const fine = lane(11, alpha, [session({ worktree_id: 11 })]);
     const { fleet, actions } = stubs([alpha], [hung, fine]);
     render(() => <FleetSidebar fleet={fleet} actions={actions} />);
@@ -350,7 +349,7 @@ describe("fleet sidebar hiding", () => {
     const alpha = repo(1, "alpha");
     const hung = lane(10, alpha);
     hung.worktree = { ...hung.worktree, is_main: false, name: "feat-x", branch: "feat/x" };
-    hung.state = { ...hung.state, last_known: true } as LaneState;
+    hung.state = { ...hung.state, last_known: true };
     localStorage.setItem("repomon:collapsed-lanes", JSON.stringify([10]));
     const { fleet, actions } = stubs([alpha], [hung]);
     render(() => <FleetSidebar fleet={fleet} actions={actions} />);
