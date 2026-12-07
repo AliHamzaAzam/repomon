@@ -387,6 +387,10 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
     const id = lane()?.id ?? null;
     if (id === lastLaneId) return;
     lastLaneId = id;
+    // What is on screen belongs to the lane just left. Until this lane's own load answers, and
+    // above all if it fails, none of it may stay under this lane's name.
+    setBranchData(null);
+    setHistory([]);
     setDiffOpen(false);
     setDiffFocusPath(null);
     closeCommit();

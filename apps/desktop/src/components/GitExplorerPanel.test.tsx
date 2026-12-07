@@ -345,6 +345,33 @@ describe("GitExplorerPanel", () => {
     await waitFor(() => expect(screen.queryByText("Couldn't load git status")).not.toBeInTheDocument());
   });
 
+  it("shows nothing from the lane just left when the next lane's load fails", async () => {
+    responses.diff = {
+      base: "main",
+      merge_base: "abc0000",
+      commits: "abc1234 only on the first lane",
+      committed_stat: "",
+      uncommitted_stat: "",
+      untracked: 0,
+    };
+    responses.history = [];
+    const [current, setCurrent] = createSignal<Lane>(lane({ id: 7 }));
+    const fleet = { selectedLane: current } as unknown as FleetStore;
+    render(() => <GitExplorerPanel fleet={fleet} />);
+    expect(await screen.findByText("only on the first lane")).toBeInTheDocument();
+
+    responses.diffError = "This folder is not answering";
+    setCurrent(
+      lane({
+        id: 8,
+        worktree: { id: 4, repo_id: 2, path: "/code/repomon-wt/hung", branch: "hung", head: "def", is_main: false, name: "hung" },
+      }),
+    );
+
+    expect(await screen.findByText("Couldn't load git status")).toBeInTheDocument();
+    expect(screen.queryByText("only on the first lane")).not.toBeInTheDocument();
+  });
+
   it("refetches when the selected lane changes, in place", async () => {
     responses.diff = { base: "main", merge_base: "abc0000", commits: "", committed_stat: "", uncommitted_stat: "", untracked: 0 };
     responses.history = [];
