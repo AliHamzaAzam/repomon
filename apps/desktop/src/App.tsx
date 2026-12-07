@@ -149,7 +149,13 @@ function App(props: AppProps) {
   const source = props.connectionSource ?? tauriConnectionSource;
   const fleet = createFleetStore(props.fleetSource);
   const workspace = createWorkspaceStore(fleet);
-  const editor = createEditorStore(fleet);
+  const isEditorActive = () =>
+    workspace.editorWorkspace() || (repomindOpen() && rightPanelTab() === "editor");
+  // The store defers a lane's first directory listing until an Editor is on screen. The full
+  // screen Repomind view covers the rail, so its Editor tab is not visible then.
+  const editor = createEditorStore(fleet, {
+    visible: () => workspace.editorWorkspace() || (isEditorActive() && !repomindFull()),
+  });
   const actions = createActionsStore(fleet, workspace);
   // Chat panes are not handed the fleet. Provided here, not from Home, so the "next lane that
   // needs you" offer works even when the app opens straight into a lane and Home never mounts.
@@ -336,9 +342,6 @@ function App(props: AppProps) {
       setPanelTabRequest({ id, token: ++panelTabRequestToken });
     }
   };
-
-  const isEditorActive = () =>
-    workspace.editorWorkspace() || (repomindOpen() && rightPanelTab() === "editor");
 
   // Multitasking spans the whole fleet rather than one lane, so it keeps its own view regardless
   // of selection; the home screen only replaces the single-lane view.
