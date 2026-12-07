@@ -370,6 +370,9 @@ describe("GitExplorerPanel", () => {
 
     expect(await screen.findByText("Couldn't load git status")).toBeInTheDocument();
     expect(screen.queryByText("only on the first lane")).not.toBeInTheDocument();
+    // Nothing was read, so "no commits yet" would be a guess.
+    expect(screen.getByText("History unavailable.")).toBeInTheDocument();
+    expect(screen.queryByText("No commits recorded for this lane yet.")).not.toBeInTheDocument();
   });
 
   it("refetches when the selected lane changes, in place", async () => {

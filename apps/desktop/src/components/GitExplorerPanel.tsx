@@ -725,7 +725,7 @@ export default function GitExplorerPanel(props: GitExplorerPanelProps) {
             <section>
               <p class="section-label mb-2">History</p>
               <Show when={!loading() || history().length > 0} fallback={<RowSkeleton rows={6} />}>
-                <Show when={history().length > 0} fallback={<p class="text-xs text-muted">No commits recorded for this lane yet.</p>}>
+                <Show when={history().length > 0} fallback={<p class="text-xs text-muted">{error() ? "History unavailable." : "No commits recorded for this lane yet."}</p>}>
                   <ul class="space-y-0.5">
                     <For each={history()}>
                       {(commit) => (
