@@ -1,0 +1,208 @@
+//! Keeps a request that reads one worktree's files from holding up anything else.
+//!
+//! A worktree can sit on a drive that has stopped answering. A read of it neither fails nor
+//! returns, so the request never completes. Left alone, that request stayed at the head of its
+//! connection's ordered chain for good, and every later request on the connection queued behind
+//! it: selecting one lane in the desktop app was enough to take git status, new terminals and
+//! approvals away from every other lane.
+//!
+//! Three things here stop that. These requests are ordered per worktree rather than with the
+//! fleet ([`scope`]). A folder already known not to answer is refused at once, before any thread
+//! is spent on it. And a request that does start is given a deadline: past it the caller gets an
+//! explicit error, while the read itself is left to finish, with at most
+//! [`MAX_PARKED_PER_FOLDER`] of them parked on one folder at a time.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use repomon_core::protocol::RpcError;
+use serde_json::Value;
+
+use crate::{ConnSession, Ctx};
+
+/// The folder the request needs is not answering reads. Clients show this instead of a blank
+/// pane; nothing is wrong with the lane's record.
+pub const FOLDER_UNAVAILABLE: i64 = -32012;
+
+/// How long a file or git request may run before its caller is told the folder is not
+/// answering. Below the 15 s after which clients give up on their own, so they hear the reason.
+const DEADLINE: Duration = Duration::from_secs(12);
+
+/// Requests left running on one folder after their callers were answered. A slow search and a
+/// slow diff may overlap; a hung drive must not collect a thread per click.
+const MAX_PARKED_PER_FOLDER: usize = 2;
+
+/// Requests that read or write files under one worktree (or run git in it), and touch nothing a
+/// fleet or store request could observe. Their order matters only against each other.
+const TREE_METHODS: [&str; 14] = [
+    "file.list",
+    "file.read",
+    "file.read_raw",
+    "file.diff_base",
+    "file.write",
+    "file.index",
+    "file.create",
+    "file.rename",
+    "file.delete",
+    "file.search",
+    "lane.diff",
+    "commit.show",
+    "commit.recent",
+    "fs.browse",
+];
+
+/// Requests that start a process in the lane's folder. They stay ordered with the fleet, but a
+/// shell or agent started in a folder that does not answer never draws a prompt, so they are
+/// refused with the reason instead.
+const STARTS_IN_FOLDER: [&str; 2] = ["terminal.open", "agent.spawn"];
+
+fn lane_of(params: &Option<Value>) -> Option<i64> {
+    params.as_ref()?.get("lane_id")?.as_i64()
+}
+
+fn repo_of(params: &Option<Value>) -> Option<i64> {
+    params.as_ref()?.get("repo_id")?.as_i64()
+}
+
+/// The ordering scope of a worktree request: the lane or repo it names, or the method itself
+/// when it names neither. `None` for every other request.
+pub fn scope(method: &str, params: &Option<Value>) -> Option<String> {
+    if !TREE_METHODS.contains(&method) {
+        return None;
+    }
+    Some(match (lane_of(params), repo_of(params)) {
+        (Some(lane), _) => format!("lane-{lane}"),
+        (None, Some(repo)) => format!("repo-{repo}"),
+        (None, None) => method.to_string(),
+    })
+}
+
+type Parked = Mutex<HashMap<PathBuf, Vec<tokio::task::JoinHandle<()>>>>;
+
+fn parked() -> &'static Parked {
+    static PARKED: OnceLock<Parked> = OnceLock::new();
+    PARKED.get_or_init(Default::default)
+}
+
+/// How many earlier requests are still running on `folder`, forgetting the ones that ended.
+fn still_parked(folder: &Path) -> usize {
+    let mut parked = parked().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(handles) = parked.get_mut(folder) else {
+        return 0;
+    };
+    handles.retain(|handle| !handle.is_finished());
+    let running = handles.len();
+    if running == 0 {
+        parked.remove(folder);
+    }
+    running
+}
+
+fn unavailable(folder: &Path) -> RpcError {
+    RpcError::new(
+        FOLDER_UNAVAILABLE,
+        format!(
+            "{} is not answering. The drive it is on may be disconnected or asleep.",
+            folder.display()
+        ),
+    )
+}
+
+/// The folder a request works in, from the store alone: nothing here may touch the folder.
+async fn folder_of(ctx: &Ctx, params: &Option<Value>) -> Option<PathBuf> {
+    if let Some(lane) = lane_of(params) {
+        return ctx.lanes.focus(lane).await.ok();
+    }
+    if let Some(repo) = repo_of(params) {
+        return ctx.store.get_repo(repo).await.ok().map(|repo| repo.path);
+    }
+    // `fs.browse` names a directory outright.
+    let path = params.as_ref()?.get("path")?.as_str()?;
+    Some(PathBuf::from(path))
+}
+
+/// [`crate::rpc::dispatch`], with worktree requests bounded as the module describes. Every other
+/// request passes straight through.
+pub async fn dispatch(
+    ctx: &Arc<Ctx>,
+    sess: &Arc<ConnSession>,
+    method: &str,
+    params: Option<Value>,
+) -> Result<Value, RpcError> {
+    let tree = TREE_METHODS.contains(&method);
+    if !tree && !STARTS_IN_FOLDER.contains(&method) {
+        return crate::rpc::dispatch(ctx, sess, method, params).await;
+    }
+    let folder = folder_of(ctx, &params).await;
+    if let Some(folder) = &folder {
+        let probe = folder.clone();
+        let answers =
+            tokio::task::spawn_blocking(move || repomon_core::fs_health::responsive(&probe))
+                .await
+                .unwrap_or(true);
+        if !answers || still_parked(folder) >= MAX_PARKED_PER_FOLDER {
+            return Err(unavailable(folder));
+        }
+    }
+    if !tree {
+        return crate::rpc::dispatch(ctx, sess, method, params).await;
+    }
+
+    // Run where a deadline can leave it: dropping the request would not stop a read that is
+    // stuck in the kernel, only lose track of it.
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    let task = {
+        let ctx = ctx.clone();
+        let sess = sess.clone();
+        let method = method.to_string();
+        tokio::spawn(async move {
+            let _ = answer.send(crate::rpc::dispatch(&ctx, &sess, &method, params).await);
+        })
+    };
+    match tokio::time::timeout(DEADLINE, answered).await {
+        Ok(Ok(result)) => result,
+        // The handler panicked; the task is gone and holds nothing.
+        Ok(Err(_)) => Err(RpcError::internal(format!("{method} failed"))),
+        Err(_) => {
+            let folder = folder.unwrap_or_else(|| PathBuf::from(method));
+            tracing::warn!(
+                method,
+                folder = %folder.display(),
+                "a file request did not finish in time; its caller was told the folder is not answering"
+            );
+            parked()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(folder.clone())
+                .or_default()
+                .push(task);
+            Err(unavailable(&folder))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn worktree_requests_are_scoped_to_what_they_name() {
+        assert_eq!(
+            scope("file.list", &Some(json!({ "lane_id": 7 }))).as_deref(),
+            Some("lane-7")
+        );
+        assert_eq!(
+            scope("commit.recent", &Some(json!({ "repo_id": 3 }))).as_deref(),
+            Some("repo-3")
+        );
+        assert_eq!(scope("fs.browse", &None).as_deref(), Some("fs.browse"));
+        // Fleet and store requests keep the fleet chain, and so do the two that only start a
+        // process in the folder.
+        for method in ["lane.create", "config.set", "terminal.open", "agent.spawn"] {
+            assert_eq!(scope(method, &Some(json!({ "lane_id": 7 }))), None);
+        }
+    }
+}

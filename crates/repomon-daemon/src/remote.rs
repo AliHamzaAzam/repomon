@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::http;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
-use crate::{Ctx, rpc};
+use crate::Ctx;
 
 /// Bounds concurrent accepted connections, including handshakes awaiting authentication.
 const MAX_REMOTE_CONNS: usize = 64;
@@ -301,7 +301,7 @@ async fn handle_conn(
                     if req.method == "subscribe" {
                         forwarding = true;
                     }
-                    match rpc::dispatch(&ctx, &sess, &req.method, req.params).await {
+                    match crate::disk_guard::dispatch(&ctx, &sess, &req.method, req.params).await {
                         Ok(value) => Response::ok(id, value),
                         Err(err) => Response::err(id, err),
                     }

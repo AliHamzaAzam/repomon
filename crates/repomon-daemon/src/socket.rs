@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
-use crate::{Ctx, rpc};
+use crate::Ctx;
 
 /// Bounds silent-reader lifetime so abandoned connections cannot accumulate tasks.
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -348,7 +348,8 @@ async fn handle_conn(ctx: Arc<Ctx>, stream: IpcStream) {
                     }
                 })
             };
-            let resp = match rpc::dispatch(&ctx, &sess, &req.method, req.params).await {
+            let resp = match crate::disk_guard::dispatch(&ctx, &sess, &req.method, req.params).await
+            {
                 Ok(value) => Response::ok(req.id, value),
                 Err(err) => Response::err(req.id, err),
             };
@@ -388,6 +389,9 @@ enum OrderKey {
     /// order the client made them, and `agent.fit` arbitrates on those claims, so it shares the
     /// key rather than being scoped to the window it resizes.
     Session,
+    /// Reading or writing one worktree's files. Ordered against the same worktree only, so a
+    /// folder that never answers holds up nothing else; see [`crate::disk_guard`].
+    Tree(String),
     /// Everything else ordered: fleet and store mutations, and the reads that must see them.
     /// Kept as one chain rather than split per method, because a create and the call that acts on
     /// what it created are routinely different methods.
@@ -422,6 +426,9 @@ const SESSION_SCOPED: [&str; 4] = ["viewport.set", "subscribe", "watcher.park", 
 fn ordering_key(method: &str, params: &Option<serde_json::Value>) -> OrderKey {
     if SESSION_SCOPED.contains(&method) {
         return OrderKey::Session;
+    }
+    if let Some(scope) = crate::disk_guard::scope(method, params) {
+        return OrderKey::Tree(scope);
     }
     if !PANE_SCOPED.contains(&method) {
         return OrderKey::Fleet;
@@ -614,6 +621,17 @@ mod tests {
         );
         // A mail send and a lane read share nothing with any pane.
         assert_eq!(ordering_key("message.send", &None), OrderKey::Fleet);
+        // A worktree's file requests queue behind each other and nothing else.
+        let lane = Some(serde_json::json!({ "lane_id": 7 }));
+        assert_eq!(
+            ordering_key("file.list", &lane),
+            OrderKey::Tree("lane-7".into())
+        );
+        assert_eq!(
+            ordering_key("file.write", &lane),
+            OrderKey::Tree("lane-7".into())
+        );
+        assert_eq!(ordering_key("terminal.open", &lane), OrderKey::Fleet);
         assert_ne!(
             ordering_key("message.send", &None),
             ordering_key("agent.send_input", &win("lane-7"))

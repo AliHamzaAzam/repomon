@@ -8,6 +8,7 @@ pub mod bytes_stream;
 pub mod chat_open_trace;
 pub mod command_catalog;
 pub mod conn;
+pub mod disk_guard;
 pub mod ext;
 pub mod files;
 pub mod inject;
