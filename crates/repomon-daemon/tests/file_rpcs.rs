@@ -1322,6 +1322,26 @@ async fn a_read_that_never_returns_blocks_only_its_own_worktree() {
         "{stuck:?}"
     );
 
+    // The fleet says so straight away, not when the lane's cached state next expires: the lane
+    // is marked as shown from memory, and the healthy one is not.
+    let lanes = call(&mut h.stream, 15, "lane.list", None)
+        .await
+        .result
+        .unwrap();
+    let last_known = |id: i64| {
+        lanes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["id"].as_i64() == Some(id))
+            .map(|lane| lane["state"]["last_known"].as_bool().unwrap_or(false))
+    };
+    assert_eq!(last_known(h.lane_id), Some(true), "the lane that timed out");
+    assert_eq!(last_known(healthy), Some(false), "a lane that answers");
+    // That listing probed the folder and found it answering, which is trusted for a few
+    // seconds. Let that lapse, so the next step is judged on a fresh probe.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
     // A folder already known not to answer is refused at once and costs no further thread.
     std::fs::remove_file(h.root.join(".git")).unwrap();
     fifo(&h.root.join(".git"));

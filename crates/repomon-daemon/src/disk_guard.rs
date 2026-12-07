@@ -103,6 +103,24 @@ fn still_parked(folder: &Path) -> usize {
     running
 }
 
+/// Whether a request on `folder` is still waiting for it to answer.
+pub fn not_answering(folder: &Path) -> bool {
+    still_parked(folder) > 0
+}
+
+/// A lane's folder has just been found not to answer. The fleet is told now: its next read marks
+/// the lane as shown from memory, where the lane's own cached state would not have been looked at
+/// again for minutes.
+async fn fleet_should_know(ctx: &Ctx, lane: Option<i64>) {
+    ctx.invalidate_overlay().await;
+    if let Some(lane_id) = lane {
+        ctx.broadcast(
+            "event.lane.changed",
+            serde_json::json!({ "lane_id": lane_id }),
+        );
+    }
+}
+
 fn unavailable(folder: &Path) -> RpcError {
     RpcError::new(
         FOLDER_UNAVAILABLE,
@@ -153,6 +171,7 @@ pub async fn dispatch(
     if !tree && !STARTS_IN_FOLDER.contains(&method) {
         return crate::rpc::dispatch(ctx, sess, method, params).await;
     }
+    let lane = lane_of(&params);
     let folder = folder_of(ctx, &params).await;
     if let Some(folder) = &folder {
         let probe = folder.clone();
@@ -161,6 +180,9 @@ pub async fn dispatch(
                 .await
                 .unwrap_or(true);
         if !answers || still_parked(folder) >= MAX_PARKED_PER_FOLDER {
+            if !answers {
+                fleet_should_know(ctx, lane).await;
+            }
             return Err(unavailable(folder));
         }
     }
@@ -184,6 +206,7 @@ pub async fn dispatch(
                     folder = %folder.display(),
                     "a file change did not finish in time; its caller was told the folder is not answering"
                 );
+                fleet_should_know(ctx, lane).await;
                 Err(unavailable(&folder))
             }
         };
@@ -217,6 +240,7 @@ pub async fn dispatch(
                 .entry(folder.clone())
                 .or_default()
                 .push(task);
+            fleet_should_know(ctx, lane).await;
             Err(unavailable(&folder))
         }
     }

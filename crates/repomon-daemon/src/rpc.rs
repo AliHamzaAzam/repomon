@@ -6259,12 +6259,27 @@ pub(crate) async fn lanes_with_agents_fresh(ctx: &Ctx) -> Result<Vec<Lane>, RpcE
     }
     let generation = ctx.overlay_cache.lock().await.generation();
     let mut lanes = ctx.lanes.list().await.map_err(internal)?;
+    mark_folders_not_answering(&mut lanes);
     overlay_agents(ctx, &mut lanes).await;
     ctx.overlay_cache
         .lock()
         .await
         .publish(generation, lanes.clone());
     Ok(lanes)
+}
+
+/// Mark the lanes whose folder is known, right now, not to answer: a health probe of it is
+/// stuck, or a file request on it is still waiting. The listing itself only finds out when it
+/// next walks the worktree, and a worktree with cached state is not walked again for minutes, so
+/// without this a lane kept reading as current while every file request on it was refused.
+fn mark_folders_not_answering(lanes: &mut [Lane]) {
+    let stuck = repomon_core::fs_health::unresponsive();
+    for lane in lanes {
+        let folder = &lane.worktree.path;
+        if stuck.contains(folder) || crate::disk_guard::not_answering(folder) {
+            lane.state.last_known = true;
+        }
+    }
 }
 
 /// How long a fleet recompute waits for the first transcript scan after a start before it
