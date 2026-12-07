@@ -328,6 +328,9 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
 
     tokio::spawn(repomon_daemon::reap::reap_watcher(ctx.clone()));
 
+    // Find a lane folder that stopped answering even when nobody opens a file in it.
+    tokio::spawn(repomon_daemon::disk_guard::folder_watch(ctx.clone()));
+
     // Index commit history in the background (timeline / sessions / search).
     {
         let indexer = repomon_core::Indexer::new(ctx.store.clone(), ctx.registry.clone());
