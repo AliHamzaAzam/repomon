@@ -1322,6 +1322,28 @@ async fn a_read_that_never_returns_blocks_only_its_own_worktree() {
         "{stuck:?}"
     );
 
+    // One timeout is enough: the next request on that folder is refused at once, not after a
+    // deadline of its own.
+    let asked = std::time::Instant::now();
+    send(
+        &mut h.stream,
+        14,
+        "file.read",
+        Some(json!({ "lane_id": h.lane_id, "path": "stuck.txt" })),
+    )
+    .await;
+    let again = answer_to(&mut h.stream, 14, Duration::from_secs(14)).await;
+    assert_eq!(
+        again.error.as_ref().map(|e| e.code),
+        Some(repomon_daemon::disk_guard::FOLDER_UNAVAILABLE),
+        "{again:?}"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "the second request waited {:?}",
+        asked.elapsed()
+    );
+
     // The fleet says so straight away, not when the lane's cached state next expires: the lane
     // is marked as shown from memory, and the healthy one is not.
     let lanes = call(&mut h.stream, 15, "lane.list", None)

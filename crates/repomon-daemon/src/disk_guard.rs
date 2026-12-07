@@ -30,9 +30,14 @@ pub const FOLDER_UNAVAILABLE: i64 = -32012;
 /// answering. Below the 15 s after which clients give up on their own, so they hear the reason.
 const DEADLINE: Duration = Duration::from_secs(12);
 
-/// Requests left running on one folder after their callers were answered. A slow search and a
-/// slow diff may overlap; a hung drive must not collect a thread per click.
-const MAX_PARKED_PER_FOLDER: usize = 2;
+/// Requests left running on one folder after their callers were answered. One: a request that
+/// outlived its deadline is the evidence that the folder is not answering, and the next is
+/// refused at once instead of waiting out a deadline of its own (two used to be allowed, so a
+/// second click cost another 12 seconds). The refusals stop when that request ends, which is
+/// when the folder answers again, so recovery is as prompt as before. The cost is that a request
+/// which is merely slow, past the deadline on a healthy folder, holds off the lane's other file
+/// requests until it finishes.
+const MAX_PARKED_PER_FOLDER: usize = 1;
 
 /// Requests that read or write files under one worktree (or run git in it), and touch nothing a
 /// fleet or store request could observe. Their order matters only against each other.
