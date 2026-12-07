@@ -331,6 +331,9 @@ pub struct Ctx {
     /// tick if the scan task panics or its join fails - so a parse panic in one lane can't empty
     /// every lane's sessions. See `rpc::reuse_per_path_on_failure`.
     pub last_good_sessions: Mutex<HashMap<PathBuf, Vec<repomon_core::agent::TranscriptSummary>>>,
+    /// The first transcript scan after a start, while it runs. See `rpc::first_scan_within`.
+    pub(crate) first_session_scan:
+        Mutex<rpc::FirstScan<Vec<Vec<repomon_core::agent::TranscriptSummary>>>>,
     /// What the overlay surfaced per lane on the previous tick, so a session that vanishes this
     /// tick is logged with an attributed reason (idle-drop diagnostic). See
     /// `rpc::diagnose_vanished_sessions`.
@@ -517,6 +520,7 @@ impl Ctx {
             session_loss_confirm: Mutex::new(0),
             saw_managed_windows: Mutex::new(false),
             last_good_sessions: Mutex::new(HashMap::new()),
+            first_session_scan: Mutex::new(None),
             last_overlay_sessions: Mutex::new(HashMap::new()),
             orchestrator: Mutex::new(None),
             orchestrator_input_seen: Mutex::new(None),

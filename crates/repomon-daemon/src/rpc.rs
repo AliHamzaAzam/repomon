@@ -6253,6 +6253,83 @@ pub(crate) async fn lanes_with_agents_fresh(ctx: &Ctx) -> Result<Vec<Lane>, RpcE
     Ok(lanes)
 }
 
+/// How long a fleet recompute waits for the first transcript scan after a start before it
+/// answers without the sessions.
+const FIRST_SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The first transcript scan: the paths it covers and the task running it.
+pub(crate) type FirstScan<T> = Option<(Vec<std::path::PathBuf>, tokio::task::JoinHandle<T>)>;
+
+/// Wait up to `wait` for the first scan, starting it if no earlier call has. A scan that is not
+/// done stays in `slot` for the next call to wait on, so only one ever runs; one that is done
+/// leaves the slot and is returned with the paths it covered.
+async fn first_scan_within<T>(
+    slot: &mut FirstScan<T>,
+    wait: std::time::Duration,
+    start: impl FnOnce() -> (Vec<std::path::PathBuf>, tokio::task::JoinHandle<T>),
+) -> Option<(Vec<std::path::PathBuf>, Result<T, String>)> {
+    let (_, handle) = slot.get_or_insert_with(start);
+    let joined = tokio::time::timeout(wait, handle).await.ok()?;
+    let (paths, _) = slot.take()?;
+    Some((paths, joined.map_err(|e| e.to_string())))
+}
+
+/// Every lane's recent agent sessions, read from the transcripts on disk. Blocking.
+fn scan_lane_sessions(
+    paths: &[std::path::PathBuf],
+) -> Vec<Vec<repomon_core::agent::TranscriptSummary>> {
+    let within = chrono::Duration::hours(SESSION_WINDOW_HOURS);
+    let scan = |p: &std::path::PathBuf| {
+        // Catch a panic in one lane's transcript parse so it can't empty the whole batch
+        // (the outer join would otherwise return `Err` and drop every lane's sessions).
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut recent = agent::claude::summaries_for(p, within, MAX_SESSIONS_PER_LANE);
+            recent.extend(agent::opencode::summaries_for(
+                p,
+                within,
+                MAX_SESSIONS_PER_LANE,
+            ));
+            // Antigravity's last-conversation cwd map is not a window identity.
+            // Chat discovers its exported transcripts using unique pane evidence.
+            recent.sort_by_key(|summary| std::cmp::Reverse(summary.last_activity));
+            recent.truncate(MAX_SESSIONS_PER_LANE);
+            if recent.is_empty() {
+                agent::summary_for(p)
+                    .filter(|s| s.kind != AgentKind::Antigravity)
+                    .into_iter()
+                    .collect()
+            } else {
+                recent
+            }
+        }))
+        .unwrap_or_default()
+    };
+    // Split across a few threads. Once warm each lane costs a handful of `stat` calls, but
+    // the first scan after a start folds every lane's transcripts from the beginning, and
+    // one thread doing that for a large fleet kept the first fleet read waiting.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(OVERLAY_SCAN_THREADS)
+        .min(paths.len().div_ceil(OVERLAY_SCAN_MIN_PER_THREAD))
+        .max(1);
+    if workers == 1 {
+        return paths.iter().map(scan).collect::<Vec<Vec<_>>>();
+    }
+    let scan = &scan;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(paths.len().div_ceil(workers))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(scan).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            // `scan` catches its own panics, so a join failure is not expected; if one
+            // happens anyway the whole batch fails and the last good sessions are reused.
+            .flat_map(|handle| handle.join().expect("lane scan thread"))
+            .collect::<Vec<Vec<_>>>()
+    })
+}
+
 /// The most threads one fleet scan spreads its lanes across.
 const OVERLAY_SCAN_THREADS: usize = 4;
 /// A thread is only worth starting for at least this many lanes.
@@ -6264,62 +6341,36 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // concurrent agents in one worktree each show up. Falls back to the generic monitor
     // (which also covers aider) when there's nothing recent from Claude.
     let scan_paths = paths.clone();
-    let fresh_sessions: Result<Vec<Vec<_>>, String> = match tokio::task::spawn_blocking(move || {
-        let within = chrono::Duration::hours(SESSION_WINDOW_HOURS);
-        let scan = |p: &std::path::PathBuf| {
-            // Catch a panic in one lane's transcript parse so it can't empty the whole batch
-            // (the outer join would otherwise return `Err` and drop every lane's sessions).
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut recent = agent::claude::summaries_for(p, within, MAX_SESSIONS_PER_LANE);
-                recent.extend(agent::opencode::summaries_for(
-                    p,
-                    within,
-                    MAX_SESSIONS_PER_LANE,
-                ));
-                // Antigravity's last-conversation cwd map is not a window identity.
-                // Chat discovers its exported transcripts using unique pane evidence.
-                recent.sort_by_key(|summary| std::cmp::Reverse(summary.last_activity));
-                recent.truncate(MAX_SESSIONS_PER_LANE);
-                if recent.is_empty() {
-                    agent::summary_for(p)
-                        .filter(|s| s.kind != AgentKind::Antigravity)
-                        .into_iter()
-                        .collect()
-                } else {
-                    recent
-                }
-            }))
-            .unwrap_or_default()
-        };
-        // Split across a few threads. Once warm each lane costs a handful of `stat` calls, but
-        // the first scan after a start folds every lane's transcripts from the beginning, and
-        // one thread doing that for a large fleet kept the first fleet read waiting.
-        let workers = std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(OVERLAY_SCAN_THREADS)
-            .min(paths.len().div_ceil(OVERLAY_SCAN_MIN_PER_THREAD))
-            .max(1);
-        if workers == 1 {
-            return paths.iter().map(scan).collect::<Vec<Vec<_>>>();
-        }
-        let scan = &scan;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = paths
-                .chunks(paths.len().div_ceil(workers))
-                .map(|chunk| scope.spawn(move || chunk.iter().map(scan).collect::<Vec<_>>()))
-                .collect();
-            handles
-                .into_iter()
-                // `scan` catches its own panics, so a join failure is not expected; if one
-                // happens anyway the whole batch fails and the last good sessions are reused.
-                .flat_map(|handle| handle.join().expect("lane scan thread"))
-                .collect::<Vec<Vec<_>>>()
+    // The first scan after a start folds every lane's transcripts from the beginning, which on
+    // a large history takes many seconds. The fleet does not wait for it: lanes and live agent
+    // windows are answered now, and the sessions join them once the scan is in.
+    let cold = ctx.last_good_sessions.lock().await.is_empty();
+    let fresh_sessions: Result<Vec<Vec<_>>, String> = if cold {
+        let mut first = ctx.first_session_scan.lock().await;
+        let scanned = first_scan_within(&mut first, FIRST_SCAN_WAIT, || {
+            let paths = scan_paths.clone();
+            (
+                paths.clone(),
+                tokio::task::spawn_blocking(move || scan_lane_sessions(&paths)),
+            )
         })
-    })
-    .await
-    {
-        Ok(v) => Ok(v),
-        Err(e) => Err(e.to_string()),
+        .await;
+        match scanned {
+            Some((scanned_paths, Ok(per_lane))) => {
+                // Filed by path: the fleet may have changed while the scan ran.
+                let mut last_good = ctx.last_good_sessions.lock().await;
+                for (path, sessions) in scanned_paths.into_iter().zip(per_lane) {
+                    last_good.insert(path, sessions);
+                }
+                Err("answered from the first scan".to_string())
+            }
+            Some((_, Err(e))) => Err(e),
+            None => Err("the first transcript scan is still running".to_string()),
+        }
+    } else {
+        tokio::task::spawn_blocking(move || scan_lane_sessions(&paths))
+            .await
+            .map_err(|e| e.to_string())
     };
     // On a scan-task failure, reuse the last-good per-worktree sessions rather than collapsing
     // every lane to empty (which detaches the TUI and fires stale notifications).
@@ -10956,6 +11007,54 @@ mod tests {
             vec!["lane-1", "lane-2"]
         );
         assert_eq!(last, vec!["lane-1", "lane-2"]);
+    }
+
+    /// A first scan slower than the wait does not hold the fleet read: the read goes on without
+    /// it, the same scan is waited on again next time rather than started twice, and its answer
+    /// is handed over once it is in.
+    #[tokio::test]
+    async fn a_slow_first_scan_does_not_hold_the_fleet_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let mut hold = Some(hold);
+        let mut slot: FirstScan<u32> = None;
+        let wait = std::time::Duration::from_millis(50);
+        let mut start = || {
+            starts.fetch_add(1, Ordering::SeqCst);
+            let hold = hold.take().expect("the scan is started once");
+            (
+                vec![std::path::PathBuf::from("/lane")],
+                tokio::task::spawn_blocking(move || {
+                    hold.recv().ok();
+                    7
+                }),
+            )
+        };
+
+        let began = std::time::Instant::now();
+        assert!(
+            first_scan_within(&mut slot, wait, &mut start)
+                .await
+                .is_none()
+        );
+        assert!(
+            first_scan_within(&mut slot, wait, &mut start)
+                .await
+                .is_none()
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        release.send(()).unwrap();
+        let (paths, scanned) =
+            first_scan_within(&mut slot, std::time::Duration::from_secs(10), &mut start)
+                .await
+                .expect("the scan has answered");
+        assert_eq!(paths, vec![std::path::PathBuf::from("/lane")]);
+        assert_eq!(scanned, Ok(7));
+        assert!(slot.is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
