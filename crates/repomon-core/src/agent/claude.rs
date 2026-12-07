@@ -747,8 +747,12 @@ struct ProjectDir {
     /// transcript file moves it; an append to an existing one does not.
     stamp: Option<SystemTime>,
     settled: bool,
-    /// The canonical working directory recorded by the newest transcript, once it records one.
+    /// The working directory recorded by the newest transcript, once it records one, exactly as
+    /// written. Indexing must not touch it: it is any folder Claude was ever run in, a lane or
+    /// not, and reading `~/Downloads` or a drive that is not mounted is not this index's business.
     cwd: Option<PathBuf>,
+    /// `cwd` with symlinks resolved, worked out the first time a lookup might match it.
+    resolved: Option<PathBuf>,
     /// The newest transcript and its stamp and length while it records no working directory yet.
     /// A session's first lines can precede the one that names its cwd, and that arrival moves
     /// only this file, so it is checked on every sweep until it resolves.
@@ -789,10 +793,7 @@ struct CwdIndex {
 impl CwdIndex {
     fn examine(dir: &Path, stamp: Option<SystemTime>, observed_at: SystemTime) -> ProjectDir {
         let newest = newest_transcript_in(dir);
-        let cwd = newest
-            .as_deref()
-            .and_then(recorded_cwd)
-            .map(|cwd| canonical(&cwd));
+        let cwd = newest.as_deref().and_then(recorded_cwd);
         let pending = newest.filter(|_| cwd.is_none()).map(|path| {
             let meta = std::fs::metadata(&path).ok();
             let modified = meta.as_ref().and_then(|m| m.modified().ok());
@@ -802,6 +803,7 @@ impl CwdIndex {
             stamp,
             settled: stamp.is_some_and(|stamp| crate::fs_stamp::is_settled(stamp, observed_at)),
             cwd,
+            resolved: None,
             pending,
         }
     }
@@ -863,12 +865,24 @@ impl CwdIndex {
         }
     }
 
-    /// The project directories whose newest transcript records `want`.
-    fn dirs_for(&self, want: &Path) -> Vec<PathBuf> {
+    /// The project directories whose newest transcript records the folder `asked` names, `want`
+    /// being `asked` with symlinks resolved.
+    ///
+    /// A recorded folder spelled like either matches as it stands. One spelled differently can
+    /// still be the same folder through a symlink, but only if its last component is the same, so
+    /// only those are resolved: folders that are plainly some other project are never touched.
+    fn dirs_for(&mut self, asked: &Path, want: &Path) -> Vec<PathBuf> {
+        let names = [asked.file_name(), want.file_name()];
         self.dirs
-            .iter()
-            .filter(|(_, dir)| dir.cwd.as_deref() == Some(want))
-            .map(|(path, _)| path.clone())
+            .iter_mut()
+            .filter_map(|(path, dir)| {
+                let cwd = dir.cwd.as_deref()?;
+                let same = cwd == want
+                    || cwd == asked
+                    || (names.contains(&cwd.file_name())
+                        && dir.resolved.get_or_insert_with(|| canonical(cwd)) == want);
+                same.then(|| path.clone())
+            })
             .collect()
     }
 }
@@ -898,7 +912,7 @@ fn rescan_by_cwd(root: &Path, cwd: &Path) -> Option<TranscriptSummary> {
         let index = cwd_index(root);
         let mut index = index.lock().unwrap_or_else(|e| e.into_inner());
         index.refresh(root);
-        index.dirs_for(&want)
+        index.dirs_for(cwd, &want)
     };
     let mut best: Option<TranscriptSummary> = None;
     for dir in candidates {
@@ -2177,6 +2191,48 @@ mod tests {
             parse_transcript(&path).unwrap().title.as_deref(),
             Some("Refactor the parser to stream")
         );
+    }
+
+    /// The index covers every folder Claude was ever run in. Looking up a lane must not read the
+    /// unrelated ones: on a Mac that is `~/Downloads` and its permission prompt, or a drive that
+    /// is not answering. A folder that is the lane under another spelling is still found.
+    #[cfg(unix)]
+    #[test]
+    fn a_lookup_resolves_only_folders_that_could_be_the_lane() {
+        let root = tempfile::tempdir().unwrap();
+        let places = tempfile::tempdir().unwrap();
+        let real = places.path().join("real");
+        std::fs::create_dir_all(real.join("repo")).unwrap();
+        std::os::unix::fs::symlink(&real, places.path().join("link")).unwrap();
+        let other = places.path().join("elsewhere");
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(&other, places.path().join("Downloads")).unwrap();
+
+        let by_link = places.path().join("link/repo");
+        let downloads = places.path().join("Downloads");
+        let record = |dir: &str, cwd: &Path| {
+            let line = format!(
+                r#"{{"type":"user","cwd":"{}","message":{{"content":"hi"}}}}"#,
+                cwd.display()
+            );
+            write_complete_transcript(&root.path().join(dir), "s.jsonl", &[&line]);
+        };
+        record("lossy-a", &by_link);
+        record("lossy-b", &downloads);
+
+        let lane = real.join("repo").canonicalize().unwrap();
+        let found = rescan_by_cwd(root.path(), &lane).expect("the lane's session is found");
+        assert_eq!(found.cwd.as_deref(), Some(by_link.as_path()));
+
+        let index = cwd_index(root.path());
+        let index = index.lock().unwrap();
+        let unrelated = &index.dirs[&root.path().join("lossy-b")];
+        assert_eq!(
+            unrelated.cwd.as_deref(),
+            Some(downloads.as_path()),
+            "an unrelated folder is kept as written, not resolved"
+        );
+        assert!(unrelated.resolved.is_none(), "and a lookup leaves it alone");
     }
 
     #[test]

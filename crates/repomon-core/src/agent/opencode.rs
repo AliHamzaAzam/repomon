@@ -55,9 +55,8 @@ fn compatible(conn: &Connection) -> bool {
             .all(|name| part.contains(*name))
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
-    left.canonicalize().unwrap_or_else(|_| left.to_path_buf())
-        == right.canonicalize().unwrap_or_else(|_| right.to_path_buf())
+fn same_path(recorded: &Path, lane: &Path) -> bool {
+    super::same_folder(recorded, lane)
 }
 
 type FileStamp = Option<(SystemTime, u64)>;
