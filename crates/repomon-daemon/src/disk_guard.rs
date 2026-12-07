@@ -106,11 +106,26 @@ fn still_parked(folder: &Path) -> usize {
 fn unavailable(folder: &Path) -> RpcError {
     RpcError::new(
         FOLDER_UNAVAILABLE,
-        format!(
-            "{} is not answering. The drive it is on may be disconnected or asleep.",
-            folder.display()
-        ),
+        unavailable_message(folder, cfg!(target_os = "macos")),
     )
+}
+
+/// What the person is told. On a Mac a read of a removable drive, Downloads, Documents or the
+/// Desktop waits for as long as a privacy prompt goes unanswered, which looks exactly like a dead
+/// drive from here, so the message names that too. The daemon says it, not the client: it is the
+/// daemon's machine the folder is on.
+fn unavailable_message(folder: &Path, macos: bool) -> String {
+    let mut message = format!(
+        "{} is not answering. The drive it is on may be disconnected or asleep.",
+        folder.display()
+    );
+    if macos {
+        message.push_str(
+            " macOS may also be waiting for you to allow access: look for a prompt, or check \
+             System Settings > Privacy & Security > Files and Folders.",
+        );
+    }
+    message
 }
 
 /// The folder a request works in, from the store alone: nothing here may touch the folder.
@@ -211,6 +226,17 @@ pub async fn dispatch(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_privacy_prompt_hint_is_for_macos_only() {
+        let folder = Path::new("/Volumes/Epoch/repo");
+        let elsewhere = unavailable_message(folder, false);
+        assert!(elsewhere.starts_with("/Volumes/Epoch/repo is not answering."));
+        assert!(!elsewhere.contains("macOS"));
+        let on_a_mac = unavailable_message(folder, true);
+        assert!(on_a_mac.starts_with(&elsewhere));
+        assert!(on_a_mac.contains("Privacy & Security > Files and Folders"));
+    }
 
     #[test]
     fn worktree_requests_are_scoped_to_what_they_name() {
