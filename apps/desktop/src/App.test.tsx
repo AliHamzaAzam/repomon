@@ -7,6 +7,7 @@ import type { FleetSource } from "./stores/fleet";
 import { formatChord } from "./keymap";
 import { SHORTCUTS_HINT_LAUNCH_COUNT_KEY } from "./stores/uiSettings";
 import { resetConnectionEpochForTests } from "./stores/connectionEpoch";
+import { controllerLane, home } from "./test/repomindFixtures";
 
 function sourceFor(snapshot: ConnectionSnapshot): ConnectionSource {
   return {
@@ -46,7 +47,14 @@ describe("Repomon desktop shell", () => {
   });
 
   it("shows live daemon metrics when the host connects", async () => {
-    render(() => <App connectionSource={sourceFor({
+    // The daemon counts 1479 lane rows, long-gone lanes included; the footer counts listed lanes.
+    const lanes = [controllerLane([]), { ...controllerLane([]), id: 91, worktree: { ...controllerLane([]).worktree, id: 91, name: "feat" } }];
+    const fleetSource: FleetSource = {
+      load: async () => ({ repos: [home], lanes, usage: [], terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null }),
+      refreshUsage: async () => undefined,
+      subscribe: async () => () => undefined,
+    };
+    render(() => <App fleetSource={fleetSource} connectionSource={sourceFor({
       phase: "connected",
       endpoint: "/tmp/repomon.sock",
       message: null,
@@ -55,7 +63,7 @@ describe("Repomon desktop shell", () => {
       daemon: {
         uptime_secs: 3661,
         repos: 3,
-        lanes: 5,
+        lanes: 1479,
         db_size_bytes: 4096,
         version: "0.5.0",
       },
@@ -64,9 +72,10 @@ describe("Repomon desktop shell", () => {
     await waitFor(() => {
       expect(screen.getByText("Connected")).toBeInTheDocument();
       expect(screen.getByText(/daemon 0\.5\.0/)).toBeInTheDocument();
-      expect(screen.getByText("3 repos / 5 lanes")).toBeInTheDocument();
+      expect(screen.getByText("3 repos / 2 lanes")).toBeInTheDocument();
       expect(screen.getByText("Uptime 1h 01m")).toBeInTheDocument();
     });
+    expect(screen.queryByText(/1479 lanes/)).toBeNull();
   });
 
   it("makes a lost connection actionable", async () => {
