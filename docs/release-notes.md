@@ -103,6 +103,25 @@
   same path, so the first fleet read waits a few seconds at most, later ones are immediate, and the affected
   lane is shown from its last known state instead of being reported as removed.
 - Adding or removing a repository shows up in the next fleet read instead of after the cached one expires.
+- A file request on a folder that is not answering (opening a file, listing a folder, a diff) no longer blocks
+  every other request on the same connection. It is answered within 12 seconds with a "folder unavailable" error
+  (`-32012`), requests for other lanes go ahead meanwhile, and the desktop app shows the error with a Retry in
+  the file tree and the Editor in place of an empty pane. A lane shown from memory carries `last_known` on its
+  state, and the desktop marks it.
+- `daemon.shutdown` now ends the process while a drive is not answering. It used to close the socket and then
+  wait on the stuck reads until it was killed.
+- The fleet no longer reads as empty for the first 20 seconds or so after a start. Startup jobs that asked for
+  the lanes at the same moment could be told a repo had none; they now wait for the one listing in progress.
+  This also removes the bursts of "git worktree list failed" warnings.
+- The first fleet read no longer waits for the first scan of agent transcripts. It answers with the lanes and the
+  live agent windows after about a second, and the sessions join when the scan is in.
+- A merge waiting for approval says how many commits it would bring into the target branch. It used to count
+  commits ahead of the lane's upstream, which is zero for a branch that was never pushed.
+- Scanning agent history no longer reads folders that are not lanes, such as `~/Downloads` on a Mac.
+- The desktop status bar's daemon figures stay current, and the Editor lists a lane's files only once it is
+  shown.
+- `bun run tauri:build` works on a machine without the updater signing key, and the sidecar script finds the
+  cargo target directory by asking cargo.
 - The first fleet read after the daemon starts no longer costs the size of the user's whole Claude transcript
   history. Working out which project folder belongs to which lane reads only the head of each transcript, and
   the first scan of every lane's sessions is spread over a few threads. With 6 GB of transcripts and 42 lanes
