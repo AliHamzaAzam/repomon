@@ -340,6 +340,10 @@ async function acquireTmuxForMacOs(destination: string): Promise<void> {
       [
         "./configure",
         "--disable-utf8proc",
+        // tmux 3.8 refuses to configure on macOS without an explicit choice. The bundle links
+        // only system libraries and its own static libevent, so it stays on the system
+        // allocator, as every earlier bundled build did.
+        "--disable-jemalloc",
         `--prefix=${resolve(buildRoot, "dist")}`,
         ...archFlags,
       ],
@@ -348,6 +352,9 @@ async function acquireTmuxForMacOs(destination: string): Promise<void> {
         env: {
           ...process.env,
           PKG_CONFIG_PATH: resolve(depsInstallDir, "lib", "pkgconfig"),
+          // Replace the default search path too, so a Homebrew library on the build machine
+          // (jemalloc, utf8proc, ncurses) can never be linked into a binary meant to be portable.
+          PKG_CONFIG_LIBDIR: resolve(depsInstallDir, "lib", "pkgconfig"),
         },
         stdout: "pipe",
         stderr: "pipe",
