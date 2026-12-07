@@ -115,6 +115,14 @@
   minutes, and the second request on such a folder is refused at once. On macOS the error also says that the
   system may be waiting for access to be allowed in a privacy prompt.
 - The Git rail no longer shows the previous lane's branch and history under a lane that failed to load.
+- After Stop Daemon, the stopped strip offers Start daemon. It used to leave no way back short of relaunching
+  the app.
+- A lane folder that stops answering is found within about 12 seconds even when nobody opens a file in it. The
+  daemon asks each lane's folder every 10 seconds.
+- Looking up a lane no longer uses up a lane id. New lanes get the next number instead of one in the millions.
+- Copied diagnostics carry the daemon log as plain text, without terminal color codes.
+- The Git rail says "History unavailable." when it could not read a lane, not that the lane has no commits.
+- The daemon no longer logs a refusal warning each time the desktop app checks whether its socket is up.
 - `daemon.status` reports the number of lanes the fleet lists; it used to count deleted lanes too.
 - Usage ingest no longer logs a warning for each `.DS_Store` it meets.
 - `daemon.shutdown` now ends the process while a drive is not answering. It used to close the socket and then
