@@ -216,6 +216,28 @@ describe("GitExplorerPanel", () => {
     expect(screen.getByTitle("2 uncommitted files (1 staged, 0 unstaged, 1 untracked)")).toBeInTheDocument();
   });
 
+  it("marks the header when the lane's git state is the last one seen", async () => {
+    responses.diff = { base: "main", merge_base: "abc0000", commits: "", committed_stat: "", uncommitted_stat: "", untracked: 0 };
+    responses.history = [];
+    const hung = lane();
+    hung.state = { ...hung.state, last_known: true } as Lane["state"];
+    render(() => <GitExplorerPanel fleet={fleetWith(hung)} />);
+
+    expect(await screen.findByText("last known")).toHaveAttribute(
+      "title",
+      "This folder is not answering. Showing what was last known.",
+    );
+  });
+
+  it("shows no last-known mark for a lane whose folder answers", async () => {
+    responses.diff = { base: "main", merge_base: "abc0000", commits: "", committed_stat: "", uncommitted_stat: "", untracked: 0 };
+    responses.history = [];
+    render(() => <GitExplorerPanel fleet={fleetWith(lane())} />);
+
+    expect(await screen.findByText("feat/desktop")).toBeInTheDocument();
+    expect(screen.queryByText("last known")).toBeNull();
+  });
+
   it("renders the branch section from lane.diff, including the truncation note", async () => {
     responses.diff = {
       base: "main",

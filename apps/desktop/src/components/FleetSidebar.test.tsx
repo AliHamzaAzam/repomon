@@ -13,6 +13,7 @@ import FleetSidebar, {
   repoDisplayName,
 } from "./FleetSidebar";
 import { reorderAround } from "./ordering";
+import type { LaneState } from "../ipc/laneState";
 
 vi.mock("../ipc/rpc", () => ({
   daemonCall: vi.fn().mockResolvedValue({ plugins: [] }),
@@ -329,6 +330,34 @@ describe("fleet sidebar hiding", () => {
     expect(screen.getByText("merged")).toBeInTheDocument();
     // The default branch is never marked: it is not merged into itself.
     expect(screen.getByTitle(/already in the default branch/)).toBeInTheDocument();
+  });
+
+  it("marks a lane shown from last-known state, and only that lane", () => {
+    const alpha = repo(1, "alpha");
+    const hung = lane(10, alpha, [session({ worktree_id: 10 })]);
+    hung.worktree = { ...hung.worktree, is_main: false, name: "feat-x", branch: "feat/x" };
+    hung.state = { ...hung.state, last_known: true } as LaneState;
+    const fine = lane(11, alpha, [session({ worktree_id: 11 })]);
+    const { fleet, actions } = stubs([alpha], [hung, fine]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    const marks = screen.getAllByText("last known");
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveAttribute("title", "This folder is not answering. Showing what was last known.");
+  });
+
+  it("marks a minimized lane shown from last-known state", () => {
+    const alpha = repo(1, "alpha");
+    const hung = lane(10, alpha);
+    hung.worktree = { ...hung.worktree, is_main: false, name: "feat-x", branch: "feat/x" };
+    hung.state = { ...hung.state, last_known: true } as LaneState;
+    localStorage.setItem("repomon:collapsed-lanes", JSON.stringify([10]));
+    const { fleet, actions } = stubs([alpha], [hung]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getByLabelText("Expand lane feat-x")).toBeInTheDocument();
+    expect(screen.getByText("last known")).toHaveAttribute("title", "This folder is not answering. Showing what was last known.");
+    localStorage.removeItem("repomon:collapsed-lanes");
   });
 
   it("offers Remove worktree from a lane row, and only for a worktree lane", () => {
