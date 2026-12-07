@@ -207,15 +207,9 @@ pub(crate) async fn describe(
                     }
                 )
             } else {
-                let into = params
-                    .get("into")
-                    .and_then(Value::as_str)
-                    .map(|b| format!(" into {b}"))
-                    .unwrap_or_default();
-                format!(
-                    "Merge lane {lane_id} ({} on {branch}){into}, {} commit(s) ahead",
-                    lane.repo.name, lane.state.ahead
-                )
+                let into = params.get("into").and_then(Value::as_str);
+                let ahead = commits_to_merge(&lane, into).await;
+                merge_summary(lane_id, &lane.repo.name, &branch, into, ahead)
             };
             Ok((summary, Some(lane_id)))
         }
@@ -231,6 +225,48 @@ pub(crate) async fn describe(
             ))
         }
         other => Err(RpcError::internal(format!("{other} is not a held action"))),
+    }
+}
+
+/// How many commits merging `lane` would bring into its target: `into` when given, else the
+/// branch the repo's main checkout is on, which is where `lane.merge` merges. `None` when git
+/// cannot say (a detached main checkout, a drive that is not answering).
+async fn commits_to_merge(lane: &repomon_core::model::Lane, into: Option<&str>) -> Option<u32> {
+    let repo_path = lane.repo.path.clone();
+    let worktree = lane.worktree.path.clone();
+    let into = into.map(str::to_string);
+    let count = tokio::task::spawn_blocking(move || {
+        use repomon_core::git::{diff, reader};
+        let target = match into {
+            Some(target) => target,
+            None => {
+                reader::head_info(&reader::open(&repo_path).ok()?)
+                    .ok()?
+                    .branch?
+            }
+        };
+        diff::commits_ahead_of(&worktree, &target).ok()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), count)
+        .await
+        .ok()?
+        .ok()?
+}
+
+/// The line a human reads before approving a merge. The count is of commits the target does not
+/// have. It used to be the lane's count ahead of its upstream, which reads "0 commit(s) ahead"
+/// for any branch that was never pushed, however much it would merge.
+fn merge_summary(
+    lane_id: LaneId,
+    repo: &str,
+    branch: &str,
+    into: Option<&str>,
+    ahead: Option<u32>,
+) -> String {
+    let into = into.map(|b| format!(" into {b}")).unwrap_or_default();
+    match ahead {
+        Some(n) => format!("Merge lane {lane_id} ({repo} on {branch}){into}, {n} commit(s) ahead"),
+        None => format!("Merge lane {lane_id} ({repo} on {branch}){into}, commit count unknown"),
     }
 }
 

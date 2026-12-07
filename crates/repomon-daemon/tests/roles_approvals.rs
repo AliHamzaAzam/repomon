@@ -575,3 +575,54 @@ async fn the_action_cap_survives_a_reconnect() {
     );
     assert!(msg.contains("action cap"), "{msg}");
 }
+
+/// The person approving a merge reads how much it brings in. A lane's branch is usually never
+/// pushed, so its count ahead of its upstream is zero whatever it holds; the summary must count
+/// against the branch the merge goes into.
+#[tokio::test]
+async fn a_held_merge_says_how_many_commits_it_would_bring() {
+    let d = boot("ahead").await;
+    let mut local = connect(&d.sock).await;
+    let listed = call(&mut local, 1, "lane.list", None).await.result.unwrap();
+    let worktree = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["id"].as_i64() == Some(d.lane_id))
+        .and_then(|lane| lane["worktree"]["path"].as_str())
+        .map(PathBuf::from)
+        .expect("the lane's worktree");
+    for name in ["one", "two"] {
+        std::fs::write(worktree.join(name), name).unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-m", name]);
+    }
+
+    let credential = d
+        .store
+        .create_controller_credential(None, None, 100, false)
+        .await
+        .unwrap();
+    let mut controller = connect(&d.sock).await;
+    call(
+        &mut controller,
+        1,
+        "client.identify",
+        Some(json!({ "controller_token": credential })),
+    )
+    .await;
+    let held = call(
+        &mut controller,
+        2,
+        "lane.merge",
+        Some(json!({ "lane_id": d.lane_id })),
+    )
+    .await
+    .result
+    .expect("the merge is held");
+    let summary = held["pending_approval"]["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("2 commit(s) ahead"),
+        "the summary read: {summary}"
+    );
+}

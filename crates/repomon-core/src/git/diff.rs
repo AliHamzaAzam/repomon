@@ -72,6 +72,17 @@ pub fn lane_diff(worktree_path: &Path, base: &str) -> Result<LaneDiff> {
     })
 }
 
+/// How many commits the worktree's HEAD has that `base` does not: what merging it into `base`
+/// would bring. Not the same as "ahead of upstream", which is zero for a branch never pushed.
+pub fn commits_ahead_of(worktree_path: &Path, base: &str) -> Result<u32> {
+    let range = format!("{base}..HEAD");
+    let count = run(worktree_path, &["rev-list", "--count", &range])?;
+    count
+        .trim()
+        .parse()
+        .map_err(|_| Error::Git(format!("git rev-list --count {range}: {}", count.trim())))
+}
+
 /// `git diff HEAD` (staged + unstaged) - the actual patch text for `include_patch`. Capping to a
 /// caller-supplied character limit is the caller's responsibility.
 pub fn diff_patch(worktree_path: &Path) -> Result<String> {
