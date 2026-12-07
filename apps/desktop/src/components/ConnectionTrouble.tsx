@@ -11,6 +11,10 @@ export interface ConnectionTroubleProps {
   onShowLog: () => Promise<void>;
   /// Returns the diagnostics block to put on the clipboard.
   collectDiagnostics: () => Promise<string>;
+  /// Starts the daemon again after the user stopped it. The only other Start button is in
+  /// Settings, which cannot load while no daemon answers, so without this one a stopped daemon
+  /// could only be brought back by relaunching the app.
+  onStart?: () => Promise<void>;
   /// Injected so the copy path is testable without a real clipboard.
   writeClipboard?: (text: string) => Promise<void>;
 }
@@ -30,6 +34,20 @@ export default function ConnectionTrouble(props: ConnectionTroubleProps) {
       await props.onShowLog();
     } catch (error) {
       setFailure(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  const [starting, setStarting] = createSignal(false);
+  async function start() {
+    if (!props.onStart || starting()) return;
+    setFailure(null);
+    setStarting(true);
+    try {
+      await props.onStart();
+    } catch (error) {
+      setFailure(error instanceof Error ? error.message : String(error));
+    } finally {
+      setStarting(false);
     }
   }
 
@@ -56,6 +74,16 @@ export default function ConnectionTrouble(props: ConnectionTroubleProps) {
       <span class="connection-trouble__endpoint min-w-0 max-w-[18rem] truncate font-mono text-[10px] text-muted" title={props.snapshot.endpoint}>
         {props.snapshot.endpoint}
       </span>
+      <Show when={props.snapshot.phase === "stopped" && props.onStart}>
+        <button
+          type="button"
+          class="focus-ring flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-line bg-surface px-2 font-sans text-[11px] font-medium text-foreground transition-colors hover:bg-background disabled:opacity-60"
+          disabled={starting()}
+          onClick={() => void start()}
+        >
+          <span>{starting() ? "Starting…" : "Start daemon"}</span>
+        </button>
+      </Show>
       <button
         type="button"
         class="focus-ring flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-line bg-surface px-2 font-sans text-[11px] font-medium text-foreground transition-colors hover:bg-background"

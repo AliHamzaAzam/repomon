@@ -19,6 +19,7 @@ import { ResizableSplit } from "./components/ResizableSplit";
 import TerminalWorkspace from "./components/TerminalWorkspace";
 import HomeScreen from "./components/HomeScreen";
 import UpdateBanner from "./components/UpdateBanner";
+import { startDaemon } from "./ipc/daemonControl";
 import ConnectionTrouble from "./components/ConnectionTrouble";
 import { daemonDiagnostics, openDaemonLog } from "./ipc/boot";
 import { getVersion } from "@tauri-apps/api/app";
@@ -902,6 +903,7 @@ function App(props: AppProps) {
                     snapshot={connection()}
                     onShowLog={openDaemonLog}
                     collectDiagnostics={daemonDiagnostics}
+                    onStart={startDaemon}
                   />
                 </div>
               </Show>
