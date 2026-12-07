@@ -8,7 +8,7 @@ fleet at once.
 
 | Topic | Sections |
 |---|---|
-| Setup | [Install](#install), [icons](#the-app-icon) |
+| Setup | [Install](#install), [building from source](#building-from-source), [icons](#the-app-icon) |
 | Controls | [Keyboard](#keyboard-control), [settings](#settings), [boot diagnostics](#when-the-daemon-will-not-start), [busy machines](#when-the-machine-is-busy) |
 | Projects | [Hidden projects](#hiding-projects), [notes](#repo-notes), [`repo.json`](#what-a-repository-says-about-itself) |
 | Orchestration | [Journal](#the-orchestration-journal), [playbooks](#playbooks), [duties](#standing-orchestrations), [approvals](#approval-policy), [Repomind](#repomind) |
@@ -58,6 +58,20 @@ rather than at the start. Settings > General > Replay Onboarding reopens it from
 
 On Windows, one custom title bar contains the app toolbar and native-style minimize, maximize, and close controls. There
 is no second system title bar above it.
+
+## Building from source
+
+From `apps/desktop`, after `bun install --frozen-lockfile`:
+
+```sh
+bun run tauri:build
+```
+
+Without `TAURI_SIGNING_PRIVATE_KEY` set, `tauri:build` builds with updater artifacts turned off (it passes
+`--config '{"bundle":{"createUpdaterArtifacts":false}}'` last). The checked-in config carries the preview channel's
+updater public key, and Tauri otherwise writes the app and DMG and then exits 1 with "A public key has been found, but
+no private key". A local build has no use for signed update bundles. With the key set, nothing changes: release CI
+sets it and builds through `tauri-action` with its own `--config`, not through this script.
 
 ## The app icon
 

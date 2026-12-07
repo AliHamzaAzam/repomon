@@ -1,8 +1,8 @@
 import { resolve } from "node:path";
 
+import { tauriBuildArgs } from "./tauriBuildArgs";
+
 const desktopRoot = resolve(import.meta.dir, "..");
-const target = process.env.TAURI_ENV_TARGET_TRIPLE || process.env.REPOMON_DESKTOP_TARGET || "";
-const windows = process.platform === "win32" || target.includes("windows");
 
 function run(command: string[]) {
   const result = Bun.spawnSync(command, { cwd: desktopRoot, stdout: "inherit", stderr: "inherit" });
@@ -10,6 +10,7 @@ function run(command: string[]) {
 }
 
 run(["bun", "run", "sidecar:prepare"]);
-const args = ["bun", "tauri", "build", "--config", "src-tauri/tauri.release.conf.json"];
-if (windows) args.push("--config", "src-tauri/tauri.release.win.conf.json");
-run(args);
+if (!process.env.TAURI_SIGNING_PRIVATE_KEY) {
+  console.info("TAURI_SIGNING_PRIVATE_KEY is not set: building without updater artifacts.");
+}
+run(tauriBuildArgs(process.env, process.platform));
