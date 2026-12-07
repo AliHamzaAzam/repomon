@@ -626,3 +626,30 @@ async fn a_held_merge_says_how_many_commits_it_would_bring() {
         "the summary read: {summary}"
     );
 }
+
+/// `daemon.status` reports the lanes the fleet has, the number `lane.list` returns. It used to
+/// count stored lane rows, and a deleted lane keeps its row, so the figure only ever grew.
+#[tokio::test]
+async fn daemon_status_counts_the_lanes_the_fleet_lists() {
+    let d = boot("status-lanes").await;
+    let mut local = connect(&d.sock).await;
+    let before = lane_ids(&mut local, 1).await;
+    assert!(before.contains(&d.lane_id));
+
+    let deleted = call(
+        &mut local,
+        2,
+        "lane.delete",
+        Some(json!({ "lane_id": d.lane_id, "force": true })),
+    )
+    .await;
+    assert!(deleted.error.is_none(), "lane.delete: {:?}", deleted.error);
+
+    let listed = lane_ids(&mut local, 3).await;
+    assert_eq!(listed.len(), before.len() - 1);
+    let status = call(&mut local, 4, "daemon.status", None)
+        .await
+        .result
+        .unwrap();
+    assert_eq!(status["lanes"].as_u64(), Some(listed.len() as u64));
+}

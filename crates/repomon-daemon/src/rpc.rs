@@ -5013,7 +5013,21 @@ pub async fn dispatch(
             // per repo and measured 16.8 s on the operator's machine, with every other request on
             // that connection queued behind it.
             let repos = ctx.store.list_repos().await.map_err(internal)?.len();
-            let lanes = ctx.store.list_lane_meta().await.map_err(internal)?.len();
+            // The lanes of the fleet as last published, which is what `lane.list` answers with.
+            // Not the stored lane rows: a deleted lane keeps its row, because history and usage
+            // records refer to its id, so that count only ever grows (1480 against 83 listed
+            // lanes on one machine). Before the first fleet read there is nothing published, and
+            // the rows are the only number to hand without building the fleet.
+            let published = ctx
+                .overlay_cache
+                .lock()
+                .await
+                .last_known()
+                .map(|(_, lanes)| lanes.len());
+            let lanes = match published {
+                Some(lanes) => lanes,
+                None => ctx.store.list_lane_meta().await.map_err(internal)?.len(),
+            };
             let db_size = ctx
                 .db_path
                 .as_ref()
