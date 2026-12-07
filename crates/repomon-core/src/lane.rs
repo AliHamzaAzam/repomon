@@ -24,6 +24,10 @@ fn null_oid() -> gix::ObjectId {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
+    // Resolving a path on a drive that has stopped answering never returns.
+    if a == b || !crate::fs_health::responsive(a) || !crate::fs_health::responsive(b) {
+        return a == b;
+    }
     let ca = a.canonicalize();
     let cb = b.canonicalize();
     match (ca, cb) {
@@ -42,6 +46,48 @@ const DIRTY_DEBOUNCE: Duration = Duration::from_millis(2500);
 /// create/delete (which clear the cache) or external `git worktree` ops; this TTL bounds the
 /// latter while sparing a git subprocess per repo on every overlay.
 const WORKTREES_TTL: Duration = Duration::from_secs(10);
+
+/// How long a fleet listing waits for one repo's `git worktree list`. The call has its own
+/// deadline, but a git stuck reading a hung drive cannot be killed, so the wait is bounded here
+/// as well.
+const LISTING_WAIT: Duration = Duration::from_secs(12);
+/// How long a fleet listing waits for the worktree walks it started. A walk that takes longer
+/// keeps running and fills the cache for the next listing.
+const WALK_WAIT: Duration = Duration::from_secs(5);
+
+/// Paths with a blocking read still running, so a read that never returns is not started again
+/// on every poll.
+type InFlight = Arc<Mutex<std::collections::HashSet<PathBuf>>>;
+
+/// Start `work` for `path` on the blocking pool unless an earlier one for the same path is still
+/// running. The path is released when the work ends, however late that is.
+fn start_once<T: Send + 'static>(
+    in_flight: &InFlight,
+    path: &Path,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<tokio::task::JoinHandle<T>> {
+    if !in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf())
+    {
+        return None;
+    }
+    let in_flight = in_flight.clone();
+    let path = path.to_path_buf();
+    Some(tokio::task::spawn_blocking(move || {
+        let out = work();
+        in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path);
+        out
+    }))
+}
+
+fn no_answer(what: &str, path: &Path) -> Error {
+    Error::Other(format!("{what} of {} has not answered", path.display()))
+}
 
 /// A cached worktree git-state: when it was last walked, whether the watcher has flagged it dirty
 /// since, and the state itself.
@@ -120,6 +166,10 @@ pub struct Lanes {
     /// Last-pruned keep-set per repo, so the store only checks for removed worktrees when
     /// the repo's worktree set changes.
     prune_cache: Arc<Mutex<HashMap<RepoId, Vec<String>>>>,
+    /// Repos whose `git worktree list` is still running.
+    listing_in_flight: InFlight,
+    /// Worktrees whose state walk is still running.
+    walk_in_flight: InFlight,
 }
 
 impl Lanes {
@@ -131,6 +181,8 @@ impl Lanes {
             worktrees_cache: Arc::new(Mutex::new(HashMap::new())),
             wt_cache: Arc::new(Mutex::new(HashMap::new())),
             prune_cache: Arc::new(Mutex::new(HashMap::new())),
+            listing_in_flight: Default::default(),
+            walk_in_flight: Default::default(),
         }
     }
 
@@ -161,12 +213,38 @@ impl Lanes {
             .iter()
             .map(|repo| {
                 let rp = repo.path.clone();
-                tokio::task::spawn_blocking(move || worktree::list(&rp))
+                let cache = self.worktrees_cache.clone();
+                start_once(&self.listing_in_flight, &repo.path, move || {
+                    let read = worktree::list(&rp);
+                    // Recorded here as well, so a listing that answers after this call stopped
+                    // waiting is still there for the next one.
+                    if let Ok(entries) = &read {
+                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            rp,
+                            CachedListing {
+                                at: Instant::now(),
+                                fresh: true,
+                                failing: false,
+                                entries: entries.clone(),
+                            },
+                        );
+                    }
+                    read
+                })
             })
             .collect();
+        // One repo on a drive that stopped answering must not hold up every other repo's lanes:
+        // past the deadline it is treated like any other failed read.
+        let listing_deadline = tokio::time::Instant::now() + LISTING_WAIT;
         let mut wt_fresh = Vec::with_capacity(wt_handles.len());
-        for h in wt_handles {
-            wt_fresh.push(h.await.map_err(join_err)?);
+        for (repo, handle) in wt_misses.iter().zip(wt_handles) {
+            wt_fresh.push(match handle {
+                None => Err(no_answer("an earlier worktree listing", &repo.path)),
+                Some(handle) => match tokio::time::timeout_at(listing_deadline, handle).await {
+                    Ok(joined) => joined.map_err(join_err)?,
+                    Err(_) => Err(no_answer("the worktree listing", &repo.path)),
+                },
+            });
         }
         {
             let mut cache = self
@@ -177,8 +255,10 @@ impl Lanes {
                 let failure = read.as_ref().err().map(ToString::to_string);
                 let cached = cache.get(&repo.path);
                 let already_reported = cached.is_some_and(|c| c.failing);
-                let listing =
-                    listing_after_read(read, cached.map(|c| c.entries.as_slice()), |p| p.exists());
+                // A worktree on a drive that stopped answering is not known to be gone.
+                let listing = listing_after_read(read, cached.map(|c| c.entries.as_slice()), |p| {
+                    !crate::fs_health::responsive(p) || p.exists()
+                });
                 match listing {
                     Listing::Current(entries) => {
                         cache.insert(
@@ -342,33 +422,51 @@ impl Lanes {
                 let (_, entry, wt, _, _) = &pending[i];
                 let p = entry.path.clone();
                 let wid = wt.id;
-                tokio::task::spawn_blocking(move || reader::read_state(&p, wid))
+                let cache = self.state_cache.clone();
+                // The walk records its own result, so one that outlives this listing's patience
+                // still lands in the cache for the next.
+                start_once(&self.walk_in_flight, &entry.path, move || {
+                    let state = reader::read_state(&p, wid);
+                    if let Ok(s) = &state {
+                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            p,
+                            StateEntry {
+                                walked_at: Instant::now(),
+                                dirty: false,
+                                state: s.clone(),
+                            },
+                        );
+                    }
+                    state
+                })
             })
             .collect();
-        let mut fresh = Vec::with_capacity(handles.len());
-        for h in handles {
-            fresh.push(h.await.map_err(join_err)?);
-        }
-        {
-            let mut cache = self.state_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (&i, st) in walk.iter().zip(fresh) {
-                if let Ok(s) = &st {
-                    cache.insert(
-                        pending[i].1.path.clone(),
-                        StateEntry {
-                            walked_at: Instant::now(),
-                            dirty: false,
-                            state: s.clone(),
-                        },
-                    );
+        // Worktrees whose walk has not answered: on a drive that hangs, or just slow. They keep
+        // their last known state, and are never mistaken for worktrees that were removed.
+        let mut unanswered = std::collections::HashSet::new();
+        let walk_deadline = tokio::time::Instant::now() + WALK_WAIT;
+        for (&i, handle) in walk.iter().zip(handles) {
+            let answered = match handle {
+                None => None,
+                Some(handle) => match tokio::time::timeout_at(walk_deadline, handle).await {
+                    Ok(joined) => Some(joined.map_err(join_err)?),
+                    Err(_) => None,
+                },
+            };
+            match answered {
+                Some(st) => states[i] = Some(st),
+                None => {
+                    unanswered.insert(i);
                 }
-                states[i] = Some(st);
             }
         }
 
         let mut lanes = Vec::with_capacity(pending.len());
-        for ((repo, entry, wt, lane_id, head), st) in pending.into_iter().zip(states) {
+        for (i, ((repo, entry, wt, lane_id, head), st)) in
+            pending.into_iter().zip(states).enumerate()
+        {
             // Fall back to a prunable placeholder if the worktree dir is gone.
+            let waiting = unanswered.contains(&i);
             let mut state = match st {
                 Some(Ok(s)) => s,
                 _ => WorktreeState {
@@ -381,7 +479,7 @@ impl Lanes {
                     dirty: Default::default(),
                     last_commit_at: None,
                     locked: entry.locked.is_some(),
-                    prunable: true,
+                    prunable: !waiting,
                     last_change_at: None,
                     merged: false,
                 },
@@ -417,14 +515,19 @@ impl Lanes {
     /// Invalidates the single worktree whose canonical path is the longest prefix of the changed
     /// path.
     pub fn invalidate_state(&self, root: &Path) {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // Resolving a path on a drive that has stopped answering never returns.
+        let resolve = |p: &Path| match crate::fs_health::responsive(p) {
+            true => p.canonicalize().unwrap_or_else(|_| p.to_path_buf()),
+            false => p.to_path_buf(),
+        };
+        let root = resolve(root);
         let mut cache = self.state_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = cache
             .iter_mut()
             .filter(|(p, _)| {
                 // Canonicalize both sides so Windows verbatim prefixes and short paths do not break
                 // worktree ownership checks.
-                let key = p.canonicalize().unwrap_or_else(|_| (*p).clone());
+                let key = resolve(p);
                 root.starts_with(key)
             })
             .max_by_key(|(p, _)| p.as_os_str().len())
@@ -901,6 +1004,88 @@ mod tests {
         let after = lanes.list().await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, before[0].id);
+    }
+
+    /// A worktree on a drive that has stopped answering: reads of it never return. A named pipe
+    /// with no writer stands in for the drive, since opening one blocks the same way.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worktree_that_never_answers_does_not_hang_the_fleet() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("hung");
+        let added = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["worktree", "add", "-q", "-b", "hung"])
+            .arg(&wt_path)
+            .status()
+            .unwrap();
+        assert!(added.success());
+        // The linked worktree's index lives under the repo's git directory. Reading the
+        // worktree's state opens it; listing worktrees does not.
+        let index = dir.path().join(".git/worktrees/hung/index");
+        let contents = std::fs::read(&index).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        let c_path = std::ffi::CString::new(index.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let lanes = Lanes::new(store, cfg);
+        let started = Instant::now();
+        let listed = lanes.list().await.unwrap();
+        assert!(
+            started.elapsed() < WALK_WAIT + Duration::from_secs(10),
+            "the listing waited {:?} on a worktree that never answers",
+            started.elapsed()
+        );
+        assert_eq!(listed.len(), 2, "both lanes are listed");
+        let hung = listed.iter().find(|l| !l.worktree.is_main).unwrap();
+        assert!(
+            !hung.state.prunable,
+            "a worktree that has not answered is not one that was removed"
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .find(|l| l.worktree.is_main)
+                .unwrap()
+                .state
+                .branch
+                .as_deref(),
+            Some("main"),
+            "the healthy lane is read as usual"
+        );
+
+        // Later listings do not wait again, and start no second read of the hung worktree.
+        let started = Instant::now();
+        for _ in 0..5 {
+            lanes.expire_worktree_listings(Path::new("/some/other/repo"));
+            assert_eq!(lanes.list().await.unwrap().len(), 2);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "later listings took {:?}",
+            started.elapsed()
+        );
+
+        // The drive comes back: every parked read returns, and the lane reads normally again.
+        let writer = std::thread::spawn(move || {
+            for _ in 0..200 {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(mut pipe) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&index)
+                {
+                    use std::io::Write;
+                    let _ = pipe.write_all(&contents);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let _ = tokio::task::spawn_blocking(move || writer.join()).await;
     }
 
     #[tokio::test]

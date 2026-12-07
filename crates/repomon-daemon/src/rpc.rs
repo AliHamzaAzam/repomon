@@ -1681,6 +1681,9 @@ pub async fn dispatch(
             if let Some(w) = ctx.watcher.lock().await.as_mut() {
                 let _ = w.watch_path(&repo.path);
             }
+            // The new repo's lanes belong in the very next fleet read, not the one after the
+            // cached overlay expires.
+            ctx.invalidate_overlay().await;
             ctx.broadcast(crate::pubsub::topic::REPO_ADDED, json!({ "repo": repo }));
 
             let indexer = Indexer::new(ctx.store.clone(), ctx.registry.clone());
@@ -1745,6 +1748,7 @@ pub async fn dispatch(
                 }
             }
             ctx.registry.remove(p.repo_id).await.map_err(internal)?;
+            ctx.invalidate_overlay().await;
             ctx.broadcast(
                 crate::pubsub::topic::REPO_REMOVED,
                 json!({ "repo_id": p.repo_id }),

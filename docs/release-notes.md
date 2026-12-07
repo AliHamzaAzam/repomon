@@ -98,6 +98,11 @@
   daemon in place of empty lists.
 - The iOS app keeps its fleet through a slow connection and received a matching design and security pass.
 
+- A worktree on a drive that has stopped answering (a USB disk that dropped out, a dead network share) no
+  longer hangs the whole fleet. Reads of each repo and worktree are bounded and never started twice for the
+  same path, so the first fleet read waits a few seconds at most, later ones are immediate, and the affected
+  lane is shown from its last known state instead of being reported as removed.
+- Adding or removing a repository shows up in the next fleet read instead of after the cached one expires.
 - The first fleet read after the daemon starts no longer costs the size of the user's whole Claude transcript
   history. Working out which project folder belongs to which lane reads only the head of each transcript, and
   the first scan of every lane's sessions is spread over a few threads. With 6 GB of transcripts and 42 lanes

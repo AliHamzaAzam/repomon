@@ -1,0 +1,186 @@
+//! Tells a directory that answers from one whose filesystem has stopped answering.
+//!
+//! A worktree can live on a drive that hangs: a USB disk that dropped off the bus, a network
+//! share whose server went away. Nothing fails there. Every read simply never returns, and a
+//! process stuck in one cannot be interrupted or killed. A fleet read that touches such a path
+//! directly therefore never answers, for every lane, not just the one on that drive.
+//!
+//! [`responsive`] asks the question on a thread of its own and waits a bounded time for the
+//! answer. A path that does not answer costs exactly one parked thread for as long as it stays
+//! hung; every later question about it is answered "no" at once, until that thread's read
+//! finally returns.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// How long a path that answered is trusted to still be answering.
+const TRUST_FOR: Duration = Duration::from_secs(5);
+
+/// How long the first question about a path waits for its probe. A healthy disk answers in
+/// microseconds; this only has to be longer than a busy machine takes to schedule a thread.
+const PROBE_WAIT: Duration = Duration::from_millis(1500);
+
+/// Remembered answers. Past this the map is cleared: it only saves probes, and a path with a
+/// probe still in flight is kept.
+const REMEMBERED: usize = 4096;
+
+#[derive(Clone, Copy)]
+enum Health {
+    /// Answered at this instant.
+    Answered(Instant),
+    /// A probe started at this instant and has not come back.
+    Probing(Instant),
+}
+
+type Paths = Arc<Mutex<HashMap<PathBuf, Health>>>;
+
+fn paths() -> &'static Paths {
+    static PATHS: OnceLock<Paths> = OnceLock::new();
+    PATHS.get_or_init(Default::default)
+}
+
+/// Read something small that must come from the device: listing metadata alone can be answered
+/// from the kernel's cache long after the drive stopped. A worktree's `.git` is a file, a main
+/// checkout's is a directory holding `HEAD`, and anything else is just listed.
+fn touch(path: &Path) {
+    use std::io::Read;
+    let mut byte = [0u8; 1];
+    let git = path.join(".git");
+    if let Ok(mut file) = std::fs::File::open(&git) {
+        if file.read(&mut byte).is_ok() {
+            return;
+        }
+        if let Ok(mut head) = std::fs::File::open(git.join("HEAD")) {
+            let _ = head.read(&mut byte);
+        }
+        return;
+    }
+    if let Ok(mut entries) = std::fs::read_dir(path) {
+        let _ = entries.next();
+    }
+}
+
+/// Whether `path` currently answers reads. A missing path answers (with an error) and so counts
+/// as responsive: this is about hanging, not about existing.
+///
+/// Blocks for at most [`PROBE_WAIT`], and only on the first question about a path that turns out
+/// to be hung. Safe to call from anywhere that may block that long.
+pub fn responsive(path: &Path) -> bool {
+    responsive_within(path, PROBE_WAIT, touch)
+}
+
+/// The paths currently known not to answer, for reporting.
+pub fn unresponsive() -> Vec<PathBuf> {
+    let now = Instant::now();
+    paths()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(path, health)| match health {
+            Health::Probing(since) if now.duration_since(*since) >= PROBE_WAIT => {
+                Some(path.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn responsive_within(path: &Path, wait: Duration, probe: fn(&Path)) -> bool {
+    let now = Instant::now();
+    {
+        let mut known = paths().lock().unwrap_or_else(|e| e.into_inner());
+        match known.get(path) {
+            Some(Health::Answered(at)) if now.duration_since(*at) < TRUST_FOR => return true,
+            // One parked thread per hung path, never one per question.
+            Some(Health::Probing(_)) => return false,
+            _ => {}
+        }
+        if known.len() >= REMEMBERED {
+            known.retain(|_, health| matches!(health, Health::Probing(_)));
+        }
+        known.insert(path.to_path_buf(), Health::Probing(now));
+    }
+    let (done, answered) = sync_channel::<()>(1);
+    let owned = path.to_path_buf();
+    let spawned = std::thread::Builder::new()
+        .name("fs-health".into())
+        .spawn(move || {
+            probe(&owned);
+            paths()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(owned, Health::Answered(Instant::now()));
+            let _ = done.try_send(());
+        });
+    if spawned.is_err() {
+        // No thread to ask on. Say nothing is wrong rather than hide every lane.
+        paths()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(path);
+        return true;
+    }
+    if answered.recv_timeout(wait).is_ok() {
+        return true;
+    }
+    tracing::warn!(
+        path = %path.display(),
+        "this path has stopped answering reads; its lane is shown from what was last known"
+    );
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ordinary_and_a_missing_directory_both_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(responsive(dir.path()));
+        assert!(responsive(&dir.path().join("not-here")));
+    }
+
+    /// A named pipe with no writer blocks whoever opens it, which is how a read on a hung drive
+    /// behaves: no error, no return.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_never_answers_is_reported_once_and_then_at_no_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join(".git");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let started = Instant::now();
+        assert!(!responsive_within(
+            dir.path(),
+            Duration::from_millis(200),
+            touch
+        ));
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(unresponsive().is_empty() || !unresponsive().contains(&dir.path().to_path_buf()));
+
+        // While that probe is parked, the answer is immediate and starts no second thread.
+        let started = Instant::now();
+        for _ in 0..100 {
+            assert!(!responsive_within(
+                dir.path(),
+                Duration::from_secs(5),
+                touch
+            ));
+        }
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // The drive comes back: the parked read returns and the path is trusted again.
+        let writer = std::fs::OpenOptions::new().write(true).open(&fifo).unwrap();
+        drop(writer);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !responsive_within(dir.path(), Duration::from_millis(200), |_| {}) {
+            assert!(Instant::now() < deadline, "the path never recovered");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
