@@ -53,6 +53,9 @@ const TREE_METHODS: [&str; 14] = [
     "fs.browse",
 ];
 
+/// The tree methods that change the worktree, each of which broadcasts `event.file.changed`.
+const CHANGES: [&str; 4] = ["file.write", "file.create", "file.rename", "file.delete"];
+
 /// Requests that start a process in the lane's folder. They stay ordered with the fleet, but a
 /// shell or agent started in a folder that does not answer never draws a prompt, so they are
 /// refused with the reason instead.
@@ -148,6 +151,27 @@ pub async fn dispatch(
     }
     if !tree {
         return crate::rpc::dispatch(ctx, sess, method, params).await;
+    }
+
+    // A change announces itself with an event, and its caller must hear the answer first: a
+    // client that sees "this file changed" before its own save is confirmed takes it for someone
+    // else's edit. The answer is only written ahead of the event when the handler runs here, so
+    // changes are bounded in place and reads, which announce nothing, are moved off below.
+    if CHANGES.contains(&method) {
+        return match tokio::time::timeout(DEADLINE, crate::rpc::dispatch(ctx, sess, method, params))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                let folder = folder.unwrap_or_else(|| PathBuf::from(method));
+                tracing::warn!(
+                    method,
+                    folder = %folder.display(),
+                    "a file change did not finish in time; its caller was told the folder is not answering"
+                );
+                Err(unavailable(&folder))
+            }
+        };
     }
 
     // Run where a deadline can leave it: dropping the request would not stop a read that is

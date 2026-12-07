@@ -127,19 +127,14 @@ fn the_daemon_exits_on_shutdown_while_a_read_is_stuck() {
     let asked = Instant::now();
     let _ = call(&sock, "daemon.shutdown", serde_json::Value::Null, wait);
 
-    let mut exited = None;
-    while asked.elapsed() < Duration::from_secs(15) {
-        if let Some(status) = daemon.try_wait().unwrap() {
-            exited = Some(status);
-            break;
-        }
+    let mut exited = false;
+    while asked.elapsed() < Duration::from_secs(15) && !exited {
+        exited = daemon.try_wait().unwrap().is_some();
         std::thread::sleep(Duration::from_millis(100));
     }
     let took = asked.elapsed();
-    if exited.is_none() {
-        let _ = daemon.kill();
-        let _ = daemon.wait();
-    }
+    let _ = daemon.kill();
+    let _ = daemon.wait();
     let _ = Command::new("tmux")
         .args(["-L", &session, "kill-server"])
         .output();
@@ -149,7 +144,7 @@ fn the_daemon_exits_on_shutdown_while_a_read_is_stuck() {
         .write(true)
         .open(&index);
     assert!(
-        exited.is_some(),
+        exited,
         "the daemon was still running {took:?} after daemon.shutdown"
     );
 }
