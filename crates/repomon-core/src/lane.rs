@@ -55,34 +55,78 @@ const LISTING_WAIT: Duration = Duration::from_secs(12);
 /// keeps running and fills the cache for the next listing.
 const WALK_WAIT: Duration = Duration::from_secs(5);
 
-/// Paths with a blocking read still running, so a read that never returns is not started again
-/// on every poll.
-type InFlight = Arc<Mutex<std::collections::HashSet<PathBuf>>>;
+/// Blocking reads still running, by path, with when each started and where its answer will
+/// appear. A read that never returns is not started again on every poll, and a caller that
+/// arrives while one is running waits for that one rather than going without.
+type InFlight<T> = Arc<
+    Mutex<
+        HashMap<
+            PathBuf,
+            (
+                tokio::time::Instant,
+                tokio::sync::watch::Receiver<Option<T>>,
+            ),
+        >,
+    >,
+>;
 
-/// Start `work` for `path` on the blocking pool unless an earlier one for the same path is still
-/// running. The path is released when the work ends, however late that is.
-fn start_once<T: Send + 'static>(
-    in_flight: &InFlight,
+/// A read some caller started: when, and the channel its answer arrives on.
+struct Pending<T> {
+    started: tokio::time::Instant,
+    answer: tokio::sync::watch::Receiver<Option<T>>,
+}
+
+impl<T: Clone> Pending<T> {
+    /// The answer, if it arrives within `wait` of the read's start. The wait runs from the
+    /// start, not from when this caller joined: a read already older than that is stuck, and
+    /// waiting on it again would make every listing as slow as the stuck drive.
+    async fn within(mut self, wait: Duration) -> Option<T> {
+        let seen =
+            tokio::time::timeout_at(self.started + wait, self.answer.wait_for(Option::is_some))
+                .await
+                .ok()?
+                // The sender went away without an answer: the read panicked.
+                .ok()?;
+        seen.clone()
+    }
+}
+
+/// Start `work` for `path` on the blocking pool, or join the one already running for the same
+/// path. The path is released when the work ends, however late that is.
+fn start_or_join<T: Clone + Send + Sync + 'static>(
+    in_flight: &InFlight<T>,
     path: &Path,
     work: impl FnOnce() -> T + Send + 'static,
-) -> Option<tokio::task::JoinHandle<T>> {
-    if !in_flight
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(path.to_path_buf())
-    {
-        return None;
+) -> Pending<T> {
+    let mut running = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((started, answer)) = running.get(path) {
+        return Pending {
+            started: *started,
+            answer: answer.clone(),
+        };
     }
-    let in_flight = in_flight.clone();
-    let path = path.to_path_buf();
-    Some(tokio::task::spawn_blocking(move || {
+    let started = tokio::time::Instant::now();
+    let (tx, answer) = tokio::sync::watch::channel(None);
+    running.insert(path.to_path_buf(), (started, answer.clone()));
+    drop(running);
+
+    /// Releases the path however the work ends, a panic included.
+    struct Release<T>(InFlight<T>, PathBuf);
+    impl<T> Drop for Release<T> {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.1);
+        }
+    }
+    let release = Release(in_flight.clone(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || {
         let out = work();
-        in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&path);
-        out
-    }))
+        drop(release);
+        tx.send_replace(Some(out));
+    });
+    Pending { started, answer }
 }
 
 fn no_answer(what: &str, path: &Path) -> Error {
@@ -167,9 +211,9 @@ pub struct Lanes {
     /// the repo's worktree set changes.
     prune_cache: Arc<Mutex<HashMap<RepoId, Vec<String>>>>,
     /// Repos whose `git worktree list` is still running.
-    listing_in_flight: InFlight,
+    listing_in_flight: InFlight<std::result::Result<Vec<worktree::WorktreeEntry>, String>>,
     /// Worktrees whose state walk is still running.
-    walk_in_flight: InFlight,
+    walk_in_flight: InFlight<std::result::Result<WorktreeState, String>>,
 }
 
 impl Lanes {
@@ -214,7 +258,7 @@ impl Lanes {
             .map(|repo| {
                 let rp = repo.path.clone();
                 let cache = self.worktrees_cache.clone();
-                start_once(&self.listing_in_flight, &repo.path, move || {
+                start_or_join(&self.listing_in_flight, &repo.path, move || {
                     let read = worktree::list(&rp);
                     // Recorded here as well, so a listing that answers after this call stopped
                     // waiting is still there for the next one.
@@ -229,21 +273,17 @@ impl Lanes {
                             },
                         );
                     }
-                    read
+                    read.map_err(|e| e.to_string())
                 })
             })
             .collect();
         // One repo on a drive that stopped answering must not hold up every other repo's lanes:
         // past the deadline it is treated like any other failed read.
-        let listing_deadline = tokio::time::Instant::now() + LISTING_WAIT;
         let mut wt_fresh = Vec::with_capacity(wt_handles.len());
-        for (repo, handle) in wt_misses.iter().zip(wt_handles) {
-            wt_fresh.push(match handle {
-                None => Err(no_answer("an earlier worktree listing", &repo.path)),
-                Some(handle) => match tokio::time::timeout_at(listing_deadline, handle).await {
-                    Ok(joined) => joined.map_err(join_err)?,
-                    Err(_) => Err(no_answer("the worktree listing", &repo.path)),
-                },
+        for (repo, pending) in wt_misses.iter().zip(wt_handles) {
+            wt_fresh.push(match pending.within(LISTING_WAIT).await {
+                Some(read) => read.map_err(Error::Other),
+                None => Err(no_answer("the worktree listing", &repo.path)),
             });
         }
         {
@@ -425,7 +465,7 @@ impl Lanes {
                 let cache = self.state_cache.clone();
                 // The walk records its own result, so one that outlives this listing's patience
                 // still lands in the cache for the next.
-                start_once(&self.walk_in_flight, &entry.path, move || {
+                start_or_join(&self.walk_in_flight, &entry.path, move || {
                     let state = reader::read_state(&p, wid);
                     if let Ok(s) = &state {
                         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
@@ -437,24 +477,16 @@ impl Lanes {
                             },
                         );
                     }
-                    state
+                    state.map_err(|e| e.to_string())
                 })
             })
             .collect();
         // Worktrees whose walk has not answered: on a drive that hangs, or just slow. They keep
         // their last known state, and are never mistaken for worktrees that were removed.
         let mut unanswered = std::collections::HashSet::new();
-        let walk_deadline = tokio::time::Instant::now() + WALK_WAIT;
-        for (&i, handle) in walk.iter().zip(handles) {
-            let answered = match handle {
-                None => None,
-                Some(handle) => match tokio::time::timeout_at(walk_deadline, handle).await {
-                    Ok(joined) => Some(joined.map_err(join_err)?),
-                    Err(_) => None,
-                },
-            };
-            match answered {
-                Some(st) => states[i] = Some(st),
+        for (&i, walking) in walk.iter().zip(handles) {
+            match walking.within(WALK_WAIT).await {
+                Some(st) => states[i] = Some(st.map_err(Error::Other)),
                 None => {
                     unanswered.insert(i);
                 }
@@ -1004,6 +1036,32 @@ mod tests {
         let after = lanes.list().await.unwrap();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, before[0].id);
+    }
+
+    /// A daemon start has several jobs asking for the fleet at once. Each must get the lanes: one
+    /// that arrives while another's `git worktree list` is running waits for it. It used to get
+    /// no lanes at all, which the daemon then showed as an empty fleet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn listings_asked_for_at_once_all_see_the_lanes() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        for round in 0..5 {
+            let lanes = Lanes::new(store.clone(), cfg.clone());
+            let asks: Vec<_> = (0..16)
+                .map(|_| {
+                    let lanes = lanes.clone();
+                    tokio::spawn(async move { lanes.list().await.unwrap().len() })
+                })
+                .collect();
+            for ask in asks {
+                assert_eq!(
+                    ask.await.unwrap(),
+                    1,
+                    "round {round}: a listing saw no lanes"
+                );
+            }
+        }
     }
 
     /// A worktree on a drive that has stopped answering: reads of it never return. A named pipe
