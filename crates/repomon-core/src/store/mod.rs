@@ -619,6 +619,18 @@ impl Store {
         worktree_path: String,
     ) -> Result<LaneId> {
         self.call(move |c| {
+            // Look first. An insert that conflicts still takes a number from the
+            // AUTOINCREMENT sequence, and this runs for every lane on every fleet read.
+            let existing: Option<LaneId> = c
+                .query_row(
+                    "SELECT id FROM lanes WHERE repo_id = ?1 AND worktree_path = ?2",
+                    params![repo_id, worktree_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                return Ok(id);
+            }
             c.execute(
                 "INSERT INTO lanes(repo_id, worktree_path, pinned, created_at)
                  VALUES(?1, ?2, 0, ?3)
@@ -4395,6 +4407,28 @@ mod tests {
             s.set_repo_label(9999, Some("x".into())).await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn looking_up_a_known_lane_does_not_use_up_lane_ids() {
+        let s = store().await;
+        let r = s
+            .add_repo(PathBuf::from("/code/a"), "a".into(), None)
+            .await
+            .unwrap();
+        let first = s.get_or_create_lane(r.id, "/code/a".into()).await.unwrap();
+        for _ in 0..50 {
+            s.get_or_create_lane(r.id, "/code/a".into()).await.unwrap();
+        }
+        let next = s
+            .get_or_create_lane(r.id, "/code/a-wt/feat".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            next,
+            first + 1,
+            "fifty lookups of a known lane must not move the id sequence"
+        );
     }
 
     #[tokio::test]
