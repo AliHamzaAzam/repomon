@@ -126,61 +126,6 @@ async fn fleet_should_know(ctx: &Ctx, lane: Option<i64>) {
     }
 }
 
-/// How often every lane's folder is asked whether it still answers.
-const FOLDER_CHECK: Duration = Duration::from_secs(10);
-
-/// Of `folders`, the ones that do not answer right now. A folder already known to be stuck is
-/// answered from memory, and each newly stuck one costs one bounded wait.
-async fn not_answering_among(folders: Vec<PathBuf>) -> Vec<PathBuf> {
-    tokio::task::spawn_blocking(move || {
-        folders
-            .into_iter()
-            .filter(|folder| !repomon_core::fs_health::responsive(folder))
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
-}
-
-/// The lanes whose folder stopped answering, or started again, between two checks.
-fn lanes_that_changed(lanes: &[(i64, PathBuf)], before: &[PathBuf], now: &[PathBuf]) -> Vec<i64> {
-    lanes
-        .iter()
-        .filter(|(_, folder)| before.contains(folder) != now.contains(folder))
-        .map(|(lane, _)| *lane)
-        .collect()
-}
-
-/// Ask every lane's folder, on a timer, whether it still answers. Without this a folder nobody
-/// opens a file in is only found stuck when its cached state runs out, minutes later, and a
-/// client that only reads the fleet shows it as current until then.
-pub async fn folder_watch(ctx: Arc<Ctx>) {
-    let mut tick = tokio::time::interval(FOLDER_CHECK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut stuck: Vec<PathBuf> = Vec::new();
-    loop {
-        tick.tick().await;
-        let lanes: Vec<(i64, PathBuf)> = ctx
-            .overlay_cache
-            .lock()
-            .await
-            .last_known()
-            .map(|(_, lanes)| {
-                lanes
-                    .iter()
-                    .map(|lane| (lane.id, lane.worktree.path.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let now =
-            not_answering_among(lanes.iter().map(|(_, folder)| folder.clone()).collect()).await;
-        for lane in lanes_that_changed(&lanes, &stuck, &now) {
-            fleet_should_know(&ctx, Some(lane)).await;
-        }
-        stuck = now;
-    }
-}
-
 fn unavailable(folder: &Path) -> RpcError {
     RpcError::new(
         FOLDER_UNAVAILABLE,
@@ -320,46 +265,6 @@ mod tests {
         let on_a_mac = unavailable_message(folder, true);
         assert!(on_a_mac.starts_with(&elsewhere));
         assert!(on_a_mac.contains("Privacy & Security > Files and Folders"));
-    }
-
-    /// A lane nobody opens a file in is still found stuck by the timed check, and found
-    /// answering again once it is. A `.git` that is a named pipe with no writer blocks whoever
-    /// opens it, which is how a drive that stopped answering behaves.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn an_idle_folder_that_stops_answering_is_found_by_the_timed_check() {
-        let dir = tempfile::tempdir().unwrap();
-        let fine = dir.path().join("fine");
-        let hung = dir.path().join("hung");
-        std::fs::create_dir_all(&fine).unwrap();
-        std::fs::create_dir_all(&hung).unwrap();
-        let pipe = hung.join(".git");
-        let made = std::process::Command::new("mkfifo")
-            .arg(&pipe)
-            .status()
-            .unwrap();
-        assert!(made.success());
-
-        let lanes = vec![(1, fine.clone()), (2, hung.clone())];
-        let folders = || vec![fine.clone(), hung.clone()];
-        let stuck = not_answering_among(folders()).await;
-        assert_eq!(stuck, vec![hung.clone()]);
-        assert_eq!(lanes_that_changed(&lanes, &[], &stuck), vec![2]);
-        assert!(lanes_that_changed(&lanes, &stuck, &stuck).is_empty());
-
-        // Release the parked read, as the drive coming back would.
-        let writer = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
-        drop(writer);
-        let mut now = stuck.clone();
-        for _ in 0..50 {
-            now = not_answering_among(folders()).await;
-            if now.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(now.is_empty(), "still stuck after release: {now:?}");
-        assert_eq!(lanes_that_changed(&lanes, &stuck, &now), vec![2]);
     }
 
     #[test]

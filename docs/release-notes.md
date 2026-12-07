@@ -117,8 +117,6 @@
 - The Git rail no longer shows the previous lane's branch and history under a lane that failed to load.
 - After Stop Daemon, the stopped strip offers Start daemon. It used to leave no way back short of relaunching
   the app.
-- A lane folder that stops answering is found within about 12 seconds even when nobody opens a file in it. The
-  daemon asks each lane's folder every 10 seconds.
 - Looking up a lane no longer uses up a lane id. New lanes get the next number instead of one in the millions.
 - Copied diagnostics carry the daemon log as plain text, without terminal color codes.
 - The Git rail says "History unavailable." when it could not read a lane, not that the lane has no commits.
