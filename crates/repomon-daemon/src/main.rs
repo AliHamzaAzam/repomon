@@ -49,12 +49,20 @@ fn main() {
     if !bridge {
         runtime.on_thread_start(repomon_core::process::prefer_interactive_scheduling);
     }
-    runtime
+    let runtime = runtime
         .enable_all()
         .build()
-        .expect("build the tokio runtime")
-        .block_on(run());
+        .expect("build the tokio runtime");
+    runtime.block_on(run());
+    // Dropping the runtime waits for every blocking task, and one reading a drive that stopped
+    // answering never ends: the daemon then sat there after `daemon.shutdown`, its socket gone,
+    // until it was killed. Everything that must be finished is finished by the time `run`
+    // returns, so the rest gets a moment and is then left behind.
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
 }
+
+/// How long work still running at shutdown is given to end.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn run() {
     let args = Args::parse();
