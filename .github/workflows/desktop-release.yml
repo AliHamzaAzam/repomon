@@ -56,11 +56,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-14
+          - platform: macos-15
             target: aarch64-apple-darwin
             bundles: dmg
             config: apps/desktop/src-tauri/tauri.release.conf.json
-          - platform: macos-14
+          - platform: macos-15
             target: x86_64-apple-darwin
             bundles: dmg
             config: apps/desktop/src-tauri/tauri.release.conf.json

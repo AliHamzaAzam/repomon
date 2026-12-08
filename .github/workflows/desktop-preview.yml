@@ -65,7 +65,7 @@ jobs:
       matrix:
         include:
           # A universal macOS artifact avoids per-architecture updater-name collisions.
-          - platform: macos-14
+          - platform: macos-15
             target: universal-apple-darwin
             bundles: app,dmg
             config: src-tauri/tauri.preview.conf.json
