@@ -1,6 +1,7 @@
 import { createMemo, createSignal } from "solid-js";
 
 import { daemonCall, subscribeDaemon, type DaemonEvent, type PendingApproval } from "../ipc/rpc";
+import { keepDaemonSubscribed, type DaemonSubscriptionHandle } from "./daemonSubscribe";
 
 /// Actions repomind asked for that the daemon holds until a person releases them: deleting or
 /// merging a lane, or allowing an agent's permission request. The list is the daemon's, kept
@@ -41,7 +42,7 @@ export function createApprovalStore(options: ApprovalStoreOptions = {}) {
   const rejectCall = options.reject ?? ((id) => daemonCall("pending_approval.reject", { id }));
   const subscribe = options.subscribe ?? subscribeDaemon;
   let active = false;
-  let unsubscribe: (() => void) | undefined;
+  let subscription: DaemonSubscriptionHandle | undefined;
 
   const count = createMemo(() => items().length);
 
@@ -52,6 +53,10 @@ export function createApprovalStore(options: ApprovalStoreOptions = {}) {
   }
 
   function onEvent(event: DaemonEvent) {
+    if (event.method === "event.client.lagged") {
+      void refresh().catch(() => undefined);
+      return;
+    }
     if (!EVENTS.has(event.method)) return;
     const approval = (event.params as { approval?: unknown } | null)?.approval;
     if (isPendingApproval(approval)) {
@@ -66,17 +71,17 @@ export function createApprovalStore(options: ApprovalStoreOptions = {}) {
     active = true;
     // An older daemon has no such method: an empty list is the honest answer then.
     await refresh().catch(() => undefined);
-    try {
-      unsubscribe = await subscribe(onEvent);
-    } catch {
-      // Browser-only tests and startup reconnects may not have a Tauri channel yet.
-    }
+    if (!active) return;
+    subscription = keepDaemonSubscribed(subscribe, onEvent, {
+      onRecovered: () => void refresh().catch(() => undefined),
+    });
+    await subscription.ready;
   }
 
   function stop() {
     active = false;
-    unsubscribe?.();
-    unsubscribe = undefined;
+    subscription?.stop();
+    subscription = undefined;
   }
 
   /// Approve or reject one. The row leaves as soon as the daemon answers; a failure (expired,

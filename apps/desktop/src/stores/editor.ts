@@ -1,7 +1,9 @@
 import {
+  createEffect,
   createMemo,
   createRenderEffect,
   createSignal,
+  on,
   onCleanup,
   onMount,
   untrack,
@@ -9,7 +11,9 @@ import {
 
 import type { FileEntry, FileReadResult, Lane } from "../bindings";
 import { translateError, type TranslatedError } from "../ipc/errors";
-import { DaemonRpcError, daemonCall, subscribeDaemon } from "../ipc/rpc";
+import { DaemonRpcError, daemonCall, subscribeDaemon, type DaemonEvent } from "../ipc/rpc";
+import { connectionEpoch } from "./connectionEpoch";
+import { keepDaemonSubscribed, type DaemonSubscriptionHandle } from "./daemonSubscribe";
 import type { FleetStore } from "./fleet";
 
 function readFileState(result: FileReadResult) {
@@ -890,11 +894,29 @@ export function createEditorStore(fleet: FleetStore, options: EditorStoreOptions
     indexCacheByLane.set(laneId, new Set(paths));
   }
 
+  let subscription: DaemonSubscriptionHandle | undefined;
+
+  function resyncActiveLane() {
+    indexCacheByLane.clear();
+    const laneId = activeLaneId;
+    if (laneId == null) return;
+    if (isVisible()) {
+      queueDirReload(laneId, "");
+      for (const dir of expandedDirs()) queueDirReload(laneId, dir);
+    }
+    for (const file of openFiles()) void syncExternalChange(file.path, laneId);
+  }
+
   onMount(() => {
     let active = true;
-    let stop: (() => void) | undefined;
-    void subscribeDaemon((event) => {
-      if (!active || event.method !== "event.file.changed") return;
+
+    const onDaemonEvent = (event: DaemonEvent) => {
+      if (!active) return;
+      if (event.method === "event.client.lagged") {
+        resyncActiveLane();
+        return;
+      }
+      if (event.method !== "event.file.changed") return;
       const params = event.params as {
         lane_id?: number;
         path?: string;
@@ -948,19 +970,39 @@ export function createEditorStore(fleet: FleetStore, options: EditorStoreOptions
         }
         void syncExternalChange(path, laneId);
       }
-    })
-      .then((unsub) => {
-        if (active) stop = unsub;
-        else unsub();
-      })
-      .catch(() => undefined);
+    };
+
+    subscription = keepDaemonSubscribed(subscribeDaemon, onDaemonEvent, {
+      onRecovered: resyncActiveLane,
+    });
 
     onCleanup(() => {
       active = false;
-      if (debounceTimer) clearTimeout(debounceTimer);
-      stop?.();
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      subscription?.stop();
+      subscription = undefined;
     });
   });
+
+  // Wake any pending startup retry immediately once the fleet connects, and resync open
+  // buffers/directories whenever the shared daemon connection re-establishes.
+  createEffect(() => {
+    if (typeof fleet.synced === "function" && fleet.synced()) {
+      subscription?.retryNow();
+    }
+  });
+
+  createEffect(
+    on(connectionEpoch, (current, previous) => {
+      subscription?.retryNow();
+      if (previous !== undefined && current !== previous) {
+        resyncActiveLane();
+      }
+    }),
+  );
 
   const activeFile = createMemo(() => {
     const p = activePath();

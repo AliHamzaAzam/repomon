@@ -10,6 +10,7 @@ import type { PendingDialog } from "../bindings";
 import { desktopSoundPlayer, type SoundCue, type SoundPlayer, type SoundProfile } from "../audio/sound";
 import { setAgentIconOverrides } from "../components/icons";
 import { daemonCall, subscribeDaemon, type ConfigView, type DaemonEvent } from "../ipc/rpc";
+import { keepDaemonSubscribed, type DaemonSubscriptionHandle } from "./daemonSubscribe";
 
 export interface FleetNotification {
   id: string;
@@ -175,7 +176,7 @@ export function createNotificationStore(
   let preferences: SoundPreferences = { ...DEFAULT_SOUND_PREFERENCES };
   let configLoaded = false;
   let active = false;
-  let unsubscribe: (() => void) | undefined;
+  let subscription: DaemonSubscriptionHandle | undefined;
   let repomindHadAttention: boolean | undefined;
   const messageIds = new Set<string>();
   const updateVersions = new Set<string>();
@@ -273,22 +274,27 @@ export function createNotificationStore(
     if (active) return;
     active = true;
     await ensureConfig();
+    if (!active) return;
     let granted = await isPermissionGranted().catch(() => false);
+    if (!active) return;
     if (!granted) {
       granted = await requestPermission().then((permission) => permission === "granted").catch(() => false);
     }
+    if (!active) return;
     setNativeEnabled(granted);
-    try {
-      unsubscribe = await subscribe(onDaemonEvent);
-    } catch {
-      // Browser-only tests and the brief startup gap have no Tauri channel yet.
-    }
+    subscription = keepDaemonSubscribed(subscribe, onDaemonEvent, {
+      onRecovered: () => {
+        configLoaded = false;
+        void ensureConfig();
+      },
+    });
+    await subscription.ready;
   }
 
   function stop() {
     active = false;
-    unsubscribe?.();
-    unsubscribe = undefined;
+    subscription?.stop();
+    subscription = undefined;
   }
 
   async function enableNative() {

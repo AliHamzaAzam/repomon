@@ -15,6 +15,7 @@ import { Dynamic } from "solid-js/web";
 
 import type { FleetStore } from "../stores/fleet";
 import type { EditorStore, FileConflict } from "../stores/editor";
+import { folderAccessHint, formatFolderErrorTooltip, type TranslatedError } from "../ipc/errors";
 import { daemonCall } from "../ipc/rpc";
 import CodeEditor, { type CodeEditorReplaceRequest } from "./CodeEditor";
 import ProjectSearchPanel from "./ProjectSearchPanel";
@@ -741,20 +742,27 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
 
             <Switch>
               <Match when={rootListing()?.status === "error" && rootListing()}>
-                {(entry) => (
-                  <div role="alert" class="flex items-start gap-2 px-1.5 py-1 text-xs text-fault">
-                    <span class="min-w-0 flex-1 break-words">
-                      {(entry() as { status: "error"; error: { friendly: string } }).error.friendly}
-                    </span>
-                    <button
-                      type="button"
-                      class="focus-ring shrink-0 rounded px-1.5 text-[11px] text-muted hover:bg-raised hover:text-foreground"
-                      onClick={() => props.editor.retryDir("")}
-                    >
-                      Retry
-                    </button>
-                  </div>
-                )}
+                {(entry) => {
+                  const err = () => (entry() as { status: "error"; error: TranslatedError }).error;
+                  const hint = () => folderAccessHint(err());
+                  return (
+                    <div role="alert" class="flex items-start gap-2 px-1.5 py-1 text-xs text-fault">
+                      <div class="min-w-0 flex-1 space-y-1 break-words">
+                        <p>{err().friendly}</p>
+                        <Show when={hint()}>
+                          {(msg) => <p class="text-[11px] leading-snug text-muted">{msg()}</p>}
+                        </Show>
+                      </div>
+                      <button
+                        type="button"
+                        class="focus-ring shrink-0 rounded px-1.5 text-[11px] text-muted hover:bg-raised hover:text-foreground"
+                        onClick={() => props.editor.retryDir("")}
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  );
+                }}
               </Match>
               <Match when={lane() && rootListing()?.status !== "loaded"}>
                 <p class="px-1.5 py-1 text-xs text-muted" role="status">
@@ -773,130 +781,155 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
                 // An open folder whose listing failed or has not arrived shows no children, which
                 // reads as an empty folder unless the row says otherwise.
                 const listing = () => (isExpanded() ? dirCache().get(item.path) : undefined);
-                const listingFailed = () => listing()?.status === "error";
+                const listingError = () => {
+                  const l = listing();
+                  return l?.status === "error" ? l.error : null;
+                };
+                const listingFailed = () => listingError() !== null;
+                const listingTooltip = () => {
+                  const err = listingError();
+                  return err ? formatFolderErrorTooltip(err) : item.path;
+                };
+                const listingPrivacyHint = () => folderAccessHint(listingError());
 
                 return (
-                  <div class="group relative flex w-full items-center">
-                    <Show
-                      when={!isRenaming()}
-                      fallback={
-                        <div
-                          class="flex w-full items-center gap-1.5 px-1.5 py-0.5"
-                          style={{ "padding-left": `${item.depth * 14 + 6}px` }}
-                        >
-                          <span class="size-3.5 shrink-0 text-muted">
-                            <Show when={item.isDir} fallback={<IconFile size={12} />}>
-                              <IconFolder size={12} />
-                            </Show>
-                          </span>
-                          <input
-                            type="text"
-                            disabled={inlineRenameInFlight()}
-                            class="focus-ring flex-1 rounded border border-signal bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground disabled:opacity-50"
-                            value={item.name}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && !isImeConfirmation(e)) {
-                                e.preventDefault();
-                                void commitInlineRename(e.currentTarget.value);
-                              } else if (e.key === "Escape") {
-                                e.preventDefault();
-                                setInlineRename(null);
-                              }
-                            }}
-                            onBlur={(e) => void commitInlineRename(e.currentTarget.value)}
-                            ref={(el) => setTimeout(() => el?.select(), 0)}
-                          />
-                        </div>
-                      }
-                    >
-                      <button
-                        type="button"
-                        class={`focus-ring flex min-w-0 flex-1 items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs transition-colors ${
-                          isActive()
-                            ? "bg-accent/15 font-medium text-accent"
-                            : isFocused()
-                            ? "bg-raised/70 text-foreground"
-                            : "text-foreground/80 hover:bg-raised/40 hover:text-foreground"
-                        }`}
-                        style={{ "padding-left": `${item.depth * 14 + 6}px` }}
-                        onClick={() => {
-                          setFocusedTreeIndex(idx());
-                          if (listingFailed()) {
-                            props.editor.retryDir(item.path);
-                          } else if (item.isDir) {
-                            props.editor.toggleDir(item.path);
-                          } else {
-                            void props.editor.openFile(item.path);
-                          }
-                        }}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          contextMenuOpener = e.currentTarget as HTMLElement;
-                          setContextMenu({
-                            x: e.clientX,
-                            y: e.clientY,
-                            path: item.path,
-                            isDir: item.isDir,
-                            name: item.name,
-                            depth: item.depth,
-                          });
-                        }}
-                        title={item.path}
-                      >
-                        <Show
-                          when={item.isDir}
-                          fallback={
-                            <span class="size-3.5 shrink-0 text-muted">
-                              <Dynamic component={Icon()} size={12} />
-                            </span>
-                          }
-                        >
-                          <span class="size-3 shrink-0 text-muted/60">
-                            <Show when={isExpanded()} fallback={<IconChevronRight size={10} />}>
-                              <IconChevronDown size={10} />
-                            </Show>
-                          </span>
-                          <span class="size-3.5 shrink-0 text-accent/70">
-                            <Show when={isExpanded()} fallback={<IconFolder size={12} />}>
-                              <IconFolderOpen size={12} />
-                            </Show>
-                          </span>
-                        </Show>
-                        <span class="truncate font-mono text-[11px]">{item.name}</span>
-                        <Show when={listingFailed()}>
-                          <span
-                            class="shrink-0 text-[10px] text-fault"
-                            title={(listing() as { error: { friendly: string } }).error.friendly}
+                  <div class="w-full">
+                    <div class="group relative flex w-full items-center">
+                      <Show
+                        when={!isRenaming()}
+                        fallback={
+                          <div
+                            class="flex w-full items-center gap-1.5 px-1.5 py-0.5"
+                            style={{ "padding-left": `${item.depth * 14 + 6}px` }}
                           >
-                            could not open · retry
-                          </span>
-                        </Show>
-                        <Show when={listing()?.status === "loading"}>
-                          <span class="shrink-0 text-[10px] text-muted">loading…</span>
-                        </Show>
-                      </button>
-
-                      <button
-                        type="button"
-                        class="focus-ring mr-1 flex size-5 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-raised hover:text-foreground"
-                        title="File actions"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          contextMenuOpener = e.currentTarget as HTMLElement;
-                          const rect = e.currentTarget.getBoundingClientRect();
-                          setContextMenu({
-                            x: rect.right,
-                            y: rect.bottom,
-                            path: item.path,
-                            isDir: item.isDir,
-                            name: item.name,
-                            depth: item.depth,
-                          });
-                        }}
+                            <span class="size-3.5 shrink-0 text-muted">
+                              <Show when={item.isDir} fallback={<IconFile size={12} />}>
+                                <IconFolder size={12} />
+                              </Show>
+                            </span>
+                            <input
+                              type="text"
+                              disabled={inlineRenameInFlight()}
+                              class="focus-ring flex-1 rounded border border-signal bg-background px-1.5 py-0.5 font-mono text-[11px] text-foreground disabled:opacity-50"
+                              value={item.name}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !isImeConfirmation(e)) {
+                                  e.preventDefault();
+                                  void commitInlineRename(e.currentTarget.value);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setInlineRename(null);
+                                }
+                              }}
+                              onBlur={(e) => void commitInlineRename(e.currentTarget.value)}
+                              ref={(el) => setTimeout(() => el?.select(), 0)}
+                            />
+                          </div>
+                        }
                       >
-                        <IconMoreVertical size={12} />
-                      </button>
+                        <button
+                          type="button"
+                          class={`focus-ring flex min-w-0 flex-1 items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-xs transition-colors ${
+                            isActive()
+                              ? "bg-accent/15 font-medium text-accent"
+                              : isFocused()
+                              ? "bg-raised/70 text-foreground"
+                              : "text-foreground/80 hover:bg-raised/40 hover:text-foreground"
+                          }`}
+                          style={{ "padding-left": `${item.depth * 14 + 6}px` }}
+                          onClick={() => {
+                            setFocusedTreeIndex(idx());
+                            if (listingFailed()) {
+                              props.editor.retryDir(item.path);
+                            } else if (item.isDir) {
+                              props.editor.toggleDir(item.path);
+                            } else {
+                              void props.editor.openFile(item.path);
+                            }
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            contextMenuOpener = e.currentTarget as HTMLElement;
+                            setContextMenu({
+                              x: e.clientX,
+                              y: e.clientY,
+                              path: item.path,
+                              isDir: item.isDir,
+                              name: item.name,
+                              depth: item.depth,
+                            });
+                          }}
+                          title={listingTooltip()}
+                        >
+                          <Show
+                            when={item.isDir}
+                            fallback={
+                              <span class="size-3.5 shrink-0 text-muted">
+                                <Dynamic component={Icon()} size={12} />
+                              </span>
+                            }
+                          >
+                            <span class="size-3.5 shrink-0 text-muted/60">
+                              <Show when={isExpanded()} fallback={<IconChevronRight size={10} />}>
+                                <IconChevronDown size={10} />
+                              </Show>
+                            </span>
+                            <span class="size-3.5 shrink-0 text-accent/70">
+                              <Show when={isExpanded()} fallback={<IconFolder size={12} />}>
+                                <IconFolderOpen size={12} />
+                              </Show>
+                            </span>
+                          </Show>
+                          <span class="truncate font-mono text-[11px]">{item.name}</span>
+                          <Show when={listingFailed()}>
+                            <span
+                              class="shrink-0 text-[10px] text-fault"
+                              title={listingTooltip()}
+                            >
+                              could not open · retry
+                            </span>
+                          </Show>
+                          <Show when={listing()?.status === "loading"}>
+                            <span class="shrink-0 text-[10px] text-muted">loading…</span>
+                          </Show>
+                        </button>
+
+                        <button
+                          type="button"
+                          class="focus-ring mr-1 flex size-5 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-raised hover:text-foreground"
+                          title="File actions"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            contextMenuOpener = e.currentTarget as HTMLElement;
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setContextMenu({
+                              x: rect.right,
+                              y: rect.bottom,
+                              path: item.path,
+                              isDir: item.isDir,
+                              name: item.name,
+                              depth: item.depth,
+                            });
+                          }}
+                        >
+                          <IconMoreVertical size={12} />
+                        </button>
+                      </Show>
+                    </div>
+                    <Show when={listingError()}>
+                      {(err) => (
+                        <div
+                          role="alert"
+                          class="space-y-0.5 py-0.5 pr-2 text-[10px] leading-snug text-fault/90"
+                          style={{ "padding-left": `${(item.depth + 1) * 14 + 6}px` }}
+                        >
+                          <p class="break-words">{err().friendly}</p>
+                          <Show when={listingPrivacyHint()}>
+                            {(hint) => <p class="break-words text-muted">{hint()}</p>}
+                          </Show>
+                        </div>
+                      )}
                     </Show>
                   </div>
                 );
@@ -1023,16 +1056,33 @@ export default function EditorWorkspace(props: EditorWorkspaceProps) {
                 <Show
                   when={!file().loadError}
                   fallback={
-                    <div class="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center">
+                    <div
+                      class="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center"
+                      role="alert"
+                    >
                       <p class="text-xs font-medium text-foreground">Cannot open file</p>
-                      <p class="max-w-[260px] text-xs text-muted">{file().loadError?.friendly}</p>
-                      <button
-                        type="button"
-                        class="focus-ring rounded border border-line px-3 py-1 text-xs font-medium text-foreground hover:bg-raised"
-                        onClick={() => requestClose(file().path)}
-                      >
-                        Close tab
-                      </button>
+                      <p class="max-w-[320px] text-xs text-muted">{file().loadError?.friendly}</p>
+                      <Show when={folderAccessHint(file().loadError)}>
+                        {(hint) => (
+                          <p class="max-w-[320px] text-[11px] leading-snug text-muted/90">{hint()}</p>
+                        )}
+                      </Show>
+                      <div class="mt-1 flex items-center gap-2">
+                        <button
+                          type="button"
+                          class="focus-ring rounded border border-signal/40 bg-signal/10 px-3 py-1 text-xs font-medium text-signal transition-colors hover:bg-signal/20"
+                          onClick={() => void props.editor.reloadFile(file().path)}
+                        >
+                          Retry
+                        </button>
+                        <button
+                          type="button"
+                          class="focus-ring rounded border border-line px-3 py-1 text-xs font-medium text-foreground transition-colors hover:bg-raised"
+                          onClick={() => requestClose(file().path)}
+                        >
+                          Close tab
+                        </button>
+                      </div>
                     </div>
                   }
                 >

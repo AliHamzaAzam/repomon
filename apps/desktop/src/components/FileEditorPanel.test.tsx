@@ -556,4 +556,31 @@ describe("FileEditorPanel lane switching", () => {
     expect(await screen.findByTitle("a.ts")).toBeInTheDocument();
     expect(screen.getByTitle("Unsaved changes")).toBeInTheDocument();
   });
+
+  it("offers a working Retry button beside Close tab when file.read fails", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => ({
+        entries: [entry({ name: "a.ts", path: "a.ts", is_dir: false, size: 12 })],
+        truncated: false,
+      }),
+      "file.read": () => {
+        if (fail) throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        return { content: "const recovered = 1;", mtime_ms: 1000, size: 20, truncated: false };
+      },
+    });
+
+    const { container } = render(() => <FileEditorPanel fleet={fleetWith(lane())} />);
+    fireEvent.click(await screen.findByText("a.ts"));
+
+    expect(await screen.findByText("Can't open this file")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close tab" })).toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(container.querySelector(".cm-content")?.textContent).toContain("const recovered = 1;");
+    });
+    expect(screen.queryByText("Can't open this file")).not.toBeInTheDocument();
+  });
 });

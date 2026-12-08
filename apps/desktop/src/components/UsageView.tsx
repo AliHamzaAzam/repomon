@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 
 import type { UsageBucket, UsageFinding, UsageGroupBy, UsageSessionRow } from "../bindings";
 import type { FleetStore } from "../stores/fleet";
+import { keepDaemonSubscribed } from "../stores/daemonSubscribe";
 import { sessionDurationMs, type SessionSort, type UsageStore } from "../stores/usage";
 import {
   IconCheck,
@@ -193,17 +194,19 @@ export default function UsageView(props: UsageViewProps) {
 
   onMount(() => {
     void store.refresh();
-    let stop: (() => void) | undefined;
-    let active = true;
-    void store.subscribe?.((event) => {
-      if (event.method === "event.usage.changed") void store.refresh();
-    }).then((off) => {
-      if (active) stop = off;
-      else off();
-    });
+    const subscribe = store.subscribe;
+    if (!subscribe) return;
+    const subscription = keepDaemonSubscribed(
+      subscribe,
+      (event) => {
+        if (event.method === "event.usage.changed" || event.method === "event.client.lagged") {
+          void store.refresh();
+        }
+      },
+      { onRecovered: () => void store.refresh() },
+    );
     onCleanup(() => {
-      active = false;
-      stop?.();
+      subscription.stop();
     });
   });
 

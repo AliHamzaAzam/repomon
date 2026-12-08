@@ -1031,6 +1031,9 @@ export default function TerminalPane(props: TerminalPaneProps) {
       // Establish the pane's authoritative grid before the first checkpoint is painted. Painting
       // at one width and resizing afterward corrupts cursor-relative full-screen output.
       await syncSize?.();
+      // The pane may unmount while `syncSize` is awaiting the daemon; bail before attaching
+      // window listeners or starting the watch loop so nothing leaks past `onCleanup`.
+      if (disposed || !terminal || !container?.isConnected) return;
       setReady(true);
 
       let currentFontFamily = initialApp.fontFamily;
@@ -1062,6 +1065,10 @@ export default function TerminalPane(props: TerminalPaneProps) {
       // close that arrives with the first frames is acted on once that run has settled.
       let closedRun = 0;
       const waitForRetry = (ms: number) => new Promise<void>((resolve) => {
+        if (disposed) {
+          resolve();
+          return;
+        }
         const timer = setTimeout(done, ms);
         function done() {
           clearTimeout(timer);
@@ -1196,7 +1203,9 @@ export default function TerminalPane(props: TerminalPaneProps) {
     }
     clearWebglTimers();
     requestSync = undefined;
+    syncSize = undefined;
     wakeWatchRetry?.();
+    wakeWatchRetry = undefined;
     input?.dispose();
     input = undefined;
     void stopWatch?.();

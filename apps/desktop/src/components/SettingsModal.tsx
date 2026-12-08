@@ -216,6 +216,8 @@ export default function SettingsModal(props: SettingsModalProps) {
     if (requested) setTab(requested);
   });
   const [config, setConfig] = createSignal<ConfigView | null>(null);
+  const [configLoading, setConfigLoading] = createSignal(true);
+  const [configError, setConfigError] = createSignal<string | null>(null);
   const [agents, setAgents] = createSignal<AgentChoice[]>([]);
   const [error, setError] = createSignal<string | null>(null);
   const [status, setStatus] = createSignal<string | null>(null);
@@ -237,14 +239,23 @@ export default function SettingsModal(props: SettingsModalProps) {
   const [customAgentError, setCustomAgentError] = createSignal<string | null>(null);
   const [customAgentSuccess, setCustomAgentSuccess] = createSignal<string | null>(null);
 
-  onMount(() => {
-    void daemonCall("config.get").then((cfg) => {
+  async function loadConfig() {
+    setConfigLoading(true);
+    setConfigError(null);
+    try {
+      const cfg = await daemonCall("config.get");
       setConfig(cfg);
       if (cfg.agent_icons) setAgentIconOverrides(cfg.agent_icons);
-    }).catch((cause: unknown) => {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    });
-    void daemonCall("agent.detect").then(setAgents).catch(() => undefined);
+      void daemonCall("agent.detect").then(setAgents).catch(() => undefined);
+    } catch (cause: unknown) {
+      setConfigError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setConfigLoading(false);
+    }
+  }
+
+  onMount(() => {
+    void loadConfig();
   });
 
   async function loadRemoteDevices() {
@@ -258,8 +269,9 @@ export default function SettingsModal(props: SettingsModalProps) {
     }
   }
 
+  const hasConfig = createMemo(() => config() !== null);
   createEffect(() => {
-    if (tab() === "remote") void loadRemoteDevices();
+    if (tab() === "remote" && hasConfig()) void loadRemoteDevices();
   });
 
   async function executeRevokeRemoteDevice(name: string) {
@@ -649,6 +661,56 @@ export default function SettingsModal(props: SettingsModalProps) {
     </>
   );
 
+  const daemonConfigFallback = (): JSX.Element => (
+    <Show
+      when={!configLoading()}
+      fallback={<p class="text-xs text-muted">Loading settings…</p>}
+    >
+      <div
+        class="rounded-xl border border-line bg-surface/60 p-4 space-y-3"
+        role="status"
+        data-testid="daemon-unavailable-settings"
+      >
+        <div class="space-y-1">
+          <p class="text-xs font-semibold text-foreground">Daemon unavailable</p>
+          <p class="text-xs text-muted">
+            Connect or start the daemon to view and change these settings.
+          </p>
+          <Show when={configError()}>
+            {(msg) => (
+              <p class="font-mono text-[11px] text-muted break-words">{msg()}</p>
+            )}
+          </Show>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="focus-ring rounded-lg border border-signal/40 bg-signal/10 px-3 py-1.5 text-xs font-medium text-signal transition-colors hover:bg-signal/20 cursor-pointer"
+            onClick={() => void loadConfig()}
+          >
+            Retry
+          </button>
+          <Show when={tab() !== "system"}>
+            <button
+              type="button"
+              class="focus-ring rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-foreground transition-colors hover:bg-raised cursor-pointer"
+              onClick={() => setTab("system")}
+            >
+              Open System Health
+            </button>
+          </Show>
+        </div>
+      </div>
+    </Show>
+  );
+
+  const isDaemonConfigTab = () =>
+    tab() === "usage"
+    || tab() === "agents"
+    || tab() === "notifications"
+    || tab() === "appearance"
+    || tab() === "remote";
+
   return (
     <Modal title="Settings" subtitle="Preferences are stored by the daemon and shared with the TUI." width={tab() === "usage" ? "min(70rem, 95vw)" : "min(56rem, 95vw)"} onClose={props.onClose} footer={footer()}>
       <div class="sticky -top-4 z-10 -mx-5 -mt-4 mb-5 border-b border-line bg-surface/95 px-5 pt-3 pb-2.5 backdrop-blur">
@@ -744,55 +806,59 @@ export default function SettingsModal(props: SettingsModalProps) {
       <Show when={error()}>
         <p class="mb-4 rounded-xl border border-fault/30 bg-fault/8 p-3 text-xs text-fault">{error()}</p>
       </Show>
-      <Show when={config()} fallback={<p class="text-xs text-muted">Loading settings…</p>}>
-        {(settings) => (
-          // A floor on the body height keeps the modal from collapsing and re-centering when a
-          // short tab (Policies with no rules, Remote with no devices) follows a tall one.
-          <div class="min-h-[26rem] space-y-6" ref={settingsBody}>
-            <Show when={tab() === "general"}>
-              <section class="space-y-4">
-                <p class="settings-heading">General Configuration</p>
-                <Select
-                  label="Default Agent Runtime"
-                  value={String(settings().default_agent ?? "")}
-                  options={agentSelectOptions(agents(), settings().default_agent)}
-                  onChange={(value) => patch({ default_agent: value || null })}
-                />
-                <TextField label="Worktree Template" value={settings().worktree_template} onInput={(value) => patch({ worktree_template: value }, true)} />
-                <TextField label="Auto-continue Message" value={settings().auto_continue_message} onInput={(value) => patch({ auto_continue_message: value }, true)} />
-                <div class="grid gap-2 sm:grid-cols-2">
-                  <Switch
-                    label="Auto-collapse lanes with no active agent"
-                    description={AUTO_COLLAPSE_DESCRIPTION}
-                    checked={autoCollapseEmpty()}
-                    onChange={(value) => {
-                      setAutoCollapseEmpty(value);
-                      saveAutoCollapseEmptyLanes(value);
-                    }}
+      {/* A floor on the body height keeps the modal from collapsing and re-centering when a
+          short tab (Policies with no rules, Remote with no devices) follows a tall one. */}
+      <div class="min-h-[26rem] space-y-6" ref={settingsBody}>
+        <Show when={tab() === "general"}>
+          <Show when={config()} fallback={daemonConfigFallback()}>
+            {(settings) => (
+              <>
+                <section class="space-y-4">
+                  <p class="settings-heading">General Configuration</p>
+                  <Select
+                    label="Default Agent Runtime"
+                    value={String(settings().default_agent ?? "")}
+                    options={agentSelectOptions(agents(), settings().default_agent)}
+                    onChange={(value) => patch({ default_agent: value || null })}
                   />
-                  <For each={GENERAL_TOGGLES}>
-                    {([key, label, description]) => <Switch label={label} description={description} checked={Boolean(settings()[key])} onChange={(value) => patch({ [key]: value } as Partial<ConfigView>)} />}
-                  </For>
-                </div>
-              </section>
+                  <TextField label="Worktree Template" value={settings().worktree_template} onInput={(value) => patch({ worktree_template: value }, true)} />
+                  <TextField label="Auto-continue Message" value={settings().auto_continue_message} onInput={(value) => patch({ auto_continue_message: value }, true)} />
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <Switch
+                      label="Auto-collapse lanes with no active agent"
+                      description={AUTO_COLLAPSE_DESCRIPTION}
+                      checked={autoCollapseEmpty()}
+                      onChange={(value) => {
+                        setAutoCollapseEmpty(value);
+                        saveAutoCollapseEmptyLanes(value);
+                      }}
+                    />
+                    <For each={GENERAL_TOGGLES}>
+                      {([key, label, description]) => <Switch label={label} description={description} checked={Boolean(settings()[key])} onChange={(value) => patch({ [key]: value } as Partial<ConfigView>)} />}
+                    </For>
+                  </div>
+                </section>
 
-              <section class="space-y-3 border-t border-line/70 pt-5">
-                <p class="settings-heading">Repomind Orchestration</p>
-                <Select
-                  label="Repomind Orchestrator Runtime"
-                  value={String(settings().orchestrator_agent ?? "")}
-                  options={agentSelectOptions(agents(), settings().orchestrator_agent)}
-                  onChange={(value) => patch({ orchestrator_agent: value || null })}
-                />
-                <TextField
-                  label="Repomind Model"
-                  value={String(settings().orchestrator_model ?? "")}
-                  placeholder="opus / sonnet"
-                  onInput={(value) => patch({ orchestrator_model: value || null }, true)}
-                />
-              </section>
+                <section class="space-y-3 border-t border-line/70 pt-5">
+                  <p class="settings-heading">Repomind Orchestration</p>
+                  <Select
+                    label="Repomind Orchestrator Runtime"
+                    value={String(settings().orchestrator_agent ?? "")}
+                    options={agentSelectOptions(agents(), settings().orchestrator_agent)}
+                    onChange={(value) => patch({ orchestrator_agent: value || null })}
+                  />
+                  <TextField
+                    label="Repomind Model"
+                    value={String(settings().orchestrator_model ?? "")}
+                    placeholder="opus / sonnet"
+                    onInput={(value) => patch({ orchestrator_model: value || null }, true)}
+                  />
+                </section>
+              </>
+            )}
+          </Show>
 
-              <section class="space-y-3 border-t border-line/70 pt-5">
+          <section class="space-y-3 border-t border-line/70 pt-5">
                 <p class="settings-heading">Software Updates</p>
                 <div class="flex items-center gap-3">
                   <button
@@ -899,6 +965,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                               const { startDaemon } = await import("../ipc/daemonControl");
                               await startDaemon();
                               setDaemonInfo((prev) => prev ? { ...prev, status: "running" } : prev);
+                              if (!config()) void loadConfig();
                             } catch (e) {
                               setError(e instanceof Error ? e.message : String(e));
                             } finally {
@@ -934,6 +1001,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                               try {
                                 const { restartDaemon } = await import("../ipc/daemonControl");
                                 await restartDaemon();
+                                if (!config()) void loadConfig();
                               } catch (e) {
                                 setError(e instanceof Error ? e.message : String(e));
                               } finally {
@@ -1018,13 +1086,17 @@ export default function SettingsModal(props: SettingsModalProps) {
               <SystemHealthView onConfigureCustomAgents={() => setTab("agents")} />
             </Show>
 
-            <Show when={tab() === "usage"}>
-              <UsageSettingsView
-                settings={settings()}
-                patch={patch}
-                initialFilter={props.initialUsageFilter}
-              />
-            </Show>
+            <Show when={isDaemonConfigTab()}>
+              <Show when={config()} fallback={daemonConfigFallback()}>
+                {(settings) => (
+                  <>
+                    <Show when={tab() === "usage"}>
+                      <UsageSettingsView
+                        settings={settings()}
+                        patch={patch}
+                        initialFilter={props.initialUsageFilter}
+                      />
+                    </Show>
 
             <Show when={tab() === "agents"}>
               <div class="space-y-6">
@@ -1849,6 +1921,10 @@ export default function SettingsModal(props: SettingsModalProps) {
                 </section>
               </div>
             </Show>
+                  </>
+                )}
+              </Show>
+            </Show>
 
             <Show when={tab() === "policies"}>
               <PolicySettings initialSection={props.initialPolicySection} />
@@ -1860,9 +1936,7 @@ export default function SettingsModal(props: SettingsModalProps) {
                 <KeyboardHelp />
               </section>
             </Show>
-          </div>
-        )}
-      </Show>
+      </div>
 
       <Show when={pickerAgent()}>
         {(targetAgent) => {

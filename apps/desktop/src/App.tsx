@@ -297,16 +297,20 @@ function App(props: AppProps) {
     }
   });
 
-  // Switching lanes should surface that lane's agent session, not leave the Extensions
-  // panel covering it.
+  // Switching lanes should surface that lane's agent session, not leave Extensions or Usage
+  // covering it. Leaving for Home also clears the center Editor overlay so Home is visible.
   createEffect(() => {
     fleet.selectedLaneId();
     setExtensionsOpen(false);
+    setUsageOpen(false);
+    if (fleet.homeSelected()) workspace.setEditorWorkspace(false);
   });
 
   createEffect(() => {
     // Notify terminal panes whenever sibling panels or fullscreens change dimensions
     extensionsOpen();
+    usageOpen();
+    workspace.editorWorkspace();
     repomindOpen();
     repomindFull();
     notifyLayoutChanged();
@@ -315,6 +319,8 @@ function App(props: AppProps) {
   createEffect(() => {
     if (!workspace.multitasking()) return;
     setExtensionsOpen(false);
+    setUsageOpen(false);
+    workspace.setEditorWorkspace(false);
     setRepomindOpen(false);
     setRepomindFull(false);
     persistRepomindOpen(false);
@@ -349,7 +355,40 @@ function App(props: AppProps) {
   // Multitasking spans the whole fleet rather than one lane, so it keeps its own view regardless
   // of selection; the home screen only replaces the single-lane view.
   const homeShown = () => !workspace.multitasking() && fleet.selectedLaneId() === null;
-  const bayOverlayOpen = () => extensionsOpen() || workspace.editorWorkspace();
+  const bayOverlayOpen = () => extensionsOpen() || usageOpen() || workspace.editorWorkspace();
+
+  const closeBayOverlays = () => {
+    setExtensionsOpen(false);
+    setUsageOpen(false);
+    workspace.setEditorWorkspace(false);
+  };
+
+  const openHome = () => {
+    workspace.setMultitasking(false);
+    closeBayOverlays();
+    setRepomindFull(false);
+    fleet.selectHome();
+  };
+
+  const toggleUsage = () => {
+    const next = !usageOpen();
+    if (next) {
+      workspace.setMultitasking(false);
+      setExtensionsOpen(false);
+      workspace.setEditorWorkspace(false);
+    }
+    setUsageOpen(next);
+  };
+
+  const toggleExtensions = () => {
+    const next = !extensionsOpen();
+    if (next) {
+      workspace.setMultitasking(false);
+      setUsageOpen(false);
+      workspace.setEditorWorkspace(false);
+    }
+    setExtensionsOpen(next);
+  };
 
   const toggleEditor = () => {
     if (workspace.editorWorkspace()) {
@@ -359,6 +398,8 @@ function App(props: AppProps) {
       persistRepomindOpen(false);
     } else {
       workspace.setMultitasking(false);
+      setExtensionsOpen(false);
+      setUsageOpen(false);
       setRepomindOpen(false);
       persistRepomindOpen(false);
       workspace.setEditorWorkspace(true);
@@ -374,14 +415,10 @@ function App(props: AppProps) {
       case "panel.settings": actions.openSettings(); return true;
       case "panel.multitasking": workspace.toggleMultitasking(); return true;
       case "panel.extensions":
-        workspace.setMultitasking(false);
-        setUsageOpen(false);
-        setExtensionsOpen((open) => !open);
+        toggleExtensions();
         return true;
       case "panel.usage":
-        workspace.setMultitasking(false);
-        setExtensionsOpen(false);
-        setUsageOpen((open) => !open);
+        toggleUsage();
         return true;
       case "panel.git": openPanelTab("git"); return true;
       case "panel.editor": openPanelTab("editor"); return true;
@@ -436,7 +473,7 @@ function App(props: AppProps) {
       case "layout.focused": workspace.chooseLayout("focused"); break;
       case "layout.split": workspace.chooseLayout("split"); break;
       case "layout.grid": workspace.chooseLayout("grid"); break;
-      case "fleet.home": fleet.selectHome(); break;
+      case "fleet.home": openHome(); break;
       case "fleet.filter": searchInput?.focus(); break;
       case "fleet.urgent": fleet.setUrgentOnly(!fleet.urgentOnly()); break;
       case "fleet.refresh": void fleet.refresh(); break;
@@ -610,6 +647,56 @@ function App(props: AppProps) {
     return [shown, "Agents keep running in tmux."].filter(Boolean).join(" ");
   };
 
+  // One source of truth for sidebar header and footer repo/lane counts. When hidden repos or
+  // controller lanes make the visible sidebar subset smaller than the daemon's tracked total,
+  // both surfaces show matching visible/total counts and the same tooltip breakdown.
+  const fleetSummary = createMemo(() => {
+    const visibleRepos = fleet.visibleRepos().length;
+    const visibleLanes = fleet.fleetLanes().length;
+    const hiddenRepos = fleet.hiddenRepos().length;
+    const daemonRepos = daemonStats.status()?.repos ?? 0;
+    const totalRepos = fleet.synced()
+      ? Math.max(fleet.repos().length, daemonRepos)
+      : daemonRepos;
+    const totalLanes = fleet.lanes().length;
+    const hiddenLanes = Math.max(0, totalLanes - fleet.unhiddenLanes().length);
+    const controllerLanes = fleet.controllerLanes().length;
+    const hasDifference = visibleRepos !== totalRepos || visibleLanes !== totalLanes;
+
+    const repoCountLabel = visibleRepos === totalRepos
+      ? plural(totalRepos, "repo")
+      : `${visibleRepos}/${totalRepos} ${totalRepos === 1 ? "repo" : "repos"}`;
+    const laneCountLabel = visibleLanes === totalLanes
+      ? plural(totalLanes, "lane")
+      : `${visibleLanes}/${totalLanes} ${totalLanes === 1 ? "lane" : "lanes"}`;
+    const label = `${repoCountLabel} · ${laneCountLabel}`;
+
+    const breakdown: string[] = [
+      `Sidebar: ${plural(visibleRepos, "visible repo")} · ${plural(visibleLanes, "lane")}`,
+    ];
+    if (hiddenRepos > 0) {
+      breakdown.push(
+        `Hidden: ${plural(hiddenRepos, "repo")}${hiddenLanes > 0 ? ` (${plural(hiddenLanes, "lane")})` : ""}`,
+      );
+    }
+    if (controllerLanes > 0) {
+      breakdown.push(`Repomind: ${plural(controllerLanes, "controller lane")}`);
+    }
+    if (hasDifference) {
+      breakdown.push(`Daemon total: ${plural(totalRepos, "repo")} · ${plural(totalLanes, "lane")}`);
+    }
+
+    return {
+      visibleRepos,
+      visibleLanes,
+      hiddenRepos,
+      totalRepos,
+      totalLanes,
+      label,
+      title: breakdown.join("\n"),
+    };
+  });
+
   // Toasts: a failed action, and the one-line notice for a lane that stopped being reported.
   // Fleet load failures are not toasts; the strip above owns them, so a struggling daemon does
   // not raise a new alert on every poll.
@@ -724,11 +811,7 @@ function App(props: AppProps) {
             class={`focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium transition-colors ${
               usageOpen() ? "bg-raised text-signal" : "text-muted hover:text-foreground"
             }`}
-            onClick={() => {
-              workspace.setMultitasking(false);
-              setExtensionsOpen(false);
-              setUsageOpen((open) => !open);
-            }}
+            onClick={toggleUsage}
             aria-pressed={usageOpen()}
             aria-label="Usage"
             title={`Usage (${chordFor("panel.usage")})`}
@@ -765,10 +848,7 @@ function App(props: AppProps) {
                 ? "bg-raised text-signal"
                 : "text-muted hover:text-foreground"
             }`}
-            onClick={() => {
-              workspace.setMultitasking(false);
-              setExtensionsOpen(!extensionsOpen());
-            }}
+            onClick={toggleExtensions}
             aria-pressed={extensionsOpen()}
             aria-label="Extensions"
             title={`Extensions (${chordFor("panel.extensions")})`}
@@ -795,7 +875,7 @@ function App(props: AppProps) {
             <button
               type="button"
               class="focus-ring flex h-7 items-center gap-1.5 rounded-md px-2 text-xs font-medium text-attention transition-colors hover:text-foreground"
-              onClick={() => fleet.selectHome()}
+              onClick={openHome}
               aria-label={`${approvals.count()} waiting for your approval`}
               title="repomind is waiting for your approval. Open Home to approve or reject."
             >
@@ -881,6 +961,7 @@ function App(props: AppProps) {
                   type="button"
                   class="connection-strip__action focus-ring"
                   onClick={() => actions.openSettingsTab("system")}
+                  title="Open System Health and daemon diagnostics"
                 >
                   System health
                 </button>
@@ -894,7 +975,7 @@ function App(props: AppProps) {
                   </div>
                 )}
               </Show>
-              <Show when={connection().phase === "retrying" || connection().phase === "stopped"}>
+              <Show when={connection().phase !== "connected"}>
                 <div class="connection-strip__trouble">
                   <Show when={connection().message}>
                     {(msg) => <span class="connection-strip__message" title={msg()}>{msg()}</span>}
@@ -925,13 +1006,16 @@ function App(props: AppProps) {
         >
           <div class="panel-header">
             <span class="section-label">Fleet</span>
-            <span class="font-mono text-[10px] text-muted">
+            <span
+              class="min-w-0 truncate font-mono text-[10px] text-muted"
+              title={fleet.synced() ? fleetSummary().title : undefined}
+            >
               {/* No counts before the first snapshot: "0 repos" would be a guess, not a fact. */}
               {!fleet.synced()
                 ? ""
                 : degraded() && asOf()
-                  ? `${plural(fleet.fleetLanes().length, "lane")} · as of ${asOf()}`
-                  : `${plural(fleet.visibleRepos().length, "repo")} · ${plural(fleet.fleetLanes().length, "lane")}`}
+                  ? `${plural(fleetSummary().visibleLanes, "lane")} · as of ${asOf()}`
+                  : fleetSummary().label}
             </span>
           </div>
           <FleetSidebar
@@ -943,11 +1027,16 @@ function App(props: AppProps) {
             onOpenRepomindPanel={() => openPanelTab("repomind")}
             onOpenEditor={() => {
               workspace.setMultitasking(false);
+              setExtensionsOpen(false);
+              setUsageOpen(false);
               setRepomindOpen(false);
               persistRepomindOpen(false);
               workspace.setEditorWorkspace(true);
             }}
             onOpenExtensions={(repoId) => {
+              workspace.setMultitasking(false);
+              setUsageOpen(false);
+              workspace.setEditorWorkspace(false);
               ext.setScope({ scope: "repo", repo_id: repoId });
               setExtensionsOpen(true);
             }}
@@ -972,6 +1061,8 @@ function App(props: AppProps) {
               onEnsureEditorOpen={() => {
                 if (!isEditorActive()) {
                   workspace.setMultitasking(false);
+                  setExtensionsOpen(false);
+                  setUsageOpen(false);
                   setRepomindOpen(false);
                   persistRepomindOpen(false);
                   workspace.setEditorWorkspace(true);
@@ -1045,6 +1136,8 @@ function App(props: AppProps) {
                   workspace={workspace}
                   onEnsureEditorOpen={() => {
                     workspace.setMultitasking(false);
+                    setExtensionsOpen(false);
+                    setUsageOpen(false);
                     workspace.setEditorWorkspace(true);
                   }}
                   repomind={repomind}
@@ -1069,6 +1162,8 @@ function App(props: AppProps) {
             onEnsureEditorOpen={() => {
               setRepomindFull(false);
               workspace.setMultitasking(false);
+              setExtensionsOpen(false);
+              setUsageOpen(false);
               workspace.setEditorWorkspace(true);
             }}
           />
@@ -1108,12 +1203,11 @@ function App(props: AppProps) {
           <Show when={daemonStats.status()}>
             {(daemon) => (
               <>
-                {/* Lanes are the listed ones, what the sidebar counts: the daemon's own count is
-                    database rows, long-gone lanes included. Until the fleet has loaded there is
-                    no listed count to show. */}
-                <span>
+                {/* Unified with the sidebar header: shows visible/total when hidden repos or
+                    controller lanes make them differ, with the full breakdown in the tooltip. */}
+                <span title={fleet.synced() ? fleetSummary().title : undefined}>
                   {fleet.synced()
-                    ? `${plural(daemon().repos, "repo")} / ${plural(fleet.lanes().length, "lane")}`
+                    ? fleetSummary().label
                     : plural(daemon().repos, "repo")}
                 </span>
                 <span>Uptime {formatUptime(daemonStats.uptimeSecs())}</span>

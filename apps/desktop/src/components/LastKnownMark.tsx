@@ -9,7 +9,7 @@ export default function LastKnownMark(props: { lane: Pick<Lane, "state"> }) {
   return (
     <Show when={isLastKnown(props.lane)}>
       <span
-        class="shrink-0 font-mono text-[10px] uppercase tracking-normal text-muted"
+        class="shrink-0 cursor-help rounded border border-attention/30 bg-attention/10 px-1 py-px font-mono text-[9.5px] font-medium uppercase tracking-wide text-attention"
         title={LAST_KNOWN_TITLE}
         aria-label={LAST_KNOWN_TITLE}
       >

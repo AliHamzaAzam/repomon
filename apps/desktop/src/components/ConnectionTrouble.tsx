@@ -74,11 +74,14 @@ export default function ConnectionTrouble(props: ConnectionTroubleProps) {
       <span class="connection-trouble__endpoint min-w-0 max-w-[18rem] truncate font-mono text-[10px] text-muted" title={props.snapshot.endpoint}>
         {props.snapshot.endpoint}
       </span>
-      <Show when={props.snapshot.phase === "stopped" && props.onStart}>
+      <Show when={(props.snapshot.phase === "stopped" || props.snapshot.phase === "retrying") && props.onStart}>
         <button
           type="button"
-          class="focus-ring flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-line bg-surface px-2 font-sans text-[11px] font-medium text-foreground transition-colors hover:bg-background disabled:opacity-60"
+          class="focus-ring flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border border-signal/40 bg-signal/12 px-2.5 font-sans text-[11px] font-semibold text-signal transition-colors hover:bg-signal/20 disabled:cursor-not-allowed disabled:opacity-60"
           disabled={starting()}
+          aria-busy={starting()}
+          aria-label={starting() ? "Starting daemon" : "Start daemon"}
+          title={props.snapshot.phase === "retrying" ? "Attempt to start the background daemon now" : "Start the background daemon"}
           onClick={() => void start()}
         >
           <span>{starting() ? "Starting…" : "Start daemon"}</span>

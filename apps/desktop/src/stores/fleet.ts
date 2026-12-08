@@ -437,6 +437,15 @@ export function matchesLane(lane: Lane, query: string): boolean {
 export function withSessionKeys(lanes: Lane[]): Lane[] {
   return lanes.map((lane) => ({
     ...lane,
+    // Wire payloads omit `last_known` and `merged` when false; normalizing them explicitly ensures
+    // Solid's keyed reconcile always clears stale flags immediately when a fresh probe succeeds.
+    state: lane.state
+      ? {
+          ...lane.state,
+          last_known: Boolean(lane.state.last_known),
+          merged: Boolean(lane.state.merged),
+        }
+      : lane.state,
     agent_sessions: lane.agent_sessions.map((agent, index) => {
       if (agent.id !== 0) return agent;
       const seed = agent.session_id ?? agent.tmux_window ?? `idx-${index}`;

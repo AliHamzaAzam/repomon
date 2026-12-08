@@ -72,7 +72,7 @@ describe("Repomon desktop shell", () => {
     await waitFor(() => {
       expect(screen.getByText("Connected")).toBeInTheDocument();
       expect(screen.getByText(/daemon 0\.5\.0/)).toBeInTheDocument();
-      expect(screen.getByText("3 repos / 2 lanes")).toBeInTheDocument();
+      expect(screen.getAllByText("0/3 repos · 0/2 lanes").length).toBeGreaterThanOrEqual(2);
       expect(screen.getByText("Uptime 1h 01m")).toBeInTheDocument();
     });
     expect(screen.queryByText(/1479 lanes/)).toBeNull();
@@ -95,6 +95,7 @@ describe("Repomon desktop shell", () => {
     // The pill alone is a dead end; the retrying state has to carry the fix and a way to report it.
     const trouble = within(container).getByTestId("connection-trouble");
     expect(within(trouble).getByText(/Visual C\+\+ runtime is missing/)).toBeInTheDocument();
+    expect(within(trouble).getByRole("button", { name: "Start daemon" })).toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Show log" })).toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Copy diagnostics" })).toBeInTheDocument();
     // The report is a row of the layout, not an overlay on top of the workspace, and it is
@@ -104,7 +105,7 @@ describe("Repomon desktop shell", () => {
     expect(strip).toHaveAttribute("role", "status");
     expect(within(strip).getByText("Reconnecting to the daemon.")).toBeInTheDocument();
     // An unreachable daemon reports no counts, so the rail prints none.
-    expect(within(container).queryByText(/repos? \//)).toBeNull();
+    expect(within(container).queryByText(/repos? ·/)).toBeNull();
     expect(within(container).queryByText(/Uptime/)).toBeNull();
   });
 
@@ -695,6 +696,100 @@ describe("Repomon desktop shell", () => {
     })} />);
 
     expect(within(container).queryByRole("button", { name: /for shortcuts/i })).not.toBeInTheDocument();
+  });
+
+  it("closes sibling bay overlays when switching between Usage, Extensions, Editor, and Multitasking", async () => {
+    const { container } = render(() => <App connectionSource={sourceFor({
+      phase: "starting",
+      endpoint: "Resolving local daemon endpoint",
+      message: null,
+      hint: null,
+      log_path: null,
+      daemon: null,
+    })} />);
+
+    const editorBtn = within(container).getByRole("button", { name: "Editor" });
+    const usageBtn = within(container).getByRole("button", { name: "Usage" });
+    const extensionsBtn = within(container).getByRole("button", { name: "Extensions" });
+    const multitaskingBtn = within(container).getByRole("button", { name: "Multitasking" });
+    const bay = within(container).getByRole("main", { name: "Terminal bay" });
+
+    // Open Editor, then switch to Usage: Editor must close and the underlying workspace must be inert.
+    fireEvent.click(editorBtn);
+    await waitFor(() => expect(editorBtn).toHaveAttribute("aria-pressed", "true"));
+
+    fireEvent.click(usageBtn);
+    await waitFor(() => {
+      expect(usageBtn).toHaveAttribute("aria-pressed", "true");
+      expect(editorBtn).toHaveAttribute("aria-pressed", "false");
+    });
+    const workspaceLayer = bay.firstElementChild as HTMLElement;
+    expect(workspaceLayer).toHaveAttribute("aria-hidden", "true");
+    expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(true);
+
+    // Switch to Extensions: Usage must close.
+    fireEvent.click(extensionsBtn);
+    await waitFor(() => {
+      expect(extensionsBtn).toHaveAttribute("aria-pressed", "true");
+      expect(usageBtn).toHaveAttribute("aria-pressed", "false");
+    });
+
+    // Switch to Multitasking: Extensions must close.
+    fireEvent.click(multitaskingBtn);
+    await waitFor(() => {
+      expect(multitaskingBtn).toHaveAttribute("aria-pressed", "true");
+      expect(extensionsBtn).toHaveAttribute("aria-pressed", "false");
+    });
+  });
+
+  it("keeps sidebar header and status bar fleet counts consistent when hidden repos exist", async () => {
+    const visibleRepo = { id: 1, path: "/code/alpha", name: "alpha", added_at: "2026-07-20T00:00:00Z", worktree_root_template: null, hidden: false, position: null, label: null, accent: null, description: null };
+    const hiddenRepo = { id: 2, path: "/code/beta", name: "beta", added_at: "2026-07-20T00:00:00Z", worktree_root_template: null, hidden: true, position: null, label: null, accent: null, description: null };
+    const mkLane = (id: number, repo: typeof visibleRepo) => ({
+      id,
+      repo,
+      worktree: { id, repo_id: repo.id, path: repo.path, branch: "main", head: "abc", is_main: true, name: "main" },
+      state: { worktree_id: id, head: "abc", branch: "main", upstream: null, ahead: 0, behind: 0, dirty: { staged: 0, unstaged: 0, untracked: 0 }, last_commit_at: null, last_change_at: null, locked: false, prunable: false },
+      agent_sessions: [],
+      last_activity_at: "2026-07-20T00:00:00Z",
+      pinned: false,
+      role: null,
+    });
+    const fleetSource: FleetSource = {
+      load: async () => ({
+        repos: [visibleRepo, hiddenRepo],
+        lanes: [mkLane(10, visibleRepo), mkLane(11, hiddenRepo)],
+        usage: [],
+        terminals: [],
+        sortReposByActivity: null,
+        sortMode: null,
+        tabSortMode: null,
+      }),
+      refreshUsage: async () => undefined,
+      subscribe: async () => () => undefined,
+    };
+
+    const { container } = render(() => (
+      <App
+        fleetSource={fleetSource}
+        connectionSource={sourceFor({
+          phase: "connected",
+          endpoint: "/tmp/repomon.sock",
+          message: null,
+          hint: null,
+          log_path: null,
+          daemon: { uptime_secs: 120, repos: 2, lanes: 2, db_size_bytes: 1024, version: "0.11.0" },
+        })}
+      />
+    ));
+
+    await waitFor(() => {
+      const matches = within(container).getAllByText("1/2 repos · 1/2 lanes");
+      expect(matches).toHaveLength(2);
+      for (const el of matches) {
+        expect(el.getAttribute("title")).toContain("Hidden: 1 repo (1 lane)");
+      }
+    });
   });
 });
 

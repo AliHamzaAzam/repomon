@@ -14,6 +14,7 @@ import Select from "./controls/Select";
 import Switch from "./controls/Switch";
 import { translateError, type TranslatedError } from "../ipc/errors";
 import { daemonCall, subscribeDaemon } from "../ipc/rpc";
+import { keepDaemonSubscribed } from "../stores/daemonSubscribe";
 import type { ActionsStore } from "../stores/actions";
 import type { FleetStore } from "../stores/fleet";
 import {
@@ -96,43 +97,47 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
 
   onMount(() => {
     let active = true;
-    let stop: (() => void) | undefined;
+    const subscription = keepDaemonSubscribed(
+      subscribeDaemon,
+      (event) => {
+        if (!active) return;
+        const currentLane = lane();
+        if (!currentLane) return;
 
-    void subscribeDaemon((event) => {
-      if (!active) return;
-      const currentLane = lane();
-      if (!currentLane) return;
-
-      if (event.method === "event.supervision.acted") {
-        const entry = event.params as SupervisionEntry | null;
-        if (entry && entry.lane_id === currentLane.id) {
-          setAuditEntries((prev) => {
-            if (prev.some((e) => e.id === entry.id)) return prev;
-            return [entry, ...prev].slice(0, 200);
-          });
-          setLastActed(entry);
-          setActedRecent(true);
-          if (actedTimer) clearTimeout(actedTimer);
-          actedTimer = setTimeout(() => {
-            if (active) setActedRecent(false);
-          }, 4000);
-        }
-      } else if (event.method === "event.supervision.changed") {
-        const p = event.params as { lane_id?: number } | null;
-        if (p && p.lane_id === currentLane.id) {
+        if (event.method === "event.supervision.acted") {
+          const entry = event.params as SupervisionEntry | null;
+          if (entry && entry.lane_id === currentLane.id) {
+            setAuditEntries((prev) => {
+              if (prev.some((e) => e.id === entry.id)) return prev;
+              return [entry, ...prev].slice(0, 200);
+            });
+            setLastActed(entry);
+            setActedRecent(true);
+            if (actedTimer) clearTimeout(actedTimer);
+            actedTimer = setTimeout(() => {
+              if (active) setActedRecent(false);
+            }, 4000);
+          }
+        } else if (event.method === "event.supervision.changed") {
+          const p = event.params as { lane_id?: number } | null;
+          if (p && p.lane_id === currentLane.id) {
+            void loadData(currentLane.id);
+          }
+        } else if (event.method === "event.client.lagged") {
           void loadData(currentLane.id);
         }
-      }
-    })
-      .then((unsub) => {
-        if (active) stop = unsub;
-        else unsub();
-      })
-      .catch(() => undefined);
+      },
+      {
+        onRecovered: () => {
+          const currentLane = lane();
+          if (active && currentLane) void loadData(currentLane.id);
+        },
+      },
+    );
 
     onCleanup(() => {
       active = false;
-      stop?.();
+      subscription.stop();
       if (actedTimer) clearTimeout(actedTimer);
     });
   });

@@ -7,6 +7,7 @@ import type { FleetStore } from "./fleet";
 const subscribers: Array<(event: unknown) => void> = [];
 const rpcCalls: Array<{ method: string; params: unknown }> = [];
 const rpcMock = vi.fn();
+let remainingSubscribeFailures = 0;
 
 vi.mock("../ipc/rpc", () => ({
   daemonCall: (method: string, params?: unknown) => {
@@ -14,6 +15,10 @@ vi.mock("../ipc/rpc", () => ({
     return rpcMock(method, params);
   },
   subscribeDaemon: (onEvent: (event: unknown) => void) => {
+    if (remainingSubscribeFailures > 0) {
+      remainingSubscribeFailures -= 1;
+      return Promise.reject(new Error("NOT_CONNECTED"));
+    }
     subscribers.push(onEvent);
     return Promise.resolve(() => {
       const idx = subscribers.indexOf(onEvent);
@@ -45,6 +50,7 @@ beforeEach(() => {
   subscribers.length = 0;
   rpcCalls.length = 0;
   rpcMock.mockReset();
+  remainingSubscribeFailures = 0;
   vi.useFakeTimers();
 });
 
@@ -223,6 +229,44 @@ describe("EditorStore live refresh on event.file.changed", () => {
 
       expect(nestedLists().length).toBe(1);
 
+      dispose();
+    });
+  });
+
+  it("retries event.file.changed subscription when initial mount fails with NOT_CONNECTED", async () => {
+    remainingSubscribeFailures = 1;
+    let version = 1;
+    rpcMock.mockImplementation((method: string) => {
+      if (method === "file.read") {
+        return Promise.resolve({
+          content: version === 1 ? "initial" : "after reconnect",
+          mtime_ms: version * 1000,
+          size: 15,
+          kind: "text",
+        });
+      }
+      return Promise.resolve({ entries: [], truncated: false });
+    });
+
+    await createRoot(async (dispose) => {
+      const fleet = createMockFleet(1);
+      const editor = createEditorStore(fleet);
+      await editor.openFile("src/retry.ts");
+      expect(subscribers).toHaveLength(0);
+
+      // Advance past the first retry backoff so the subscription attaches.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(subscribers).toHaveLength(1);
+
+      version = 2;
+      emitDaemonEvent({
+        method: "event.file.changed",
+        params: { lane_id: 1, path: "src/retry.ts", op: "modified" },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(editor.openFiles()[0].content).toBe("after reconnect");
       dispose();
     });
   });

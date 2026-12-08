@@ -808,4 +808,57 @@ describe("EditorWorkspace root listing states", () => {
     expect(await screen.findByText("main.rs")).toBeInTheDocument();
     expect(screen.queryByText("could not open · retry")).not.toBeInTheDocument();
   });
+
+  it("shows a working Retry button beside Close tab when opening a file fails", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => ({
+        entries: [entry({ name: "broken.ts", path: "broken.ts", is_dir: false })],
+        truncated: false,
+      }),
+      "file.read": () => {
+        if (fail) throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        return { content: "export const ok = true;", mtime_ms: 1000, size: 23, kind: "text" };
+      },
+    });
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    const { container } = render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    fireEvent.click(await screen.findByText("broken.ts"));
+    expect(await screen.findByText("Cannot open file")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close tab" })).toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(container.querySelector(".cm-content")?.textContent).toContain("export const ok = true;");
+    });
+    expect(screen.queryByText("Cannot open file")).not.toBeInTheDocument();
+  });
+
+  it("surfaces the macOS folder-access privacy hint on subfolder -32012 errors", async () => {
+    const prevPlatform = navigator.platform;
+    Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+    try {
+      mockRpc({
+        "file.list": (params) => {
+          const path = (params as { path?: string }).path ?? "";
+          if (path === "") {
+            return { entries: [entry({ name: "src", path: "src", is_dir: true })], truncated: false };
+          }
+          throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        },
+      });
+      const fleet = fleetWith(lane());
+      const editor = createEditorStore(fleet);
+      render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+      fireEvent.click(await screen.findByText("src"));
+      expect(await screen.findByText("could not open · retry")).toBeInTheDocument();
+      expect(await screen.findByText(/Privacy & Security > Files and Folders/)).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "platform", { value: prevPlatform, configurable: true });
+    }
+  });
 });
