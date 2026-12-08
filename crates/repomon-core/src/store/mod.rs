@@ -1229,6 +1229,22 @@ impl Store {
         .await
     }
 
+    /// Whether a previously resolved controller credential (`token_hash`) is still unrevoked.
+    pub async fn is_controller_credential_active(&self, token_hash: String) -> Result<bool> {
+        self.call(move |c| {
+            let active: Option<i64> = c
+                .query_row(
+                    "SELECT 1 FROM mcp_identities
+                     WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                    params![token_hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(active.is_some())
+        })
+        .await
+    }
+
     pub async fn revoke_mcp_identity_for_window(&self, window: String) -> Result<()> {
         self.call(move |c| {
             c.execute(
@@ -1236,6 +1252,36 @@ impl Store {
                  WHERE window = ?1 AND revoked_at IS NULL",
                 params![window, to_iso(&Utc::now())],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Revoke active window-bound controller credentials whose tmux window is no longer present.
+    pub async fn revoke_controller_credentials_not_in(
+        &self,
+        live_windows: std::collections::HashSet<String>,
+    ) -> Result<()> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT window FROM mcp_identities
+                 WHERE role = 'controller' AND revoked_at IS NULL AND window IS NOT NULL",
+            )?;
+            let bound: Vec<String> = stmt
+                .query_map([], |row| row.get(0))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            drop(stmt);
+            let now = to_iso(&Utc::now());
+            for window in bound {
+                if !live_windows.contains(&window) {
+                    c.execute(
+                        "UPDATE mcp_identities SET revoked_at = ?2
+                         WHERE window = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                        params![window, now],
+                    )?;
+                }
+            }
             Ok(())
         })
         .await
@@ -2668,6 +2714,13 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
         |ctx| Ok(hash_identity_token(&ctx.get::<String>(0)?)),
     )?;
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let latest = MIGRATIONS.last().map(|(v, _)| *v).unwrap_or(0);
+    if current > latest {
+        return Err(Error::Other(format!(
+            "database schema version {current} is newer than this repomon binary supports \
+             (max {latest}); upgrade repomon or restore a backup created before upgrading"
+        )));
+    }
     let scrub = current < REMOTE_TOKEN_HASH_MIGRATION;
     let secure_delete_before: i64 = if scrub {
         let before = conn.pragma_query_value(None, "secure_delete", |r| r.get(0))?;

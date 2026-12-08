@@ -271,12 +271,18 @@ impl Inner {
     }
 
     /// Spawn the reader + writer tasks for `stream`, install its outbound channel, and mark the
-    /// connection live. Reused for the initial connect and every reconnect.
+    /// connection live. Reused for the initial connect and tests.
     fn spawn_io(self: &Arc<Self>, stream: IpcStream) {
+        let out_tx = self.spawn_io_unpublished(stream);
+        self.publish_io(out_tx);
+    }
+
+    /// Spawn the reader + writer tasks for `stream` without yet exposing `out_tx` or marking
+    /// `connected = true`. Callers that must complete `client.identify` before ordinary RPCs may
+    /// use the connection send their handshake on the returned sender and then call [`publish_io`].
+    fn spawn_io_unpublished(self: &Arc<Self>, stream: IpcStream) -> mpsc::Sender<Vec<u8>> {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
-        *self.out_tx.lock().unwrap() = out_tx;
-        self.connected.store(true, Ordering::SeqCst);
         // Each (re)connect bumps the epoch; the reader task below captures it so it can tell
         // whether it's still the current connection by the time its loop exits.
         let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
@@ -325,6 +331,12 @@ impl Inner {
         tasks.push(writer.abort_handle());
         tasks.push(reader.abort_handle());
         drop(tasks);
+        out_tx
+    }
+
+    fn publish_io(&self, out_tx: mpsc::Sender<Vec<u8>>) {
+        *self.out_tx.lock().unwrap() = out_tx;
+        self.connected.store(true, Ordering::SeqCst);
         // `shutdown` may have run between a reconnect's check and this connection going live.
         if self.closed.load(Ordering::SeqCst) {
             self.shutdown();
@@ -373,27 +385,49 @@ impl Inner {
             }
         };
         *self.reconnect_failure.lock().unwrap() = None;
-        self.spawn_io(stream);
+        let out = self.spawn_io_unpublished(stream);
 
-        // Replay subscriptions directly on the new channel: calling self.call while holding the
-        // reconnect lock could recursively reconnect and deadlock. Identification goes first:
-        // the daemon settles it before reading the next frame, so everything after it is judged
-        // by the role it records.
+        // Complete `client.identify` BEFORE publishing `out_tx` and flipping `connected = true` so
+        // concurrent callers cannot race ahead of identification and execute as `ConnRole::Local`.
         let identify = self.identify_params.lock().unwrap().clone();
         if let Some(params) = identify {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().unwrap().insert(id, tx);
             let req = Request::new(id, "client.identify", Some(params));
-            if let Ok(bytes) = serde_json::to_vec(&req) {
-                let out = self.out_tx.lock().unwrap().clone();
-                let _ = out.send(bytes).await;
+            let bytes = serde_json::to_vec(&req)?;
+            if out.send(bytes).await.is_err() {
+                self.pending.lock().unwrap().remove(&id);
+                return Err(CallFailure::Disconnected.into());
+            }
+            match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+                Ok(Ok(resp)) => {
+                    if let Some(err) = resp.error {
+                        return Err(err.into());
+                    }
+                }
+                Ok(Err(_)) => return Err(CallFailure::Disconnected.into()),
+                Err(_) => {
+                    self.pending.lock().unwrap().remove(&id);
+                    return Err(CallFailure::TimedOut {
+                        method: "client.identify".into(),
+                    }
+                    .into());
+                }
             }
         }
+        self.publish_io(out.clone());
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(CallFailure::Disconnected.into());
+        }
+
+        // Replay subscriptions directly on the new channel: calling self.call while holding the
+        // reconnect lock could recursively reconnect and deadlock.
         let recorded = self.subscribe_params.lock().unwrap().clone();
         if let Some(params) = recorded {
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let req = Request::new(id, "subscribe", params);
             if let Ok(bytes) = serde_json::to_vec(&req) {
-                let out = self.out_tx.lock().unwrap().clone();
                 let _ = out.send(bytes).await;
             }
         }
@@ -408,7 +442,6 @@ impl Inner {
                 let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                 let req = Request::new(id, method, Some(params));
                 if let Ok(bytes) = serde_json::to_vec(&req) {
-                    let out = self.out_tx.lock().unwrap().clone();
                     let _ = out.send(bytes).await;
                 }
             }

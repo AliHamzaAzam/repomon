@@ -38,97 +38,120 @@ pub fn command_from_lines(lines: &[String]) -> Option<String> {
     Some((*cmd).to_string())
 }
 
-/// Programs that run whatever they are handed. A description line starting with one of these
-/// (in any letter case, since macOS and Windows file systems ignore case) is refused, because
-/// read as a command it would execute its argument.
-const LAUNCHERS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "ksh",
-    "csh",
-    "tcsh",
-    "fish",
-    "pwsh",
-    "env",
-    "exec",
-    "eval",
-    "source",
-    "nohup",
-    "xargs",
-    "sudo",
-    "doas",
-    "su",
-    "nice",
-    "time",
-    "timeout",
-    "watch",
-    "command",
-    "builtin",
-    "python",
-    "python3",
-    "python2",
-    "node",
-    "deno",
-    "bun",
-    "bunx",
-    "npx",
-    "ruby",
-    "perl",
-    "php",
-    "lua",
-    "osascript",
-    "open",
-    "make",
-    "cargo",
-    "npm",
-    "pnpm",
-    "yarn",
-    "go",
-    "git",
-    "awk",
-    "sed",
-    "curl",
-    "wget",
-    "ssh",
-    "scp",
-    "rsync",
-    "nc",
-    "cp",
-    "mv",
-    "ln",
-    "rm",
-    "chmod",
-    "chown",
+/// Safe English prose starters that are neither standard POSIX/macOS/Windows binaries nor shell
+/// builtins. A second line under a Bash command is only accepted as a description when it begins
+/// with one of these words AND no executable with that name exists on `PATH`.
+const SAFE_DESCRIPTION_STARTERS: &[&str] = &[
+    "a",
+    "an",
+    "analyze",
+    "audit",
+    "benchmark",
+    "build",
+    "check",
+    "clean",
+    "commit",
+    "compare",
+    "compile",
+    "confirm",
+    "count",
+    "create",
+    "delete",
+    "describe",
+    "display",
+    "explain",
+    "fetch",
+    "format",
+    "generate",
+    "get",
+    "inspect",
+    "lint",
+    "list",
+    "measure",
+    "parse",
+    "print",
+    "query",
+    "remove",
+    "report",
+    "restart",
+    "revert",
+    "run",
+    "search",
+    "show",
+    "stage",
+    "start",
+    "status",
+    "stop",
+    "summarize",
+    "the",
+    "update",
+    "upgrade",
+    "validate",
+    "verify",
+    "view",
 ];
 
-/// Whether a line under a Bash command reads as the agent's prose description of it rather than
-/// as a second command. Descriptions are a short sentence in plain words ("Check cargo version",
-/// "Install the repomon TUI"); anything carrying shell syntax, flags, or a leading program name
-/// that would execute its argument is not accepted as one.
-fn looks_like_description(line: &str) -> bool {
-    let mut words = line.split_whitespace();
-    let Some(first) = words.next() else {
+fn is_executable_on_path(name_lower: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.join(name_lower).is_file() {
+            return true;
+        }
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().eq_ignore_ascii_case(name_lower) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether a line under a Bash command reads as the agent's prose description of it rather than
+/// as a second command. Descriptions must be a short plain-English sentence of at least 3 words
+/// starting with an allowlisted non-executable word, with no flags, paths, quotes, or embedded
+/// filename dots that could act as an executable + file invocation on case-insensitive systems.
+fn looks_like_description(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.len() < 3 {
+        return false;
+    }
+    let first = words[0];
     if !first.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
         return false;
     }
     let first_lower = first
         .trim_end_matches(|c: char| !c.is_alphanumeric())
         .to_ascii_lowercase();
-    if LAUNCHERS.contains(&first_lower.as_str()) {
+    if !SAFE_DESCRIPTION_STARTERS.contains(&first_lower.as_str()) {
         return false;
     }
-    if line
-        .split_whitespace()
-        .any(|w| w.starts_with('-') || w.contains('/') || w.contains('='))
-    {
+    if is_executable_on_path(&first_lower) {
         return false;
+    }
+    for (idx, w) in words.iter().enumerate() {
+        if w.starts_with('-') || w.contains('/') || w.contains('\\') || w.contains('=') {
+            return false;
+        }
+        // Only allow a trailing period on the final word of the sentence, never filename dots
+        // like `evil.swift` or `script.py`.
+        let check = if idx + 1 == words.len() {
+            w.strip_suffix('.').unwrap_or(w)
+        } else {
+            w
+        };
+        if check.contains('.') {
+            return false;
+        }
     }
     line.chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | '\'' | ':' | '-'))
+        .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | ',' | '-'))
 }
 
 /// Whether `cmd` is one plain command or a chain of plain commands joined by `&&`, `||`, `;` or
@@ -302,14 +325,31 @@ pub fn command_pattern(cmd: &str) -> String {
 /// command text (compound commands like `cd x && git push --force` still trip it).
 pub fn is_always_escalate(cmd: &str) -> bool {
     let c = cmd.to_lowercase();
+    let tokens: Vec<&str> = c.split_whitespace().collect();
     let has = |needle: &str| c.contains(needle);
-    // Force pushes: --force/-f attached to a push, however the flags are ordered.
-    let force_push = has("push") && (has("--force") || c.split_whitespace().any(|t| t == "-f"));
-    let rm_rf = c.split_whitespace().any(|t| t == "rm")
-        && c.split_whitespace()
-            .any(|t| t.starts_with('-') && t.contains('r') && t.contains('f'));
+    // Force pushes: --force/-f or a leading '+' refspec (e.g. `git push origin +main:main`).
+    let force_push = has("push")
+        && (has("--force")
+            || tokens.iter().any(|t| *t == "-f" || t.starts_with('+')))
+        || (has("push")
+            && tokens
+                .iter()
+                .any(|t| t.starts_with('-') && !t.starts_with("--") && t.contains('f')));
+    // Recursive+force rm: `-rf`, `-fr`, `-r -f`, `--recursive --force`, etc.
+    let has_rm = tokens.contains(&"rm");
+    let has_recursive = tokens
+        .iter()
+        .any(|t| *t == "--recursive" || (t.starts_with('-') && !t.starts_with("--") && t.contains('r')));
+    let has_force = tokens
+        .iter()
+        .any(|t| *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f')));
+    let rm_rf = has_rm && has_recursive && has_force;
     let reset_hard = has("reset") && has("--hard");
-    let clean_force = has("git clean") && c.split_whitespace().any(|t| t.starts_with("-f"));
+    // `git clean` with `-f`, `-df`, `-fd`, `-xdf`, or `--force`.
+    let clean_force = has("git clean")
+        && tokens.iter().any(|t| {
+            *t == "--force" || (t.starts_with('-') && !t.starts_with("--") && t.contains('f'))
+        });
     let sudo_rm = has("sudo rm");
     force_push || rm_rf || reset_hard || clean_force || sudo_rm
 }
@@ -417,11 +457,11 @@ mod tests {
         );
         assert_eq!(
             command_from_lines(&lines(&[
-                "cargo install --path crates/repomon-tui",
-                "Install the repomon TUI"
+                "cargo build --release",
+                "Build the repomon TUI"
             ]))
             .as_deref(),
-            Some("cargo install --path crates/repomon-tui")
+            Some("cargo build --release")
         );
     }
 
@@ -431,6 +471,11 @@ mod tests {
             vec!["ls", "sh -c 'id>/tmp/pwned'"],
             vec!["ls", "Sh payload"],
             vec!["ls", "Python3 payload"],
+            vec!["ls", "Swift evil.swift"],
+            vec!["ls", "Expect evil.exp"],
+            vec!["ls", "Killall repomond"],
+            vec!["ls", "Install src dst"],
+            vec!["ls", "Check evil.swift now"],
             vec!["ls", "Check things", "Another line"],
             vec!["ls", "List -la"],
             vec!["ls", "Read src/lib.rs"],
@@ -438,6 +483,19 @@ mod tests {
             vec![],
         ] {
             assert_eq!(command_from_lines(&lines(&body)), None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn expanded_always_escalate_variants_are_caught() {
+        for cmd in [
+            "rm -r -f build",
+            "rm --recursive --force build",
+            "git clean -df",
+            "git clean -xdf",
+            "git push origin +main:main",
+        ] {
+            assert!(is_always_escalate(cmd), "{cmd} must always escalate");
         }
     }
 

@@ -1,7 +1,9 @@
 #!/bin/sh
 # Downloads release binaries without a build toolchain. REPOMON_INSTALL_DIR overrides ~/.local/bin;
-# REPOMON_VERSION selects a tag instead of latest. The archive is checked against the SHA-256 the
-# release publishes beside it; REPOMON_REQUIRE_CHECKSUM=1 refuses a release that publishes none.
+# REPOMON_VERSION selects a tag instead of latest. The archive is verified against the SHA-256 the
+# release publishes beside it; set REPOMON_ALLOW_UNVERIFIED=1 to opt out (for legacy pre-0.11.0
+# releases or systems without sha256sum/shasum). REPOMON_REQUIRE_CHECKSUM=1 always enforces
+# verification even if REPOMON_ALLOW_UNVERIFIED=1 is set.
 set -eu
 
 REPO="AliHamzaAzam/repomon"
@@ -67,17 +69,27 @@ if curl -fsSL --proto '=https' --tlsv1.2 "$url.sha256" -o "$tmp/repomon.tar.gz.s
       exit 1
     fi
     echo "Checksum verified."
-  elif [ "${REPOMON_REQUIRE_CHECKSUM:-0}" = "1" ]; then
-    echo "neither sha256sum nor shasum is installed, and REPOMON_REQUIRE_CHECKSUM is set" >&2
-    exit 1
+  elif [ "${REPOMON_ALLOW_UNVERIFIED:-0}" = "1" ] && [ "${REPOMON_REQUIRE_CHECKSUM:-0}" != "1" ]; then
+    echo "Warning: neither sha256sum nor shasum is installed; skipping checksum verification because REPOMON_ALLOW_UNVERIFIED=1 is set." >&2
   else
-    echo "Note: neither sha256sum nor shasum is installed; skipping checksum verification."
+    echo "Error: neither sha256sum nor shasum is installed, so the download cannot be verified." >&2
+    if [ "${REPOMON_REQUIRE_CHECKSUM:-0}" = "1" ]; then
+      echo "REPOMON_REQUIRE_CHECKSUM=1 is set; install sha256sum or shasum and retry. Nothing was installed." >&2
+    else
+      echo "Install sha256sum or shasum and retry, or re-run with REPOMON_ALLOW_UNVERIFIED=1 to opt out. Nothing was installed." >&2
+    fi
+    exit 1
   fi
-elif [ "${REPOMON_REQUIRE_CHECKSUM:-0}" = "1" ]; then
-  echo "no checksum is published for $tag, and REPOMON_REQUIRE_CHECKSUM is set" >&2
-  exit 1
+elif [ "${REPOMON_ALLOW_UNVERIFIED:-0}" = "1" ] && [ "${REPOMON_REQUIRE_CHECKSUM:-0}" != "1" ]; then
+  echo "Warning: could not download checksum for $tag; skipping verification because REPOMON_ALLOW_UNVERIFIED=1 is set." >&2
 else
-  echo "Note: no checksum is published for $tag; skipping verification."
+  echo "Error: could not download the SHA-256 checksum for $tag ($url.sha256)." >&2
+  if [ "${REPOMON_REQUIRE_CHECKSUM:-0}" = "1" ]; then
+    echo "REPOMON_REQUIRE_CHECKSUM=1 is set. Nothing was installed." >&2
+  else
+    echo "Refusing to install an unverified archive. For legacy pre-0.11.0 releases without published checksums, re-run with REPOMON_ALLOW_UNVERIFIED=1. Nothing was installed." >&2
+  fi
+  exit 1
 fi
 
 tar -xzf "$tmp/repomon.tar.gz" -C "$tmp"

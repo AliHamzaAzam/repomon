@@ -327,18 +327,35 @@ async fn legacy_rule_auto_approve(
     let Some((pattern, cmd, window, dialog)) = auto else {
         return false;
     };
-    // A rule learned from `cargo test` must not answer `cargo test && sh -c '...'` or a command
-    // hiding a substitution: only one plain command, read unambiguously off the dialog, matches.
+    let scope = repomon_core::agent::supervision::DialogScope {
+        worktree: lane.worktree.path.clone(),
+        repo_root: lane.repo.path.clone(),
+    };
+    let agent_kind = sess
+        .map(|s| s.agent.clone())
+        .unwrap_or(repomon_core::model::AgentKind::ClaudeCode);
+    let classification =
+        repomon_core::agent::supervision::classify_dialog(&dialog, agent_kind.clone(), &scope);
+    let approve_idx = repomon_core::agent::supervision::approve_option(&dialog, agent_kind);
+
+    // A rule learned from `cargo test` must not answer `cargo test && sh -c '...'`, an out-of-scope
+    // command, a non-command dialog, or a dialog with no unambiguous single-shot approve option.
     let allowed = !approval::is_always_escalate(&cmd)
         && approval::is_single_plain_command(&cmd)
+        && matches!(
+            classification.class,
+            DialogClass::CommandExec | DialogClass::RepoCodeExec
+        )
+        && classification.repo_scoped
+        && approve_idx.is_some()
         && ctx
             .store
             .has_approval_rule(lane.repo.name.clone(), pattern.clone())
             .await
             .unwrap_or(false);
-    if !allowed {
+    let Some(choice_idx) = approve_idx.filter(|_| allowed) else {
         return false;
-    }
+    };
 
     tracing::info!(
         lane = lane_id,
@@ -346,14 +363,15 @@ async fn legacy_rule_auto_approve(
         "auto-approving allowlisted permission"
     );
 
+    let keys = repomon_core::agent::prompt::dialog_select_keys(&dialog, choice_idx);
     let seed = AuditSeed {
         lane_id,
         window: window.clone(),
         session_id: sess.and_then(|s| s.session_id.clone()),
         agent_kind: sess.map(|s| s.agent.as_str().to_string()),
         trigger: "legacy_rule".to_string(),
-        dialog_class: Some(DialogClass::CommandExec),
-        repo_scoped: None,
+        dialog_class: Some(classification.class),
+        repo_scoped: Some(true),
         decision: "approve".to_string(),
         policy_source: Some(PolicySource::ApprovalRule),
         reason: Some(format!("learned rule matched pattern '{pattern}'")),
@@ -363,7 +381,7 @@ async fn legacy_rule_auto_approve(
     let outcome = inject::verified_send(
         ctx,
         Expectation::Dialog(Box::new(dialog.clone())),
-        Payload::Keys(vec!["Enter".into()]),
+        Payload::Keys(keys),
         seed,
     )
     .await;

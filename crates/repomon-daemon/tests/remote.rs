@@ -1354,3 +1354,46 @@ async fn watched_window_death_closes_stream_while_sibling_survives() {
     .expect("release closed watch");
     assert!(!sess.watched_bytes.lock().unwrap().contains("lane-1"));
 }
+
+#[tokio::test]
+async fn remote_cannot_adopt_or_stop_controller_lane() {
+    let store = Store::open_in_memory().unwrap();
+    let repo = store
+        .add_repo(PathBuf::from("/tmp/repomind-home"), "repomind".into(), None)
+        .await
+        .unwrap();
+    let controller_lane = store
+        .get_or_create_lane(repo.id, "/tmp/repomind-home".into())
+        .await
+        .unwrap();
+    store
+        .set_lane_role(controller_lane, Some("controller".into()))
+        .await
+        .unwrap();
+    let ctx = TestCtx::create(store, Config::default(), None);
+    let remote_sess = ctx
+        .open_session(ConnKind::Remote {
+            device: Some("phone".into()),
+        })
+        .await;
+
+    let adopt_err = rpc::dispatch(
+        &ctx,
+        &remote_sess,
+        "agent.adopt",
+        Some(json!({ "lane_id": controller_lane })),
+    )
+    .await
+    .expect_err("remote agent.adopt on controller lane must be refused");
+    assert!(adopt_err.message.contains("controller"));
+
+    let stop_err = rpc::dispatch(
+        &ctx,
+        &remote_sess,
+        "agent.stop",
+        Some(json!({ "lane_id": controller_lane })),
+    )
+    .await
+    .expect_err("remote agent.stop on controller lane must be refused");
+    assert!(stop_err.message.contains("controller"));
+}

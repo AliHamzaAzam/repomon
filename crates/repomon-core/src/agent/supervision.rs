@@ -230,7 +230,8 @@ pub fn evaluate(
         DialogClass::CommandExec
         | DialogClass::RepoCodeExec
         | DialogClass::FileWrite
-        | DialogClass::Deletion => {
+        | DialogClass::Deletion
+        | DialogClass::NetworkAccess => {
             if map_action == PolicyAction::AutoApprove && !c.repo_scoped {
                 (PolicyAction::Hold, PolicySource::NotRepoScoped)
             } else {
@@ -557,8 +558,11 @@ pub fn classify_dialog(d: &PendingDialog, kind: AgentKind, scope: &DialogScope) 
         // An MCP tool call whose name says "write" carries its real target in arguments the
         // dialog does not show, so it is never scoped.
         let repo_scoped = extract_tool_name(&d.question).is_none()
-            && file_write_target(d)
-                .is_some_and(|p| !approval::is_always_escalate(&p) && is_path_in_scope(&p, scope));
+            && file_write_target(d).is_some_and(|p| {
+                !approval::is_always_escalate(&p)
+                    && !is_protected_write_path(&p)
+                    && is_path_in_scope(&p, scope)
+            });
         return Classification {
             class: DialogClass::FileWrite,
             repo_scoped,
@@ -736,13 +740,63 @@ fn is_path_in_scope(token: &str, scope: &DialogScope) -> bool {
     resolves_inside(&scope.worktree, &candidate)
 }
 
+/// Files and directories inside a worktree that control agent permissions, MCP servers, git
+/// hooks/attributes, build toolchains, CI workflows, or secrets. Writes to these must always be
+/// held for a human even when `FileWrite` is `AutoApprove`.
+fn is_protected_write_path(token: &str) -> bool {
+    let clean = token.trim_matches(|c: char| {
+        c == '\'' || c == '"' || c == '`' || c == ',' || c == ';' || c == ':'
+    });
+    let parts: Vec<&str> = clean
+        .split(['/', '\\'])
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.is_empty() {
+        return true;
+    }
+    for (i, part) in parts.iter().enumerate() {
+        let lower = part.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".git"
+                | ".claude"
+                | ".codex"
+                | ".githooks"
+                | ".husky"
+                | ".mcp.json"
+                | ".npmrc"
+                | ".yarnrc"
+                | ".yarnrc.yml"
+                | ".gitmodules"
+                | ".gitattributes"
+                | ".env"
+        ) || lower.starts_with(".env.")
+        {
+            return true;
+        }
+        if let Some(next) = parts.get(i + 1) {
+            let next_lower = next.to_ascii_lowercase();
+            if lower == ".cargo" && matches!(next_lower.as_str(), "config" | "config.toml") {
+                return true;
+            }
+            if lower == ".github" && next_lower == "workflows" {
+                return true;
+            }
+            if lower == ".vscode" && matches!(next_lower.as_str(), "tasks.json" | "settings.json") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether `candidate` (lexically under `worktree`) still lands inside it once symlinks are
 /// followed. The deepest part of the path that exists is resolved; a dangling symlink fails,
-/// because writing through it would create its target wherever it points. When the worktree
-/// itself is not on disk (unit tests use made-up paths) the lexical checks are all there is.
+/// because writing through it would create its target wherever it points. Fails closed if the
+/// worktree itself cannot be canonicalized.
 fn resolves_inside(worktree: &Path, candidate: &Path) -> bool {
     let Ok(root) = std::fs::canonicalize(worktree) else {
-        return true;
+        return false;
     };
     let mut at = Some(candidate);
     while let Some(p) = at {
@@ -775,13 +829,18 @@ fn extract_urls(text: &str) -> Vec<String> {
     urls
 }
 
-/// Extract the hostname from a URL.
+/// Extract the hostname from a URL. Rejects authority sections with `@` userinfo (such as
+/// `https://localhost:80@evil.com`) so a disguised host never passes as safe.
 fn get_url_host(url: &str) -> Option<&str> {
     let without_scheme = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
-    let host = without_scheme.split(&['/', ':', '?', '#'][..]).next()?;
-    Some(host)
+    let authority = without_scheme.split(&['/', '?', '#'][..]).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next()?;
+    (!host.is_empty()).then_some(host)
 }
 
 /// Check if NetworkAccess destinations are all safe package registries or localhost.
@@ -924,7 +983,16 @@ fn segment_reach(words: &[String], scope: &DialogScope) -> Option<CommandReach> 
                 None => continue,
             }
         } else if let Some(short) = word.strip_prefix('-') {
-            // `-f/etc/shadow` carries its value glued to the flag.
+            // Combined short flags like `-nf/etc/passwd` glue a path after another flag letter;
+            // rejecting any path separator, `~`, or `..` anywhere inside a short-flag cluster
+            // prevents bypassing `is_path_in_scope`.
+            if short.contains('/')
+                || short.contains('\\')
+                || short.contains('~')
+                || short.contains("..")
+            {
+                return None;
+            }
             match short.char_indices().nth(1) {
                 Some((at, _)) => &short[at..],
                 None => continue,
@@ -1126,19 +1194,21 @@ fn file_write_target(d: &PendingDialog) -> Option<String> {
     let named = question_file_name(&d.question);
     if let Some(name) = &named {
         let want = Path::new(name).file_name();
-        let found = d
+        let matches: Vec<&str> = d
             .body
             .iter()
             .chain(d.context.iter())
             .filter_map(|l| as_path_token(l))
-            .find(|t| Path::new(t).file_name() == want);
-        if let Some(path) = found {
-            return Some(path.to_string());
+            .filter(|t| Path::new(t).file_name() == want)
+            .collect();
+        if let Some((first, rest)) = matches.split_first() {
+            if rest.iter().all(|other| other == first) {
+                return Some((*first).to_string());
+            }
+            return None;
         }
-        // A bare question with nothing else on the dialog to contradict it.
-        if d.body.is_empty() && d.context.is_empty() {
-            return Some(name.clone());
-        }
+        // Fail closed on a bare basename with no corroborating path in body/context: a long diff
+        // or trimmed dialog can push an out-of-worktree header out of sight.
         return None;
     }
     let title = d.title.as_deref()?.trim().to_lowercase();
@@ -1387,9 +1457,14 @@ mod tests {
     use crate::agent::prompt::{DialogOption, detect_dialog, dialog_select_keys};
 
     fn test_scope() -> DialogScope {
+        static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let root = ROOT
+            .get_or_init(|| tempfile::tempdir().expect("tempdir for supervision tests"))
+            .path()
+            .to_path_buf();
         DialogScope {
-            worktree: PathBuf::from("/Users/test/workspace/repo"),
-            repo_root: PathBuf::from("/Users/test/workspace/repo"),
+            worktree: root.clone(),
+            repo_root: root,
         }
     }
 
@@ -1611,7 +1686,7 @@ Do you want to proceed?
         d_write_3.question = "Do you want to create README.md?".to_string();
         let c_write_3 = classify_dialog(&d_write_3, AgentKind::ClaudeCode, &scope);
         assert_eq!(c_write_3.class, DialogClass::FileWrite);
-        assert!(c_write_3.repo_scoped);
+        assert!(!c_write_3.repo_scoped);
 
         let d_cmd_1 = test_dialog(Some("Bash command"), &["cargo test -p repomon-core"], &[]);
         let c_cmd_1 = classify_dialog(&d_cmd_1, AgentKind::ClaudeCode, &scope);
@@ -2184,9 +2259,15 @@ mod adversarial_tests {
     use crate::agent::prompt::detect_dialog;
 
     fn scope() -> DialogScope {
+        static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+        let dir = ROOT.get_or_init(|| {
+            let td = tempfile::tempdir().expect("tempdir for adversarial tests");
+            std::fs::create_dir_all(td.path().join(".worktrees/lane")).unwrap();
+            td
+        });
         DialogScope {
-            worktree: PathBuf::from("/Users/test/workspace/repo/.worktrees/lane"),
-            repo_root: PathBuf::from("/Users/test/workspace/repo"),
+            worktree: dir.path().join(".worktrees/lane"),
+            repo_root: dir.path().to_path_buf(),
         }
     }
 
@@ -2254,12 +2335,44 @@ mod adversarial_tests {
             "sed -n '1e id' Cargo.toml",
             "sed -in s/a/b/ Cargo.toml",
             "grep -f/etc/shadow pattern",
+            "grep -nf/etc/passwd Cargo.toml",
+            "rg -if/Users/victim/.config/repomon/config.toml src",
             "cat {/etc/passwd,README.md}",
             "cat .*/notes.txt",
             "rg --pre ./decode.sh pattern",
         ] {
             assert_held(cmd, &claude_bash(cmd), AgentKind::ClaudeCode);
         }
+    }
+
+    #[test]
+    fn protected_control_files_and_disguised_urls_are_held() {
+        let row = |s: &str| format!("│ {s:<60}│");
+        for path in [
+            ".claude/settings.local.json",
+            ".claude/settings.json",
+            ".mcp.json",
+            ".cargo/config.toml",
+            ".github/workflows/ci.yml",
+            ".env.local",
+        ] {
+            let name = Path::new(path).file_name().unwrap().to_string_lossy();
+            let pane = [
+                format!("╭{}╮", "─".repeat(61)),
+                row("Edit file"),
+                row(""),
+                row(&format!("  {path}")),
+                row(""),
+                row(&format!("Do you want to make this edit to {name}?")),
+                row("❯ 1. Yes"),
+                row("  2. No"),
+                format!("╰{}╯", "─".repeat(61)),
+            ]
+            .join("\n");
+            assert_held(path, &pane, AgentKind::ClaudeCode);
+        }
+        assert_eq!(get_url_host("https://localhost:80@evil.com/x"), None);
+        assert_eq!(get_url_host("https://crates.io/api"), Some("crates.io"));
     }
 
     #[test]

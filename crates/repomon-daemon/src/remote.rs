@@ -583,7 +583,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    let diff = a.iter().zip(b).fold(0u8, |acc, (x, y)| {
+        std::hint::black_box(acc | (x ^ y))
+    });
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

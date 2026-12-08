@@ -653,3 +653,48 @@ async fn daemon_status_counts_the_lanes_the_fleet_lists() {
         .unwrap();
     assert_eq!(status["lanes"].as_u64(), Some(listed.len() as u64));
 }
+
+#[tokio::test]
+async fn controller_cannot_bypass_allowlist_or_survive_revocation() {
+    let d = boot("controller-allowlist").await;
+    let credential = d
+        .store
+        .create_controller_credential(None, None, 100, false)
+        .await
+        .unwrap();
+    let mut controller = connect(&d.sock).await;
+    let id_resp = call(
+        &mut controller,
+        1,
+        "client.identify",
+        Some(json!({ "controller_token": credential })),
+    )
+    .await;
+    assert!(id_resp.error.is_none());
+
+    // Operator-only administration RPCs must be rejected on a controller connection.
+    for (req_id, method, params) in [
+        (2, "config.set", Some(json!({ "merge_needs_approval": false }))),
+        (3, "config.get", None),
+        (4, "remote.pair", Some(json!({ "name": "rogue" }))),
+        (5, "supervision.set", Some(json!({ "lane_id": d.lane_id, "enabled": true }))),
+        (6, "agent.add", Some(json!({ "name": "sh", "command": "/bin/sh" }))),
+    ] {
+        let resp = call(&mut controller, req_id, method, params).await;
+        assert!(
+            resp.error.is_some(),
+            "controller must be refused operator RPC '{method}'"
+        );
+    }
+
+    // Revoking the credential must immediately block further requests on the live connection.
+    d.store
+        .revoke_controller_credential(credential)
+        .await
+        .unwrap();
+    let after_revoke = call(&mut controller, 7, "lane.list", None).await;
+    assert!(
+        after_revoke.error.is_some(),
+        "live controller connection must fail after its credential is revoked"
+    );
+}

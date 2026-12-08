@@ -43,14 +43,12 @@ fn pin_for(repo: &str, file: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
+fn sha256_hex_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     loop {
-        let read = file.read(&mut buffer)?;
+        let read = reader.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -63,21 +61,13 @@ fn sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
         .collect())
 }
 
-/// Checks `path` against `expected`. Hashing the model reads half a gigabyte, so a file that
-/// passed is remembered by size and modification time and only hashed again when either changes.
+fn sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    sha256_hex_reader(&mut file)
+}
+
+/// Checks `path` against `expected`.
 fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()> {
-    type Seen = (PathBuf, u64, Option<std::time::SystemTime>);
-    static VERIFIED: std::sync::Mutex<Vec<Seen>> = std::sync::Mutex::new(Vec::new());
-    let meta = std::fs::metadata(path)
-        .map_err(|e| Error::LocalLlm(format!("Failed to stat {}: {e}", path.display())))?;
-    let key: Seen = (path.to_path_buf(), meta.len(), meta.modified().ok());
-    if VERIFIED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(&key)
-    {
-        return Ok(());
-    }
     let actual = sha256_hex(path)
         .map_err(|e| Error::LocalLlm(format!("Failed to hash {}: {e}", path.display())))?;
     if !actual.eq_ignore_ascii_case(expected) {
@@ -87,11 +77,26 @@ fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()> {
             path.display()
         )));
     }
-    let mut verified = VERIFIED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    verified.retain(|(seen, _, _)| seen != path);
-    verified.push(key);
+    Ok(())
+}
+
+/// Hashes an already-open `File` descriptor against `expected` and rewinds it to 0 so the exact
+/// verified bytes are parsed without a verify-then-reopen TOCTOU window in the shared HF cache.
+fn verify_open_file_sha256(file: &mut File, path: &std::path::Path, expected: &str) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| Error::LocalLlm(format!("Failed to seek {}: {e}", path.display())))?;
+    let actual = sha256_hex_reader(file)
+        .map_err(|e| Error::LocalLlm(format!("Failed to hash {}: {e}", path.display())))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(Error::LocalLlm(format!(
+            "{} does not match the expected SHA-256 (got {actual}); refusing to load it. \
+             Delete the file to download it again.",
+            path.display()
+        )));
+    }
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| Error::LocalLlm(format!("Failed to rewind {}: {e}", path.display())))?;
     Ok(())
 }
 
@@ -211,6 +216,7 @@ pub fn resolve_model_files(config: &LocalLlmConfig) -> Result<(PathBuf, PathBuf)
 
 /// Runs one inference with the configured GGUF model, releasing its weights when the call returns.
 pub fn generate_oneshot(prompt: &str, config: Option<&LocalLlmConfig>) -> Result<String> {
+    use std::io::Read;
     let default_cfg = LocalLlmConfig::default();
     let cfg = config.unwrap_or(&default_cfg);
 
@@ -230,12 +236,28 @@ pub fn generate_oneshot(prompt: &str, config: Option<&LocalLlmConfig>) -> Result
             model_path.display()
         ))
     })?;
+    if let Some((_, expected)) = pin_for(&cfg.model_repo, &cfg.model_file) {
+        verify_open_file_sha256(&mut file, &model_path, expected)?;
+    }
     let content = gguf_file::Content::read(&mut file)
         .map_err(|e| Error::LocalLlm(format!("Failed to read GGUF content: {e}")))?;
     let mut model = Qwen2Model::from_gguf(content, &mut file, &device)
         .map_err(|e| Error::LocalLlm(format!("Failed to build Qwen2 model from GGUF: {e}")))?;
 
-    let tokenizer = Tokenizer::from_file(&tokenizer_path)
+    let mut tok_file = File::open(&tokenizer_path).map_err(|e| {
+        Error::LocalLlm(format!(
+            "Failed to open tokenizer file at {}: {e}",
+            tokenizer_path.display()
+        ))
+    })?;
+    if let Some((_, expected)) = pin_for(&cfg.tokenizer_repo, &cfg.tokenizer_file) {
+        verify_open_file_sha256(&mut tok_file, &tokenizer_path, expected)?;
+    }
+    let mut tok_bytes = Vec::new();
+    tok_file
+        .read_to_end(&mut tok_bytes)
+        .map_err(|e| Error::LocalLlm(format!("Failed to read tokenizer: {e}")))?;
+    let tokenizer = Tokenizer::from_bytes(&tok_bytes)
         .map_err(|e| Error::LocalLlm(format!("Failed to load tokenizer: {e}")))?;
 
     let tokens = tokenizer

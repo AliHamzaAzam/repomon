@@ -162,10 +162,10 @@ pub fn open_daemon_log(app: AppHandle) -> Result<(), String> {
 
     let path = service::log_file();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = repomon_core::private_fs::create_dir_all(parent);
     }
     if !path.exists() {
-        std::fs::write(&path, "")
+        repomon_core::private_fs::ensure_private_file(&path)
             .map_err(|e| format!("could not create {}: {e}", path.display()))?;
     }
     app.opener()

@@ -190,6 +190,12 @@ pub fn tighten_existing_state(db: &Path) {
     report(&config_dir, restrict_dir(&config_dir));
     let config_file = crate::config::config_path();
     report(&config_file, restrict_file(&config_file));
+    // Also tighten legacy MCP JSON files (`repomind-mcp.json`, `repomind-standing-mcp.json`, and
+    // `agent-mcp/*.json`) left behind by older releases.
+    restrict_files_in(&config_dir, &report);
+    let agent_mcp_dir = config_dir.join("agent-mcp");
+    report(&agent_mcp_dir, restrict_dir(&agent_mcp_dir));
+    restrict_files_in(&agent_mcp_dir, &report);
 
     let data_dir = crate::config::data_dir();
     report(&data_dir, restrict_dir(&data_dir));

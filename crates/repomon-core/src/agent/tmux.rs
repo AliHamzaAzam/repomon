@@ -1417,11 +1417,66 @@ pub fn tmux_doctor_for_platform(
     raw
 }
 
+/// Environment variables that carry bearer credentials and should not appear in `ps` / `argv`
+/// or tmux's `pane_start_command`.
+fn is_secret_env(key: &str) -> bool {
+    matches!(
+        key,
+        "REPOMON_MCP_CONTROLLER_TOKEN" | "REPOMON_MCP_IDENTITY_TOKEN"
+    )
+}
+
+/// Write secret environment assignments to an owner-only (`0o600`) temporary shell snippet that
+/// the pane sources and unlinks immediately, keeping credentials out of process command lines.
+#[cfg(unix)]
+fn write_secret_env_file(secrets: &[(&str, &str)]) -> std::io::Result<std::path::PathBuf> {
+    let dir = crate::config::data_dir().join("run").join("env");
+    crate::private_fs::create_dir_all(&dir)?;
+    let _ = crate::private_fs::restrict_dir(&dir);
+    let path = dir.join(format!("env-{}.sh", crate::private_fs::random_hex(12)));
+    let mut body = String::new();
+    for (k, v) in secrets {
+        body.push_str("export ");
+        body.push_str(k);
+        body.push('=');
+        body.push_str(&shell_quote(v));
+        body.push('\n');
+    }
+    let mut file = crate::private_fs::create_new(&path)?;
+    use std::io::Write;
+    file.write_all(body.as_bytes())?;
+    Ok(path)
+}
+
 /// Render the configured shell fragment with quoted arguments and environment assignments,
 /// unsetting ambient NO_COLOR so spawned agents retain color unless explicitly overridden.
 fn render_spawn_command(spec: &SpawnSpec) -> String {
-    let mut cmd = String::from("env -u NO_COLOR ");
+    let mut inline_env = Vec::new();
+    let mut secret_env = Vec::new();
     for (k, v) in &spec.env {
+        if cfg!(unix) && is_secret_env(k) && !v.is_empty() {
+            secret_env.push((k.as_str(), v.as_str()));
+        } else {
+            inline_env.push((k.as_str(), v.as_str()));
+        }
+    }
+
+    let mut cmd = String::new();
+    #[cfg(unix)]
+    if !secret_env.is_empty() {
+        match write_secret_env_file(&secret_env) {
+            Ok(env_file) => {
+                let quoted = shell_quote(&env_file.to_string_lossy());
+                cmd.push_str(&format!(". {quoted}; rm -f {quoted}; exec "));
+            }
+            Err(_) => {
+                // Fallback if the runtime directory cannot be written (e.g., restricted tests).
+                inline_env.extend(secret_env);
+            }
+        }
+    }
+    cmd.push_str("env -u NO_COLOR ");
+    for (k, v) in inline_env {
         cmd.push_str(k);
         cmd.push('=');
         cmd.push_str(&shell_quote(v));

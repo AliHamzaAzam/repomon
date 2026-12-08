@@ -94,6 +94,60 @@ pub const AGENT_ALLOWED: &[&str] = &[
     "supervision.audit",
 ];
 
+/// The methods a connection that identified as a controller (repomind orchestrator) may call:
+/// an explicit allowlist matching the orchestrator MCP catalog and fleet poller. Operator-only
+/// administration RPCs (`config.set`, `pending_approval.approve`/`reject`, `remote.pair`,
+/// `supervision.set`, `playbook.approve`, `agent.add`, `file.write`, `daemon.shutdown`, etc.)
+/// are closed by default.
+pub const CONTROLLER_ALLOWED: &[&str] = &[
+    "ping",
+    "client.identify",
+    "subscribe",
+    "daemon.status",
+    "repo.list",
+    "repo.notes.get",
+    "repo.notes.set",
+    "lane.list",
+    "lane.get",
+    "lane.create",
+    "lane.delete",
+    "lane.merge",
+    "lane.diff",
+    "commit.recent",
+    "commit.today",
+    "commit.range",
+    "commit.search",
+    "agent.spawn",
+    "agent.send_input",
+    "agent.key",
+    "agent.signal",
+    "agent.stop",
+    "agent.answer",
+    "agent.capture",
+    "agent.transcript",
+    "agent.detect",
+    "approval.list",
+    "approval.allow",
+    "approval.record",
+    "pending_approval.get",
+    "pending_approval.list",
+    "journal.append",
+    "journal.query",
+    "playbook.search",
+    "playbook.list",
+    "playbook.get",
+    "playbook.save",
+    "message.send",
+    "message.inbox",
+    "message.mark_read",
+    "supervision.status",
+    "supervision.audit",
+    "supervision.get",
+    "usage.get",
+    "usage.summary",
+    "usage.status",
+];
+
 /// Calls by a controller that change the fleet and count against its action cap. One entry per
 /// daemon method, so a tool that makes two of these calls counts twice.
 pub const CONTROLLER_COUNTED: &[&str] = &[
@@ -102,6 +156,7 @@ pub const CONTROLLER_COUNTED: &[&str] = &[
     "agent.key",
     "agent.signal",
     "agent.stop",
+    "agent.answer",
     "lane.create",
     "lane.delete",
     "lane.merge",
@@ -405,6 +460,12 @@ pub fn check(
                      computer running Repomon can",
                 ));
             }
+            if !CONTROLLER_ALLOWED.contains(&method) {
+                return Err(RpcError::new(
+                    FORBIDDEN,
+                    format!("method '{method}' is not permitted for a controller connection"),
+                ));
+            }
             if claimed_source(method, params).as_deref() == Some("operator") {
                 return Err(RpcError::new(
                     FORBIDDEN,
@@ -459,6 +520,19 @@ pub async fn gate(
         ..
     } = &role
     {
+        if method != "ping" && method != "client.identify" {
+            let active = ctx
+                .store
+                .is_controller_credential_active(key.clone())
+                .await
+                .map_err(|e| RpcError::internal(e.to_string()))?;
+            if !active {
+                return Err(RpcError::new(
+                    FORBIDDEN,
+                    "controller credential has been revoked; restart the controller to continue",
+                ));
+            }
+        }
         if CONTROLLER_COUNTED.contains(&method) {
             ctx.roles.count_action(key, *max_actions)?;
         }
