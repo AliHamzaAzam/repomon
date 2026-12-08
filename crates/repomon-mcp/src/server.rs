@@ -413,8 +413,14 @@ impl Server {
             .call_typed("lane.get", Some(json!({ "lane_id": a.lane_id })))
             .await
             .map_err(rpc_err)?;
-        let primary = fleet::primary_agent(&lane);
-        let attention = primary
+        let target_session = match a.window.as_deref() {
+            Some(w) => lane
+                .agent_sessions
+                .iter()
+                .find(|s| s.tmux_window.as_deref() == Some(w)),
+            None => fleet::primary_agent(&lane),
+        };
+        let attention = target_session
             .map(fleet::agent_attention)
             .unwrap_or(Attention::None);
         match attention {
@@ -443,25 +449,62 @@ impl Server {
             }
         }
 
-        // Answer the window the dialog is actually on (the primary), not the lane's first window.
-        let window = target_window(primary, a.window)?;
+        // Answer the window the dialog is actually on, guarding with the dialog's fingerprint
+        // via `agent.answer` whenever a structured dialog is present.
+        let window = target_window(target_session, a.window)?;
         let (key, answered) = approve_key(a.choice.as_ref())?;
-        self.client
-            .call(
-                "agent.key",
-                Some(json!({ "lane_id": a.lane_id, "key": key, "window": window })),
-            )
-            .await
-            .map_err(rpc_err)?;
+        let dialog = target_session.and_then(|s| s.pending_dialog.as_ref());
+        let choice_idx = if key == "Escape" {
+            None
+        } else if let Some(d) = dialog {
+            if key == "Enter" {
+                repomon_core::agent::supervision::approve_option(
+                    d,
+                    target_session
+                        .map(|s| s.agent.clone())
+                        .unwrap_or(repomon_core::model::AgentKind::ClaudeCode),
+                )
+            } else {
+                key.parse::<usize>()
+                    .ok()
+                    .and_then(|n| n.checked_sub(1))
+                    .filter(|&idx| idx < d.options.len())
+            }
+        } else {
+            None
+        };
+        if let (Some(d), Some(idx)) = (dialog, choice_idx) {
+            let mut answer_params = json!({
+                "lane_id": a.lane_id,
+                "window": window,
+                "choice": idx,
+                "expect_summary": d.summary(),
+            });
+            if !d.fingerprint.is_empty() {
+                answer_params["expect_fingerprint"] = json!(d.fingerprint);
+            }
+            self.client
+                .call("agent.answer", Some(answer_params))
+                .await
+                .map_err(rpc_err)?;
+        } else {
+            self.client
+                .call(
+                    "agent.key",
+                    Some(json!({ "lane_id": a.lane_id, "key": key, "window": window })),
+                )
+                .await
+                .map_err(rpc_err)?;
+        }
         let mut out = json!({
             "ok": true,
             "sent": key,
             "answered": answered,
-            "prompt": primary.and_then(|s| s.pending_prompt.clone()),
+            "prompt": target_session.and_then(|s| s.pending_prompt.clone()),
         });
         // Approval-policy learning, best-effort: record this verdict for Bash permission
         // dialogs and surface the daemon's allowlist proposal when the streak reaches it.
-        if let Some(cmd) = primary
+        if let Some(cmd) = target_session
             .and_then(|s| s.pending_dialog.as_ref())
             .and_then(approval::dialog_command)
         {
@@ -496,17 +539,27 @@ impl Server {
         // Approval-policy learning, best-effort: interrupting a pending Bash permission dialog
         // is a deny verdict (denies reset streaks and never generalize). Read the dialog
         // BEFORE the interrupt clears it.
+        let mut resolved_window = a.window.clone();
         if let Ok(lane) = self
             .client
             .call_typed::<Lane>("lane.get", Some(json!({ "lane_id": a.lane_id })))
             .await
         {
-            let primary = fleet::primary_agent(&lane);
-            let attention = primary
+            let target_session = match a.window.as_deref() {
+                Some(w) => lane
+                    .agent_sessions
+                    .iter()
+                    .find(|s| s.tmux_window.as_deref() == Some(w)),
+                None => fleet::primary_agent(&lane),
+            };
+            if resolved_window.is_none() {
+                resolved_window = target_session.and_then(|s| s.tmux_window.clone());
+            }
+            let attention = target_session
                 .map(fleet::agent_attention)
                 .unwrap_or(Attention::None);
             if attention == Attention::Permission {
-                if let Some(cmd) = primary
+                if let Some(cmd) = target_session
                     .and_then(|s| s.pending_dialog.as_ref())
                     .and_then(approval::dialog_command)
                 {
@@ -525,19 +578,21 @@ impl Server {
             }
         }
         if a.hard.unwrap_or(false) {
+            let mut params = json!({ "lane_id": a.lane_id, "key": "C-c" });
+            if let Some(w) = &resolved_window {
+                params["window"] = json!(w);
+            }
             self.client
-                .call(
-                    "agent.signal",
-                    Some(json!({ "lane_id": a.lane_id, "key": "C-c" })),
-                )
+                .call("agent.signal", Some(params))
                 .await
                 .map_err(rpc_err)?;
         } else {
+            let mut params = json!({ "lane_id": a.lane_id, "key": "Escape" });
+            if let Some(w) = &resolved_window {
+                params["window"] = json!(w);
+            }
             self.client
-                .call(
-                    "agent.key",
-                    Some(json!({ "lane_id": a.lane_id, "key": "Escape" })),
-                )
+                .call("agent.key", Some(params))
                 .await
                 .map_err(rpc_err)?;
         }
@@ -1166,6 +1221,10 @@ struct InterruptAgentArgs {
     lane_id: i64,
     #[serde(default)]
     hard: Option<bool>,
+    /// Target a specific agent window in a multi-agent lane. Defaults to the lane's primary
+    /// managed session.
+    #[serde(default)]
+    window: Option<String>,
 }
 #[derive(Deserialize)]
 struct StopAgentArgs {

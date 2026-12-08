@@ -2573,13 +2573,14 @@ fn sidebar_lines(app: &App, content: Rect) -> Vec<Line<'static>> {
                 let counts = dirty_str(&lane.state.dirty);
                 let rest = format!(" {:<10} {}", trunc(&lane_name(lane), 10), counts);
                 let count = agent_count_badge(lane);
+                let stale = if lane.state.last_known { " [stale]" } else { "" };
                 if selected {
                     let badge = count
                         .as_deref()
                         .map(|c| format!(" {c}"))
                         .unwrap_or_default();
                     Line::from(Span::styled(
-                        format!(" {glyph}{rest}{badge}"),
+                        format!(" {glyph}{rest}{badge}{stale}"),
                         app.theme.selected(),
                     ))
                 } else {
@@ -2595,6 +2596,9 @@ fn sidebar_lines(app: &App, content: Rect) -> Vec<Line<'static>> {
                     ];
                     if let Some(c) = &count {
                         spans.push(Span::styled(format!(" {c}"), app.theme.accented()));
+                    }
+                    if lane.state.last_known {
+                        spans.push(Span::styled(" [stale]", app.theme.muted()));
                     }
                     Line::from(spans)
                 }

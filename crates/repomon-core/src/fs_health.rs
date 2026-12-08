@@ -12,8 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long a path that answered is trusted to still be answering.
@@ -27,12 +26,20 @@ const PROBE_WAIT: Duration = Duration::from_millis(1500);
 /// probe still in flight is kept.
 const REMEMBERED: usize = 4096;
 
-#[derive(Clone, Copy)]
+type ProbeSignal = Arc<(Mutex<bool>, Condvar)>;
+
+#[derive(Clone)]
 enum Health {
     /// Answered at this instant.
     Answered(Instant),
-    /// A probe started at this instant and has not come back.
-    Probing(Instant),
+    /// A probe started at `since` with initial wait deadline `deadline`; concurrent callers
+    /// arriving before `deadline` wait on the same signal rather than failing falsely on a healthy
+    /// disk, while callers arriving after `deadline` return `false` immediately.
+    Probing {
+        since: Instant,
+        deadline: Instant,
+        signal: ProbeSignal,
+    },
 }
 
 type Paths = Arc<Mutex<HashMap<PathBuf, Health>>>;
@@ -80,7 +87,7 @@ pub fn unresponsive() -> Vec<PathBuf> {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter_map(|(path, health)| match health {
-            Health::Probing(since) if now.duration_since(*since) >= PROBE_WAIT => {
+            Health::Probing { since, .. } if now.duration_since(*since) >= PROBE_WAIT => {
                 Some(path.clone())
             }
             _ => None,
@@ -88,23 +95,52 @@ pub fn unresponsive() -> Vec<PathBuf> {
         .collect()
 }
 
+fn wait_for_probe(signal: &ProbeSignal, wait: Duration) -> bool {
+    let (lock, cvar) = &**signal;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = cvar
+        .wait_timeout_while(guard, wait, |done| !*done)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
 fn responsive_within(path: &Path, wait: Duration, probe: fn(&Path)) -> bool {
     let now = Instant::now();
-    {
+    let signal = {
         let mut known = paths().lock().unwrap_or_else(|e| e.into_inner());
         match known.get(path) {
             Some(Health::Answered(at)) if now.duration_since(*at) < TRUST_FOR => return true,
-            // One parked thread per hung path, never one per question.
-            Some(Health::Probing(_)) => return false,
+            // One parked thread per hung path, never one per question. Callers arriving while the
+            // probe is still inside its initial wait share that probe instead of failing falsely.
+            Some(Health::Probing {
+                deadline, signal, ..
+            }) => {
+                let remaining = deadline.saturating_duration_since(now);
+                if remaining.is_zero() {
+                    return false;
+                }
+                let shared = Arc::clone(signal);
+                drop(known);
+                return wait_for_probe(&shared, remaining);
+            }
             _ => {}
         }
         if known.len() >= REMEMBERED {
-            known.retain(|_, health| matches!(health, Health::Probing(_)));
+            known.retain(|_, health| matches!(health, Health::Probing { .. }));
         }
-        known.insert(path.to_path_buf(), Health::Probing(now));
-    }
-    let (done, answered) = sync_channel::<()>(1);
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        known.insert(
+            path.to_path_buf(),
+            Health::Probing {
+                since: now,
+                deadline: now + wait,
+                signal: Arc::clone(&signal),
+            },
+        );
+        signal
+    };
     let owned = path.to_path_buf();
+    let probe_signal = Arc::clone(&signal);
     let spawned = std::thread::Builder::new()
         .name("fs-health".into())
         .spawn(move || {
@@ -113,7 +149,9 @@ fn responsive_within(path: &Path, wait: Duration, probe: fn(&Path)) -> bool {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(owned, Health::Answered(Instant::now()));
-            let _ = done.try_send(());
+            let (lock, cvar) = &*probe_signal;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
         });
     if spawned.is_err() {
         // No thread to ask on. Say nothing is wrong rather than hide every lane.
@@ -121,9 +159,12 @@ fn responsive_within(path: &Path, wait: Duration, probe: fn(&Path)) -> bool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(path);
+        let (lock, cvar) = &*signal;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cvar.notify_all();
         return true;
     }
-    if answered.recv_timeout(wait).is_ok() {
+    if wait_for_probe(&signal, wait) {
         return true;
     }
     tracing::warn!(
@@ -142,6 +183,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(responsive(dir.path()));
         assert!(responsive(&dir.path().join("not-here")));
+    }
+
+    #[test]
+    fn concurrent_probes_of_a_healthy_path_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        fn slow_healthy_probe(_: &Path) {
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let p = path.clone();
+                std::thread::spawn(move || {
+                    responsive_within(&p, Duration::from_millis(1000), slow_healthy_probe)
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert!(
+                handle.join().unwrap(),
+                "concurrent caller falsely saw false while probe was in flight"
+            );
+        }
     }
 
     /// A named pipe with no writer blocks whoever opens it, which is how a read on a hung drive

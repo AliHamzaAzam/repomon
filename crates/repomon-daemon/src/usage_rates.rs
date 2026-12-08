@@ -319,6 +319,7 @@ mod tests {
 
     struct DataDirGuard {
         _dir: tempfile::TempDir,
+        prev: Option<std::ffi::OsString>,
         _held: std::sync::MutexGuard<'static, ()>,
     }
 
@@ -326,11 +327,13 @@ mod tests {
     fn isolated_data_dir() -> DataDirGuard {
         let held = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var_os("REPOMON_DATA_DIR");
         // SAFETY: serialized by ENV_LOCK, so no other test reads or writes the variable while
         // this guard lives.
         unsafe { std::env::set_var("REPOMON_DATA_DIR", dir.path()) };
         DataDirGuard {
             _dir: dir,
+            prev,
             _held: held,
         }
     }
@@ -338,6 +341,10 @@ mod tests {
     impl Drop for DataDirGuard {
         fn drop(&mut self) {
             // SAFETY: still serialized by the lock this guard holds.
+            match &self.prev {
+                Some(v) => unsafe { std::env::set_var("REPOMON_DATA_DIR", v) },
+                None => unsafe { std::env::remove_var("REPOMON_DATA_DIR") },
+            }
         }
     }
 

@@ -79,11 +79,37 @@ fn copy_daemon(source: &Path, destination: &Path) -> Result<()> {
     })?;
 
     #[cfg(windows)]
-    if destination.exists() {
-        std::fs::remove_file(destination)?;
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if destination.exists() {
+                if let Err(err) = std::fs::remove_file(destination) {
+                    if std::time::Instant::now() < deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        continue;
+                    }
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(err.into());
+                }
+            }
+            match std::fs::rename(&temporary, destination) {
+                Ok(()) => return Ok(()),
+                Err(err) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    let _ = err;
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_file(&temporary);
+                    return Err(err.into());
+                }
+            }
+        }
     }
-    std::fs::rename(&temporary, destination)?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&temporary, destination)?;
+        Ok(())
+    }
 }
 
 #[tauri::command(async)]

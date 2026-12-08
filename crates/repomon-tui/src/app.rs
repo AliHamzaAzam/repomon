@@ -1110,6 +1110,9 @@ impl App {
             "choice": choice,
             "expect_summary": dialog.summary(),
         });
+        if !dialog.fingerprint.is_empty() {
+            params["expect_fingerprint"] = json!(dialog.fingerprint);
+        }
         if let Some(w) = &window {
             params["window"] = json!(w);
         }

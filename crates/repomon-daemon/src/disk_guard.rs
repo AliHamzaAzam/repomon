@@ -195,30 +195,10 @@ pub async fn dispatch(
         return crate::rpc::dispatch(ctx, sess, method, params).await;
     }
 
-    // A change announces itself with an event, and its caller must hear the answer first: a
-    // client that sees "this file changed" before its own save is confirmed takes it for someone
-    // else's edit. The answer is only written ahead of the event when the handler runs here, so
-    // changes are bounded in place and reads, which announce nothing, are moved off below.
-    if CHANGES.contains(&method) {
-        return match tokio::time::timeout(DEADLINE, crate::rpc::dispatch(ctx, sess, method, params))
-            .await
-        {
-            Ok(result) => result,
-            Err(_) => {
-                let folder = folder.unwrap_or_else(|| PathBuf::from(method));
-                tracing::warn!(
-                    method,
-                    folder = %folder.display(),
-                    "a file change did not finish in time; its caller was told the folder is not answering"
-                );
-                fleet_should_know(ctx, lane).await;
-                Err(unavailable(&folder))
-            }
-        };
-    }
-
-    // Run where a deadline can leave it: dropping the request would not stop a read that is
-    // stuck in the kernel, only lose track of it.
+    // Run where a deadline can leave it: dropping a future does not stop a read or write stuck in
+    // the kernel, only loses track of it. Recording timed-out tasks in `parked()` caps blocked
+    // threads per folder for both reads and changes.
+    let is_change = CHANGES.contains(&method);
     let (answer, answered) = tokio::sync::oneshot::channel();
     let task = {
         let ctx = ctx.clone();
@@ -237,6 +217,7 @@ pub async fn dispatch(
             tracing::warn!(
                 method,
                 folder = %folder.display(),
+                is_change,
                 "a file request did not finish in time; its caller was told the folder is not answering"
             );
             parked()
@@ -246,7 +227,13 @@ pub async fn dispatch(
                 .or_default()
                 .push(task);
             fleet_should_know(ctx, lane).await;
-            Err(unavailable(&folder))
+            let mut err = unavailable(&folder);
+            if is_change {
+                err.message.push_str(
+                    " The write may still finish if the drive recovers; reload before retrying.",
+                );
+            }
+            Err(err)
         }
     }
 }

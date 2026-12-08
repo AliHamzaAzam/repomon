@@ -226,19 +226,31 @@ pub async fn reap_orphan_windows(ctx: &Ctx) {
 
     let tmux = ctx.backend.clone();
     // Path resolution touches the disk for every lane and every window, so it shares the
-    // blocking task with the window probe instead of running on a runtime worker.
+    // blocking task with the window probe instead of running on a runtime worker. Paths on a
+    // hung drive are skipped via `fs_health::responsive` so one bad mount cannot wedge reaping.
     let probed = tokio::task::spawn_blocking(move || {
         let raw = tmux.list_windows_with_activity().ok()?;
         let listed: Vec<(LaneId, RepoId, Option<PathBuf>)> = lanes
             .iter()
-            .map(|l| (l.id, l.repo.id, comparable(&l.worktree.path)))
+            .map(|l| {
+                let path = if repomon_core::fs_health::responsive(&l.worktree.path) {
+                    comparable(&l.worktree.path)
+                } else {
+                    None
+                };
+                (l.id, l.repo.id, path)
+            })
             .collect();
         let now = chrono::Utc::now().timestamp();
         let windows: Vec<Win> = raw
             .into_iter()
             .map(|w| Win {
                 name: w.name,
-                cwd: comparable(&w.cwd),
+                cwd: if repomon_core::fs_health::responsive(&w.cwd) {
+                    comparable(&w.cwd)
+                } else {
+                    None
+                },
                 active: now.saturating_sub(w.last_activity) < RUNNING_GRACE.as_secs() as i64,
             })
             .collect();
@@ -260,6 +272,12 @@ pub async fn reap_orphan_windows(ctx: &Ctx) {
     }
     *ctx.saw_managed_windows.lock().await = true;
     *ctx.session_loss_confirm.lock().await = 0;
+    // Revoke any window-bound controller credentials whose tmux window exited naturally.
+    let live_window_names: HashSet<String> = windows.iter().map(|w| w.name.clone()).collect();
+    let _ = ctx
+        .store
+        .revoke_controller_credentials_not_in(live_window_names)
+        .await;
 
     // Verify database-based ownership before every destructive sweep so another daemon cannot reap
     // this server’s windows.

@@ -1200,10 +1200,19 @@ pub async fn term_watch(
     if energy_trace() {
         eprintln!("energy agent.watch_bytes on {window}");
     }
+    let window_lock = {
+        let mut locks = state.terminal_watch_locks.lock().unwrap();
+        locks
+            .entry(window.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _window_guard = window_lock.lock().await;
+
     // Complete stale-watch teardown before joining again so delayed cleanup cannot deregister the
     // replacement watch.
     let stale = state.terminal_watches.lock().unwrap().remove(&window);
-    if let Some(cancel) = stale {
+    if let Some((_, cancel)) = stale {
         let (ack_tx, ack_rx) = oneshot::channel();
         if cancel.send(ack_tx).is_ok() {
             let _ = ack_rx.await;
@@ -1254,12 +1263,15 @@ pub async fn term_watch(
         });
     };
 
+    let generation = state
+        .terminal_watch_gen
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (cancel_tx, cancel_rx) = oneshot::channel::<oneshot::Sender<()>>();
     state
         .terminal_watches
         .lock()
         .unwrap()
-        .insert(window.clone(), cancel_tx);
+        .insert(window.clone(), (generation, cancel_tx));
     let watches = state.terminal_watches.clone();
     let routes = state.terminal_routes.clone();
     let (first_paint_tx, first_paint_rx) = oneshot::channel::<()>();
@@ -1277,16 +1289,31 @@ pub async fn term_watch(
     };
     tauri::async_runtime::spawn(async move {
         let cancelled = run_watch(watch, route_rx, cancel_rx, first_paint_tx).await;
-        let _ = client
-            .call(
-                "agent.watch_bytes",
-                Some(json!({ "lane_id": lane_id, "window": window, "on": false })),
-            )
-            .await;
-        // Route first: a replacement watch treats a missing watch entry as proof that this
-        // cleanup is done, so the entry must be the last thing to go.
-        routes.lock().unwrap().remove(&window);
-        watches.lock().unwrap().remove(&window);
+        // Only tear down the route and daemon subscription if this watch was either explicitly
+        // cancelled (caller holds `_window_guard` and awaits `ack`) or is still the current
+        // generation for `window`.
+        let still_owner = cancelled.is_some()
+            || watches
+                .lock()
+                .unwrap()
+                .get(&window)
+                .is_some_and(|(gen_id, _)| *gen_id == generation);
+        if still_owner {
+            let _ = client
+                .call(
+                    "agent.watch_bytes",
+                    Some(json!({ "lane_id": lane_id, "window": window, "on": false })),
+                )
+                .await;
+            routes.lock().unwrap().remove(&window);
+            let mut guard = watches.lock().unwrap();
+            if guard
+                .get(&window)
+                .is_some_and(|(gen_id, _)| *gen_id == generation)
+            {
+                guard.remove(&window);
+            }
+        }
         if let Some(ack) = cancelled {
             let _ = ack.send(());
         }
@@ -1302,8 +1329,16 @@ pub async fn term_watch(
 
 #[tauri::command]
 pub async fn term_unwatch(state: State<'_, AppState>, window: String) -> Result<(), RpcFailure> {
+    let window_lock = {
+        let mut locks = state.terminal_watch_locks.lock().unwrap();
+        locks
+            .entry(window.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _window_guard = window_lock.lock().await;
     let cancel = state.terminal_watches.lock().unwrap().remove(&window);
-    if let Some(cancel) = cancel {
+    if let Some((_, cancel)) = cancel {
         let (ack_tx, ack_rx) = oneshot::channel();
         if cancel.send(ack_tx).is_ok() {
             let _ = ack_rx.await;

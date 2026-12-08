@@ -23,7 +23,7 @@ use std::sync::Arc;
 use crate::conn::ConnSession;
 use crate::{Ctx, ORCHESTRATOR_WINDOW};
 
-const DAEMON_PROTOCOL_REVISION: u32 = 2;
+const DAEMON_PROTOCOL_REVISION: u32 = 3;
 
 fn internal<E: std::fmt::Display>(e: E) -> RpcError {
     RpcError::internal(e.to_string())
@@ -3736,7 +3736,8 @@ pub async fn dispatch(
                     match AgentKind::from_kind_str(&p.agent) {
                         AgentKind::Other(name) => {
                             let command =
-                                unregistered_agent_command(&name, &sess.kind)?.to_string();
+                                unregistered_agent_command(&name, &sess.kind, &sess.role())?
+                                    .to_string();
                             (command, AgentKind::Other(name))
                         }
                         k => (k.command().to_string(), k),
@@ -3971,6 +3972,13 @@ pub async fn dispatch(
             // Take over an agent running in another terminal and resume its exact backend session.
             // Omitting `agent` preserves the original Claude-only RPC behavior.
             let mut p: AgentAdopt = parse(params)?;
+            let is_controller =
+                ctx.store.controller_lane().await.map_err(internal)? == Some(p.lane_id);
+            if is_controller && matches!(sess.kind, crate::conn::ConnKind::Remote { .. }) {
+                return Err(RpcError::invalid_params(
+                    "a controller can only be started or adopted from the computer running Repomon",
+                ));
+            }
             let backend = ctx.backend.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || backend.maintain_socket())
                 .await
@@ -4023,7 +4031,8 @@ pub async fn dispatch(
             let custom_program = match &kind {
                 AgentKind::Other(name) => Some(match customs.get(name) {
                     Some(command) => command.clone(),
-                    None => unregistered_agent_command(name, &sess.kind)?.to_string(),
+                    None => unregistered_agent_command(name, &sess.kind, &sess.role())?
+                        .to_string(),
                 }),
                 _ => None,
             };
@@ -4563,6 +4572,13 @@ pub async fn dispatch(
         }
         "agent.stop" => {
             let p: AgentStop = parse(params)?;
+            let is_controller =
+                ctx.store.controller_lane().await.map_err(internal)? == Some(p.lane_id);
+            if is_controller && matches!(sess.kind, crate::conn::ConnKind::Remote { .. }) {
+                return Err(RpcError::invalid_params(
+                    "a controller can only be stopped from the computer running Repomon",
+                ));
+            }
             let lane = p.lane_id;
             let window = lane_window(lane, p.window)?;
             // Reconcile liveness immediately after killing the window so the next lane.get cannot
@@ -6234,7 +6250,13 @@ async fn lanes_with_agents_within(
             }
         }
         if let Some((_, lanes)) = cache.last_known() {
-            return Ok(lanes.clone());
+            let mut stale = lanes.clone();
+            if !ended {
+                for lane in &mut stale {
+                    lane.state.last_known = true;
+                }
+            }
+            return Ok(stale);
         }
     }
     // Nothing was ever published: there is no answer but a recompute. Run the strict path here,
@@ -6450,12 +6472,26 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // A tick that ran on the last-good snapshot pairs against binding info that lags any
     // stamps by a generation - good enough to display, but never persist first-contact
     // bindings computed from it (they could overwrite fresh stamps with crossed pairs).
+    const LAST_GOOD_WINDOWS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
     let probe_ok = fresh.is_ok();
     let windows = {
         let mut last_good = ctx.last_good_windows.lock().await;
+        let mut last_good_at = ctx.last_good_windows_at.lock().await;
         let mut empty_misses = ctx.window_empty_misses.lock().await;
+        if probe_ok {
+            *last_good_at = Some(std::time::Instant::now());
+        } else if last_good_at.is_some_and(|at| at.elapsed() >= LAST_GOOD_WINDOWS_TTL) {
+            // Do not mask dead agents forever when tmux stays broken past the grace window.
+            last_good.clear();
+            *last_good_at = None;
+        }
         resolve_windows(fresh, &mut last_good, &mut empty_misses)
     };
+    if !probe_ok {
+        for lane in lanes.iter_mut() {
+            lane.state.last_known = true;
+        }
+    }
     // A vanished managed window makes the process count stale-high; invalidate it before computing
     // live sessions.
     let managed_now: std::collections::HashSet<String> = windows
@@ -6478,6 +6514,31 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // transcript behind.
     let live = live_cwds_cached(ctx).await;
 
+    // Resolve worktree canonical paths off the async runtime and guarded by `fs_health::responsive`
+    // so a single hung drive can never wedge `overlay_flight` and stall every watcher.
+    let canonical_paths: Vec<Option<std::path::PathBuf>> = if live.is_some() {
+        let to_resolve: Vec<(std::path::PathBuf, bool)> = lanes
+            .iter()
+            .map(|l| (l.worktree.path.clone(), l.state.last_known))
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            to_resolve
+                .into_iter()
+                .map(|(p, last_known)| {
+                    if last_known || !repomon_core::fs_health::responsive(&p) {
+                        None
+                    } else {
+                        p.canonicalize().ok()
+                    }
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_else(|_| vec![None; lanes.len()])
+    } else {
+        vec![None; lanes.len()]
+    };
+
     // Usage-limit pauses (from the auto-continue watcher): when a managed lane is paused and
     // auto-continue is armed, its managed session shows as RateLimited with a resume time.
     let rate_limits = ctx.rate_limits.lock().await.clone();
@@ -6488,7 +6549,11 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // Per-lane binding candidates + their probe-window pools, resolved against pane
     // evidence and stamped as `@repomon_session` after the loop.
     let mut stamp_batches: Vec<StampBatch> = Vec::new();
-    for (lane, summaries) in lanes.iter_mut().zip(per_lane) {
+    for ((lane, summaries), canonical_path) in lanes
+        .iter_mut()
+        .zip(per_lane)
+        .zip(canonical_paths.into_iter())
+    {
         // The lane's managed agent windows, in slot order. A window only exists while its
         // agent's process lives (tmux closes it on exit), so it doubles as proof of liveness
         // and as the routing target for keys/captures.
@@ -6497,11 +6562,10 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
         // Retain at least one transcript per live managed window even when the cached process count
         // has not seen a new agent.
         let alive = live.as_ref().and_then(|m| {
-            // A canonicalize failure (worktree path momentarily unreadable) must NOT degrade to a
-            // key miss → count 0 → `truncate(0)` that drops the lane's sessions. Skip filtering
-            // this tick instead (return None), like the probe-unavailable (`live == None`) path.
-            let key = lane.worktree.path.canonicalize().ok()?;
-            Some(m.get(&key).copied().unwrap_or(0))
+            // A canonicalize failure or hung drive must NOT degrade to a key miss -> count 0 ->
+            // `truncate(0)` that drops the lane's sessions. Skip filtering this tick instead.
+            let key = canonical_path.as_ref()?;
+            Some(m.get(key).copied().unwrap_or(0))
         });
         // Keep newest transcripts up to the live-process or managed-window count, with active
         // writes protecting sessions missed by a probe.
@@ -8191,8 +8255,11 @@ fn lane_window(
 fn unregistered_agent_command<'a>(
     name: &'a str,
     caller: &crate::conn::ConnKind,
+    role: &crate::roles::ConnRole,
 ) -> Result<&'a str, RpcError> {
-    if matches!(caller, crate::conn::ConnKind::Remote { .. }) {
+    if matches!(caller, crate::conn::ConnKind::Remote { .. })
+        || !matches!(role, crate::roles::ConnRole::Local)
+    {
         return Err(RpcError::invalid_params(format!(
             "unknown agent '{name}': add it on the computer running Repomon first"
         )));
@@ -9385,6 +9452,10 @@ fn ensure_hermes_mcp_registration(resolved_command: &str) -> Result<(), String> 
             "mcp_servers.repomon.env.REPOMON_MCP_IDENTITY_TOKEN",
             "${REPOMON_MCP_IDENTITY_TOKEN}",
         ),
+        (
+            "mcp_servers.repomon.env.REPOMON_MCP_CONTROLLER_TOKEN",
+            "${REPOMON_MCP_CONTROLLER_TOKEN}",
+        ),
     ];
     for (key, value) in settings {
         let output = std::process::Command::new(&hermes)
@@ -9392,6 +9463,7 @@ fn ensure_hermes_mcp_registration(resolved_command: &str) -> Result<(), String> 
             .env_remove("REPOMON_MCP_SOCKET")
             .env_remove("REPOMON_MCP_MODE")
             .env_remove("REPOMON_MCP_IDENTITY_TOKEN")
+            .env_remove("REPOMON_MCP_CONTROLLER_TOKEN")
             .output()
             .map_err(|error| format!("failed to run Hermes config command: {error}"))?;
         if !output.status.success() {
@@ -10974,7 +11046,16 @@ mod tests {
     #[test]
     fn an_unregistered_agent_name_is_never_run_as_a_shell_fragment() {
         use crate::conn::ConnKind;
+        use crate::roles::ConnRole;
         let local = ConnKind::Local;
+        let local_role = ConnRole::Local;
+        let controller_role = ConnRole::Controller {
+            key: "k".into(),
+            lane_id: Some(1),
+            max_actions: 10,
+            unattended: false,
+        };
+        let agent_role = ConnRole::Agent { address: None };
         let paired = ConnKind::Remote {
             device: Some("phone".into()),
         };
@@ -10987,7 +11068,10 @@ mod tests {
             "/opt/tools/agent",
             "agent_v2+x",
         ] {
-            assert_eq!(unregistered_agent_command(name, &local).unwrap(), name);
+            assert_eq!(
+                unregistered_agent_command(name, &local, &local_role).unwrap(),
+                name
+            );
         }
         // Nothing a shell would interpret gets through, from anyone.
         for name in [
@@ -11006,15 +11090,21 @@ mod tests {
             "",
         ] {
             assert!(
-                unregistered_agent_command(name, &local).is_err(),
+                unregistered_agent_command(name, &local, &local_role).is_err(),
                 "{name:?} must be refused"
             );
         }
-        // A remote device can only use agents that already exist on this machine, however
-        // harmless the name looks.
+        // A remote device, controller, or worker agent can only use registered agents.
         for caller in [&paired, &shared_token] {
-            assert!(unregistered_agent_command("my-agent", caller).is_err());
-            assert!(unregistered_agent_command("touch /tmp/pwned; exec sh", caller).is_err());
+            assert!(unregistered_agent_command("my-agent", caller, &local_role).is_err());
+            assert!(
+                unregistered_agent_command("touch /tmp/pwned; exec sh", caller, &local_role)
+                    .is_err()
+            );
+        }
+        for role in [&controller_role, &agent_role] {
+            assert!(unregistered_agent_command("my-agent", &local, role).is_err());
+            assert!(unregistered_agent_command("/bin/sh", &local, role).is_err());
         }
     }
 

@@ -186,12 +186,10 @@ fn run(worktree_path: &Path, args: &[&str]) -> Result<String> {
     let mut command = super::read_only_command(worktree_path);
     // A diff may read working-tree files, which runs the repository's content filters on them.
     if args.first() == Some(&"diff") {
-        command.args(super::filter_overrides(worktree_path));
+        command.args(super::filter_overrides(worktree_path)?);
     }
-    let out = command
-        .args(super::read_only_args(args))
-        .output()
-        .map_err(Error::Io)?;
+    command.args(super::read_only_args(args));
+    let out = crate::process::output_with_deadline(&mut command, crate::process::PROBE_DEADLINE)?;
     if !out.status.success() {
         return Err(Error::Git(format!(
             "git {} failed: {}",

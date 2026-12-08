@@ -80,19 +80,25 @@ pub fn read_only_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
 /// is given empty commands, which git treats as no filter, and `required=false`, so a missing
 /// filter is not an error. Git LFS keeps its filter when it is configured exactly as
 /// `git lfs install` writes it, since its pointer files would otherwise all show as changed.
-pub fn filter_overrides(dir: &std::path::Path) -> Vec<String> {
-    let output = read_only_command(dir)
-        .args([
-            "config",
-            "--null",
-            "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process)$",
-        ])
-        .output();
-    match output {
+pub fn filter_overrides(dir: &std::path::Path) -> crate::Result<Vec<String>> {
+    let mut cmd = read_only_command(dir);
+    cmd.args([
+        "config",
+        "--null",
+        "--get-regexp",
+        r"^filter\..*\.(clean|smudge|process)$",
+    ]);
+    let output = crate::process::output_with_deadline(&mut cmd, crate::process::PROBE_DEADLINE)?;
+    if output.status.success() {
+        Ok(filter_overrides_from(&output.stdout))
+    } else if output.status.code() == Some(1) {
         // Exit status 1 is "no such keys": nothing to switch off.
-        Ok(output) if output.status.success() => filter_overrides_from(&output.stdout),
-        _ => Vec::new(),
+        Ok(Vec::new())
+    } else {
+        Err(crate::Error::Other(format!(
+            "git config filter lookup failed with status {:?}",
+            output.status.code()
+        )))
     }
 }
 

@@ -104,32 +104,16 @@ const CHECK_IGNORE_CHUNK: usize = 1000;
 
 /// Runs one `git check-ignore` over `payload`, which holds NUL-terminated relative paths.
 fn run_check_ignore(root: &Path, payload: Vec<u8>) -> io::Result<std::process::Output> {
-    use std::io::Write;
-    use std::process::Stdio;
-
-    // NOTE(deadline): this child has no ceiling yet. `process::output_with_deadline` nulls stdin,
-    // so switching needs either stdin support there or the paths passed another way.
-    let mut child = repomon_core::git::read_only_command(root)
-        // `-z` on both sides: without it git quotes any path with a non-ASCII byte in its
-        // answer, which then never compares equal to the path that was asked about.
-        .args(["check-ignore", "-z", "--stdin"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let stdin = child.stdin.take();
-    // Feed stdin from its own thread while this one drains stdout. Writing the whole payload
-    // first deadlocks as soon as git has filled the stdout pipe and stopped reading: with a
-    // thousand long ignored paths both pipes are full and neither side can move.
-    std::thread::scope(|scope| {
-        if let Some(mut stdin) = stdin {
-            scope.spawn(move || {
-                let _ = stdin.write_all(&payload);
-                // Dropping `stdin` closes the pipe, which is how git learns the list has ended.
-            });
-        }
-        child.wait_with_output()
-    })
+    let mut cmd = repomon_core::git::read_only_command(root);
+    // `-z` on both sides: without it git quotes any path with a non-ASCII byte in its
+    // answer, which then never compares equal to the path that was asked about.
+    cmd.args(["check-ignore", "-z", "--stdin"]);
+    repomon_core::process::output_with_deadline_and_stdin(
+        &mut cmd,
+        &payload,
+        repomon_core::process::PROBE_DEADLINE,
+    )
+    .map_err(|err| io::Error::other(err.to_string()))
 }
 
 /// One chunk's ignored paths, and whether git answered normally (exit 0 or 1; 1 only means
@@ -407,12 +391,13 @@ fn diff_base_capped(root: &Path, rel: &str, cap: u64) -> Result<FileDiffBaseResu
 
     // Check blob size before materializing content; a missing blob is handled by the read path.
     // Read-only invocations: the repository's configuration must not get to run anything.
-    let size_child = repomon_core::git::read_only_command(root)
-        .args(["cat-file", "-s", &arg])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    let size_out = size_child.wait_with_output()?;
+    let mut size_cmd = repomon_core::git::read_only_command(root);
+    size_cmd.args(["cat-file", "-s", &arg]);
+    let size_out = repomon_core::process::output_with_deadline(
+        &mut size_cmd,
+        repomon_core::process::PROBE_DEADLINE,
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
     if !size_out.status.success() {
         return Ok(FileDiffBaseResult {
             content: None,
@@ -427,13 +412,13 @@ fn diff_base_capped(root: &Path, rel: &str, cap: u64) -> Result<FileDiffBaseResu
         return Err(ReadError::TooLarge(size));
     }
 
-    let child = repomon_core::git::read_only_command(root)
-        .args(repomon_core::git::read_only_args(&["show", &arg]))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-
-    let out = child.wait_with_output()?;
+    let mut show_cmd = repomon_core::git::read_only_command(root);
+    show_cmd.args(repomon_core::git::read_only_args(&["show", &arg]));
+    let out = repomon_core::process::output_with_deadline(
+        &mut show_cmd,
+        repomon_core::process::PROBE_DEADLINE,
+    )
+    .map_err(|err| io::Error::other(err.to_string()))?;
     if !out.status.success() {
         return Ok(FileDiffBaseResult {
             content: None,

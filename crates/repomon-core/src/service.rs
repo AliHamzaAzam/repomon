@@ -258,13 +258,22 @@ mod platform {
     }
 
     pub fn start() -> Result<()> {
-        let target = format!("gui/{}/{LABEL}", uid()?);
-        launchctl(&["kickstart", "-k", &target]).map(|_| ())
+        let plist = service_file_path();
+        let domain = format!("gui/{}", uid()?);
+        let target = format!("{domain}/{LABEL}");
+        if launchctl(&["kickstart", "-k", &target]).is_err() && plist.exists() {
+            launchctl(&["bootstrap", &domain, &plist.to_string_lossy()])?;
+            launchctl(&["kickstart", "-k", &target])?;
+        }
+        Ok(())
     }
 
     pub fn stop() -> Result<()> {
-        let target = format!("gui/{}/{LABEL}", uid()?);
-        launchctl(&["kill", "TERM", &target]).map(|_| ())
+        // The plist sets `KeepAlive = true`, so `launchctl kill TERM` causes launchd to respawn
+        // `repomond` immediately. `bootout` cleanly stops the job without removing the plist.
+        let domain = format!("gui/{}", uid()?);
+        let target = format!("{domain}/{LABEL}");
+        launchctl(&["bootout", &target]).map(|_| ())
     }
 
     pub fn status() -> Result<String> {
@@ -360,6 +369,9 @@ mod platform {
         std::fs::write(&unit, generate_unit(program, socket))?;
         systemctl(ServiceOp::DaemonReload)?;
         systemctl(ServiceOp::EnableNow)?;
+        // `enable --now` is a no-op if the unit is already active; restart so the running daemon
+        // picks up updated binary/limits/environment settings from the regenerated unit file.
+        systemctl(ServiceOp::Restart)?;
         Ok(())
     }
 

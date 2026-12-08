@@ -26,12 +26,22 @@ pub struct LaneRootCache {
 /// Roots that do not exist, the filesystem root and the home directory are left out; none of
 /// them may ever be granted or opened wholesale.
 pub(crate) fn roots_from_lane_list(lanes: &Value, home: Option<&Path>) -> Vec<PathBuf> {
-    let home = home.and_then(|home| home.canonicalize().ok());
+    let home = home
+        .filter(|h| repomon_core::fs_health::responsive(h))
+        .and_then(|home| home.canonicalize().ok());
     let mut roots: Vec<PathBuf> = lanes
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|lane| {
+            !lane
+                .get("state")
+                .and_then(|s| s.get("last_known"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        })
         .filter_map(|lane| lane.get("worktree")?.get("path")?.as_str())
+        .filter(|path| repomon_core::fs_health::responsive(Path::new(path)))
         .filter_map(|path| Path::new(path).canonicalize().ok())
         .filter(|root| is_grantable_root(root, home.as_deref()))
         .collect();

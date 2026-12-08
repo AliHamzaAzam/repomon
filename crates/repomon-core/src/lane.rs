@@ -286,6 +286,43 @@ impl Lanes {
                 None => Err(no_answer("the worktree listing", &repo.path)),
             });
         }
+        // Pre-probe existence for failed reads off the async runtime and outside `worktrees_cache`
+        // so a hung drive never blocks a Tokio worker or holds the cache mutex across a 1.5 s probe.
+        let probe_paths: Vec<PathBuf> = {
+            let cache = self
+                .worktrees_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wt_misses
+                .iter()
+                .zip(wt_fresh.iter())
+                .filter_map(|(repo, read)| {
+                    if read.is_err() {
+                        cache.get(&repo.path).map(|c| {
+                            c.entries
+                                .iter()
+                                .map(|e| e.path.clone())
+                                .collect::<Vec<_>>()
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .flatten()
+                .collect()
+        };
+        let alive_paths: std::collections::HashSet<PathBuf> = if probe_paths.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                probe_paths
+                    .into_iter()
+                    .filter(|p| !crate::fs_health::responsive(p) || p.exists())
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
         {
             let mut cache = self
                 .worktrees_cache
@@ -297,7 +334,7 @@ impl Lanes {
                 let already_reported = cached.is_some_and(|c| c.failing);
                 // A worktree on a drive that stopped answering is not known to be gone.
                 let listing = listing_after_read(read, cached.map(|c| c.entries.as_slice()), |p| {
-                    !crate::fs_health::responsive(p) || p.exists()
+                    alive_paths.contains(p)
                 });
                 match listing {
                     Listing::Current(entries) => {
@@ -340,6 +377,30 @@ impl Lanes {
             }
         }
 
+        // Pre-compute `is_main` (`same_path`) off the async runtime because it calls
+        // `fs_health::responsive` and `canonicalize()`.
+        let main_pairs: Vec<(PathBuf, PathBuf)> = repo_entries
+            .iter()
+            .flat_map(|(repo, entries, _)| {
+                entries
+                    .iter()
+                    .filter(|e| !e.bare)
+                    .map(|e| (e.path.clone(), repo.path.clone()))
+            })
+            .collect();
+        let is_main_map: std::collections::HashMap<(PathBuf, PathBuf), bool> =
+            tokio::task::spawn_blocking(move || {
+                main_pairs
+                    .into_iter()
+                    .map(|(entry_path, repo_path)| {
+                        let same = same_path(&entry_path, &repo_path);
+                        ((entry_path, repo_path), same)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+
         let mut pending = Vec::new();
         // Repos whose lanes come from an earlier listing because this one failed.
         let mut not_current = std::collections::HashSet::new();
@@ -354,7 +415,10 @@ impl Lanes {
                 }
                 keep.push(entry.path.to_string_lossy().into_owned());
 
-                let is_main = same_path(&entry.path, &repo.path);
+                let is_main = is_main_map
+                    .get(&(entry.path.clone(), repo.path.clone()))
+                    .copied()
+                    .unwrap_or_else(|| entry.path == repo.path);
                 let name = entry
                     .path
                     .file_name()
