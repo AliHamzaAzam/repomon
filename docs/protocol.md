@@ -158,7 +158,8 @@ daemon restart).
 ```
 
 Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid params, `-32000` internal,
-`-32003` refused for this connection's role (see below).
+`-32003` refused for this connection's role (see below), `-32010` dialog gone or changed (fingerprint/summary
+mismatch), `-32012` folder unavailable (a drive or macOS privacy prompt did not answer in time).
 
 ## Connection roles
 
@@ -254,7 +255,7 @@ controller checks the outcome with the `pending_approval_status` tool.
 | `timeline` | `{ from_iso, to_iso, bucket_secs=3600 }` | `TimelineData` |
 | `sessions` | `{ from_iso, to_iso }` | `[WorkSession]` |
 | `agent.detect` | none | `[AgentChoice]` (one Claude entry per config dir + codex/hermes/opencode/antigravity/aider/cursor + config customs; `default` flags the configured default) |
-| `agent.adopt` | `{ lane_id, session_id?, agent? }` | `{ lane_id, window }` (take over an external session; every agent kind is adoptable. Claude, Hermes, OpenCode, and Antigravity resume that exact identity/session with their resume flag; Codex, Cursor, Aider, and custom agents have no session-resume flag, so adopting relaunches the same command fresh in the worktree instead. Omitted `agent` retains account-aware Claude behavior) |
+| `agent.adopt` | `{ lane_id, session_id?, agent? }` | `{ lane_id, window }` (take over an external session; every agent kind is adoptable. Claude, Codex, Hermes, OpenCode, and Antigravity resume that exact identity/session with their resume flag; Cursor, Aider, and custom agents have no session-resume flag, so adopting relaunches the same command fresh in the worktree instead. Omitted `agent` retains account-aware Claude behavior; remote callers cannot adopt into the controller lane) |
 | `agent.add` | `{ name, command }` | `null` (upsert a custom agent; rejects built-in names; persists to config.toml) |
 | `agent.remove` | `{ name }` | `null` (drop a custom agent; clears it as default; rejects built-ins) |
 | `agent.set_default` | `{ name? }` | `null` (set/clear the New Lane default; `name` may be a built-in or custom) |
@@ -301,7 +302,7 @@ controller checks the outcome with the `pending_approval_status` tool.
 | `remote.revoke` | `{ name }` | `{ revoked }` - `true` if a device by that name existed; drops it from the auth cache so live connections holding its token are kicked on their next request. Local socket only. |
 | `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent). The token must be 64 to 200 hex characters, or the call fails with invalid params |
 | `push.unregister` | `{ device_token }` | `null` |
-| `daemon.status` | - | `{ uptime_secs, repos, lanes, db_size_bytes, version, protocol_revision, capabilities }`; terminal checkpoint and stream-sequence support is advertised in `capabilities`. |
+| `daemon.status` | - | `{ uptime_secs, repos, lanes, db_size_bytes, version, protocol_revision, capabilities }`; `protocol_revision` is `3` in 0.11.0 (covering `WorktreeState.last_known`, `PendingDialog.fingerprint`/`expect_fingerprint`, controller allowlists, and `repo_code_exec`); terminal checkpoint and stream-sequence support is advertised in `capabilities`. |
 | `daemon.shutdown` | - | `null` |
 | `system.doctor` | - | `SystemDoctorResult`: `{ tmux: TmuxDoctorInfo, git: GitDoctorInfo, agents: [AgentDoctorInfo] }`, a machine-health snapshot backing Settings > System. `TmuxDoctorInfo` = `{ available, version?, source?, path? }` with `source` one of `"system"`/`"bundled"` (the portable tmux sidecar shipped with the app); `GitDoctorInfo` = `{ available, version?, path? }`; `AgentDoctorInfo` = `{ kind, name, command, detected }` per configured/built-in agent CLI. Local socket only. |
 | `usage.get` | - | `[AccountUsage]` (per agent account, scraped from Claude `/usage` and Codex `/status`; empty unless `usage_probe` is enabled and a local desktop or TUI client is active) |

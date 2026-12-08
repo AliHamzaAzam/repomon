@@ -67,14 +67,6 @@
       "nsis": {
         "installMode": "currentUser"
       }
-    },
-    "linux": {
-      "deb": {
-        "depends": ["tmux"]
-      },
-      "rpm": {
-        "depends": ["tmux"]
-      }
     }
   },
   "plugins": {

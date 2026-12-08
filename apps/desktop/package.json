@@ -18,7 +18,8 @@
     "serve": "vite preview",
     "sidecar:prepare": "bun scripts/prepare-sidecar.ts",
     "tauri": "tauri",
-    "tauri:build": "bun scripts/build-tauri.ts"
+    "tauri:build": "bun scripts/build-tauri.ts",
+    "tauri:build:win": "bun -e \"import { tauriBuildArgs } from './scripts/tauriBuildArgs'; const target = process.env.TAURI_ENV_TARGET_TRIPLE || process.env.REPOMON_DESKTOP_TARGET || 'x86_64-pc-windows-msvc'; const env = { ...process.env, TAURI_ENV_TARGET_TRIPLE: target }; const run = (cmd: string[]) => { const r = Bun.spawnSync(cmd, { env, stdout: 'inherit', stderr: 'inherit' }); if (r.exitCode !== 0) process.exit(r.exitCode); }; run(['bun', 'run', 'sidecar:prepare']); run([...tauriBuildArgs(env, 'win32'), '--target', target]);\""
   },
   "license": "Apache-2.0",
   "dependencies": {

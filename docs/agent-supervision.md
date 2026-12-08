@@ -148,7 +148,8 @@ table), not in `config.toml`.
 The two GUI paths:
 
 - **Global defaults**: Settings > Policies > Supervision sub-tab
-  (`apps/desktop/src/components/PolicySettings.tsx`). The master switch, the class grid (the desktop grid does not list `repo_code_exec` yet; set it in `config.toml`),
+  (`apps/desktop/src/components/PolicySettings.tsx`). The master switch, the class grid (including
+  `repo_code_exec`, labeled "Project tools"),
   default nudge text, default stall minutes, and default nudge retries. Writes go through `config.set {
   supervision: <full object> }` (read-modify-write on the whole nested struct). A footnote points at the
   per-lane panel for overrides.
@@ -353,9 +354,11 @@ itself (or anyone else) through this surface.
 1. Settings > Policies > Supervision → **Enable supervision**.
 2. Open a lane's own Supervision panel and toggle **Supervise this lane**. Leave `command_exec` and
    `file_write` on their default `Auto-approve`.
-3. Ask the agent to run something in-worktree, e.g. `cargo test -p repomon-core`. The dialog is answered
-   without you touching it, and a `sent` row (`trigger: "dialog"`, `decision: "approve"`, `dialog_class:
-   "command_exec"`, `repo_scoped: true`) appears in the panel's activity log within the 2-second tick.
+3. Ask the agent to run a read-only in-worktree command, e.g. `git status` or `ls -la src`. The dialog is
+   answered without you touching it, and a `sent` row (`trigger: "dialog"`, `decision: "approve"`,
+   `dialog_class: "command_exec"`, `repo_scoped: true`) appears in the panel's activity log within the
+   2-second tick. (Build and test tools such as `cargo test` classify as `repo_code_exec` and hold by
+   default unless you switch `repo_code_exec` to `Auto-approve` or approve a learned rule.)
 4. Ask it to run something outside the worktree (e.g. `cd /etc && cat passwd`) or something
    force-flavored (`git push --force`). Both hold: the first because it is not repo-scoped, the second
    because it trips the always-escalate veto regardless of policy, and you still see the normal

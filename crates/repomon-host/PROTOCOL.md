@@ -25,8 +25,8 @@ server. The host:
 
 1. Spawns the agent child on a ConPTY (via `portable-pty`), with a structured
    `program + args + cwd + env` (never a shell string).
-2. Feeds every PTY output byte into a server-side `vt100` parser with 50 000 lines of
-   scrollback (parity with tmux `history-limit 50000`), and records `last_activity`
+2. Feeds every PTY output byte into a server-side `vt100` parser with 5 000 lines of
+   scrollback, and records `last_activity`
    (Unix epoch seconds) on every output chunk.
 3. Serves the control protocol below on a named pipe.
 4. Writes a registry file on startup and removes it on exit.

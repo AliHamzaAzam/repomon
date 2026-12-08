@@ -13,6 +13,7 @@ Usage: stress.py --bin DIR --label NAME [--scenarios a,b,c] [--seconds N] [--out
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -25,6 +26,9 @@ import time
 from pathlib import Path
 
 HARNESS = Path(__file__).resolve().parent
+LABEL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+MAX_RPC_FAILURE_RATIO = 0.05
+MAX_STATUS_FAILURE_RATIO = 0.10
 
 
 def real_tool(name):
@@ -110,12 +114,32 @@ class Rpc:
 
 
 def count_fleet(lanes):
-    agents = 0
+    """Capture per-lane IDs, managed tmux window names, and last_known staleness."""
+    lane_ids = frozenset(lane["id"] for lane in lanes if "id" in lane)
+    managed_windows = {}
+    all_windows = set()
+    last_known_lanes = set()
     for lane in lanes:
-        for s in lane.get("agent_sessions", []):
-            if s.get("tmux_window"):
-                agents += 1
-    return len(lanes), agents
+        lid = lane.get("id")
+        wins = frozenset(
+            s["tmux_window"]
+            for s in lane.get("agent_sessions", [])
+            if s.get("tmux_window")
+        )
+        if lid is not None:
+            managed_windows[lid] = wins
+            if lane.get("state", {}).get("last_known"):
+                last_known_lanes.add(lid)
+        all_windows.update(wins)
+    return {
+        "lane_count": len(lane_ids),
+        "agent_count": len(all_windows),
+        "lane_ids": lane_ids,
+        "managed_windows": managed_windows,
+        "all_windows": frozenset(all_windows),
+        "last_known_count": len(last_known_lanes),
+        "last_known_lanes": frozenset(last_known_lanes),
+    }
 
 
 class Poller(threading.Thread):
@@ -125,63 +149,93 @@ class Poller(threading.Thread):
         super().__init__(daemon=True)
         self.sock_path, self.method, self.period = sock_path, method, period
         self.on_result = on_result
-        self.samples = []  # (t, latency, ok, payload)
+        self.samples = []  # (scenario, latency, ok, payload)
         self.stop_flag = threading.Event()
         self.scenario = None
 
     def run(self):
         rpc = Rpc(self.sock_path)
-        while not self.stop_flag.is_set():
-            started = time.monotonic()
-            ok, payload = False, None
-            try:
-                result = rpc.call(self.method)
-                ok = True
-                payload = self.on_result(result) if self.on_result else None
-            except TimeoutError:
-                payload = "timeout"
-                rpc.close()
-            except Exception as error:  # connection refused, closed, rpc error
-                payload = f"error: {error}"
-                rpc.close()
-            latency = time.monotonic() - started
-            self.samples.append((self.scenario, latency, ok, payload))
-            rest = self.period - latency
-            if rest > 0:
-                self.stop_flag.wait(rest)
+        try:
+            while not self.stop_flag.is_set():
+                scenario = self.scenario
+                started = time.monotonic()
+                ok, payload = False, None
+                try:
+                    result = rpc.call(self.method)
+                    ok = True
+                    payload = self.on_result(result) if self.on_result else None
+                except TimeoutError:
+                    payload = "timeout"
+                    rpc.close()
+                except Exception as error:  # connection refused, closed, rpc error
+                    payload = f"error: {error}"
+                    rpc.close()
+                latency = time.monotonic() - started
+                self.samples.append((scenario, latency, ok, payload))
+                rest = self.period - latency
+                if rest > 0:
+                    self.stop_flag.wait(rest)
+        finally:
+            rpc.close()
 
 
 class Viewer(threading.Thread):
     """Holds a viewport like an open desktop window so the output streamer is doing real work."""
 
-    def __init__(self, sock_path, lane_ids):
+    def __init__(self, sock_path, lane_ids, focus_window=None):
         super().__init__(daemon=True)
         self.sock_path, self.lane_ids = sock_path, lane_ids
+        self.focus_window = focus_window or f"lane-{lane_ids[0]}"
         self.stop_flag = threading.Event()
+        self.scenario = None
+        self.errors = []
+        self.heartbeats_ok = 0
+        self.events_received = 0
+        self._lock = threading.Lock()
+
+    def _record_error(self, scenario, stage, error):
+        entry = {
+            "scenario": scenario,
+            "stage": stage,
+            "error": f"{type(error).__name__}: {error}" if str(error) else type(error).__name__,
+        }
+        with self._lock:
+            self.errors.append(entry)
 
     def run(self):
         rpc = Rpc(self.sock_path)
-        while not self.stop_flag.is_set():
-            try:
-                if rpc.sock is None:
-                    rpc.connect()
-                    rpc.call("subscribe", {}, timeout=10)
-                rpc.call("viewport.set", {
-                    "lane_ids": self.lane_ids,
-                    "focus_lane": self.lane_ids[0],
-                    "focus_window": f"lane-{self.lane_ids[0]}",
-                }, timeout=10)
-            except Exception:
-                rpc.close()
-            # Drain events for a few seconds, then heartbeat again.
-            end = time.monotonic() + 4
-            while time.monotonic() < end and not self.stop_flag.is_set() and rpc.sock is not None:
+        try:
+            while not self.stop_flag.is_set():
+                scenario = self.scenario
                 try:
-                    rpc._frame(time.monotonic() + 0.5)
-                except TimeoutError:
-                    pass
-                except Exception:
+                    if rpc.sock is None:
+                        rpc.connect()
+                        rpc.call("subscribe", {}, timeout=10)
+                    rpc.call("viewport.set", {
+                        "lane_ids": self.lane_ids,
+                        "focus_lane": self.lane_ids[0],
+                        "focus_window": self.focus_window,
+                    }, timeout=10)
+                    with self._lock:
+                        self.heartbeats_ok += 1
+                except Exception as error:
+                    self._record_error(scenario, "heartbeat", error)
                     rpc.close()
+                # Drain events for a few seconds, then heartbeat again.
+                end = time.monotonic() + 4
+                while time.monotonic() < end and not self.stop_flag.is_set() and rpc.sock is not None:
+                    drain_scenario = self.scenario
+                    try:
+                        rpc._frame(time.monotonic() + 0.5)
+                        with self._lock:
+                            self.events_received += 1
+                    except TimeoutError:
+                        pass
+                    except Exception as error:
+                        self._record_error(drain_scenario, "drain", error)
+                        rpc.close()
+        finally:
+            rpc.close()
 
 
 def cpu_ticks(pid):
@@ -209,6 +263,8 @@ def measure_idle(daemon_pid, faults, seconds, viewer=None):
     spawns = {}
     for line in calls.read_text().splitlines():
         words = line.split()
+        if not words:
+            continue
         tool, rest = words[0], words[1:]
         sub = tool
         skip = False
@@ -238,9 +294,40 @@ def measure_idle(daemon_pid, faults, seconds, viewer=None):
 
 def pct(values, p):
     if not values:
-        return 0.0
+        return None
     values = sorted(values)
     return values[min(len(values) - 1, int(round(p / 100 * (len(values) - 1))))]
+
+
+def ms_or_none(value):
+    return None if value is None else round(value * 1000)
+
+
+def set_nice(pids, value, warnings, label):
+    """Apply `renice` to each PID, recording a clear warning if the OS refuses."""
+    for pid in filter(None, pids):
+        try:
+            proc = subprocess.run(
+                ["renice", "-n", str(value), "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+        except OSError as error:
+            msg = f"renice -n {value} -p {pid} failed to execute ({error})"
+            print(f"[{label}] warning: {msg}", file=sys.stderr, flush=True)
+            warnings.append(msg)
+            continue
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip() or f"exit code {proc.returncode}"
+            msg = f"renice -n {value} -p {pid} failed ({detail})"
+            if value == 0:
+                msg += (
+                    " - non-root processes cannot raise priority back to 0;"
+                    " subsequent scenarios may remain deprioritized"
+                )
+            print(f"[{label}] warning: {msg}", file=sys.stderr, flush=True)
+            warnings.append(msg)
 
 
 SCENARIOS = {
@@ -267,6 +354,20 @@ def main():
                     help="before the scenarios, measure daemon CPU and helper spawns over N seconds "
                          "with nothing polling, then again with one viewer holding a viewport")
     args = ap.parse_args()
+
+    if not LABEL_RE.fullmatch(args.label):
+        ap.error(
+            f"invalid --label {args.label!r}: must contain only ASCII letters, digits, '-' or '_' "
+            "(characters like '.', ':' or whitespace break tmux session/target syntax)"
+        )
+    if args.repos < 1:
+        ap.error("--repos must be at least 1")
+    scenario_names = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+    if not scenario_names:
+        ap.error("--scenarios must name at least one scenario")
+    unknown = [s for s in scenario_names if s not in SCENARIOS]
+    if unknown:
+        ap.error(f"unknown scenario(s): {', '.join(unknown)} (valid: {', '.join(SCENARIOS)})")
 
     bin_dir = Path(args.bin).resolve()
     # A Unix socket path is limited to about 100 bytes, so the run lives under the system
@@ -316,6 +417,8 @@ def main():
         env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
     )
     hogs = []
+    warnings = []
+    violations = []
     result = {"label": args.label, "scenarios": {}}
     try:
         rpc = Rpc(sock)
@@ -341,35 +444,54 @@ def main():
                 break
             time.sleep(0.3)
         lane_ids = [l["id"] for l in ours]
+        if len(lane_ids) < args.repos * 2:
+            raise SystemExit(
+                f"expected {args.repos * 2} worktree lanes, only saw {len(lane_ids)}; see daemon.log"
+            )
         # One at a time: the daemon serializes spawns and each takes several seconds, so
         # parallel callers would run into the client's own call timeout.
         for lid in lane_ids:
             subprocess.run([*cli, "lane", "spawn", "--lane", str(lid), "--agent", "fake", "--task", "go"],
                            env=env, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
         expected = len(lane_ids)
+        baseline = count_fleet(rpc.call("lane.list", timeout=60))
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            n_lanes, n_agents = count_fleet(rpc.call("lane.list", timeout=60))
-            if n_agents >= expected:
+            baseline = count_fleet(rpc.call("lane.list", timeout=60))
+            ready_lanes = all(baseline["managed_windows"].get(lid) for lid in lane_ids)
+            if ready_lanes and baseline["agent_count"] >= expected and baseline["last_known_count"] == 0:
                 break
             time.sleep(1)
-        total_lanes = n_lanes
-        print(f"[{args.label}] fleet ready: {n_lanes} lanes, {n_agents}/{expected} agents", flush=True)
-        if n_agents < expected:
-            raise SystemExit("agents did not all come up; see daemon.log")
+        baseline_lane_ids = baseline["lane_ids"]
+        baseline_managed_windows = {lid: baseline["managed_windows"].get(lid, frozenset()) for lid in lane_ids}
+        baseline_windows = frozenset().union(*baseline_managed_windows.values())
+        total_lanes = baseline["lane_count"]
+        print(
+            f"[{args.label}] fleet ready: {total_lanes} lanes, "
+            f"{len(baseline_windows)}/{expected} managed windows, "
+            f"last_known={baseline['last_known_count']}",
+            flush=True,
+        )
+        if not all(baseline_managed_windows.values()) or len(baseline_windows) < expected:
+            raise SystemExit("agents did not all come up with managed windows; see daemon.log")
+        if baseline["last_known_count"] > 0:
+            raise SystemExit("baseline fleet never cleared last_known; see daemon.log")
         rpc.close()
 
+        focus_window = next(iter(sorted(baseline_managed_windows[lane_ids[0]])), None)
         if args.idle:
             print(f"[{args.label}] idle for {args.idle}s, then {args.idle}s with a viewer", flush=True)
             quiet = measure_idle(daemon.pid, root / "faults", args.idle)
-            watching = Viewer(sock, lane_ids)
+            watching = Viewer(sock, lane_ids, focus_window=focus_window)
+            watching.scenario = "idle:viewing"
             watching.start()
             viewing = measure_idle(daemon.pid, root / "faults", args.idle)
             watching.stop_flag.set()
             watching.join(10)
+            viewing["viewer_errors"] = len(watching.errors)
             result["idle"] = {"quiet": quiet, "viewing": viewing}
 
-        viewer = Viewer(sock, lane_ids)
+        viewer = Viewer(sock, lane_ids, focus_window=focus_window)
         viewer.start()
         lane_poll = Poller(sock, "lane.list", 0.5, count_fleet)
         status_poll = Poller(sock, "daemon.status", 2.0)
@@ -384,7 +506,7 @@ def main():
         except Exception:
             pass
 
-        for name in args.scenarios.split(","):
+        for name in scenario_names:
             faults = SCENARIOS[name]
             for f in (root / "faults").glob("*"):
                 if f.name != "log":
@@ -395,9 +517,8 @@ def main():
             for _ in range(faults.get("hogs", 0)):
                 hogs.append(subprocess.Popen(["sh", "-c", "while :; do :; done"]))
             if "renice" in faults:
-                for pid in filter(None, [daemon.pid, server_pid]):
-                    subprocess.run(["renice", "-n", str(faults["renice"]), "-p", str(pid)], stdout=subprocess.DEVNULL)
-            lane_poll.scenario = status_poll.scenario = name
+                set_nice([daemon.pid, server_pid], faults["renice"], warnings, args.label)
+            lane_poll.scenario = status_poll.scenario = viewer.scenario = name
             print(f"[{args.label}] scenario {name} {faults} for {args.seconds}s", flush=True)
             time.sleep(args.seconds)
             # Recovery window: faults off, same scenario label + ":recover".
@@ -408,9 +529,8 @@ def main():
                 h.kill()
             hogs.clear()
             if "renice" in faults:
-                for pid in filter(None, [daemon.pid, server_pid]):
-                    subprocess.run(["renice", "-n", "0", "-p", str(pid)], stdout=subprocess.DEVNULL)
-            lane_poll.scenario = status_poll.scenario = name + ":recover"
+                set_nice([daemon.pid, server_pid], 0, warnings, args.label)
+            lane_poll.scenario = status_poll.scenario = viewer.scenario = name + ":recover"
             time.sleep(15)
 
         lane_poll.stop_flag.set()
@@ -418,41 +538,153 @@ def main():
         viewer.stop_flag.set()
         lane_poll.join(20)
         status_poll.join(20)
+        viewer.join(20)
 
-        for name in args.scenarios.split(","):
+        def sample_missing(snap):
+            miss_lanes = baseline_lane_ids - snap["lane_ids"]
+            miss_wins = set(baseline_windows - snap["all_windows"])
+            for lid, exp_wins in baseline_managed_windows.items():
+                miss_wins.update(exp_wins - snap["managed_windows"].get(lid, frozenset()))
+            return miss_lanes, frozenset(miss_wins)
+
+        for name in scenario_names:
             for phase in (name, name + ":recover"):
+                is_recover = phase.endswith(":recover")
                 ls = [s for s in lane_poll.samples if s[0] == phase]
                 ss = [s for s in status_poll.samples if s[0] == phase]
                 ok = [s for s in ls if s[2]]
-                missing_agents = [s for s in ok if s[3][1] < expected]
-                missing_lanes = [s for s in ok if s[3][0] < total_lanes]
+                failed = [s for s in ls if not s[2]]
+                ss_ok = [s for s in ss if s[2]]
+                ss_failed = [s for s in ss if not s[2]]
+                phase_viewer_errors = [e for e in viewer.errors if e["scenario"] == phase]
+
+                missing_agents_count = 0
+                missing_lanes_count = 0
+                ever_missing_lanes = set()
+                ever_missing_windows = set()
+                samples_with_last_known = 0
+                max_last_known = 0
                 run_len = longest = 0
                 for s in ls:
-                    bad = (not s[2]) or s[3][1] < expected or s[3][0] < total_lanes
+                    if not s[2]:
+                        bad = True
+                    else:
+                        miss_lanes, miss_wins = sample_missing(s[3])
+                        if miss_lanes:
+                            missing_lanes_count += 1
+                            ever_missing_lanes.update(miss_lanes)
+                        if miss_wins:
+                            missing_agents_count += 1
+                            ever_missing_windows.update(miss_wins)
+                        lk = s[3]["last_known_count"]
+                        if lk > 0:
+                            samples_with_last_known += 1
+                            max_last_known = max(max_last_known, lk)
+                        bad = bool(miss_lanes or miss_wins)
                     run_len = run_len + 1 if bad else 0
                     longest = max(longest, run_len)
-                lat = [s[1] for s in ls]
-                slat = [s[1] for s in ss]
+
+                final_last_known = ok[-1][3]["last_known_count"] if ok else None
+                recovered_fresh = bool(ok) and final_last_known == 0
+
+                ok_lat = [s[1] for s in ok]
+                fail_lat = [s[1] for s in failed]
+                ok_slat = [s[1] for s in ss_ok]
+                fail_slat = [s[1] for s in ss_failed]
+
+                phase_violations = []
+                if not ls or not ok:
+                    phase_violations.append(
+                        f"{phase}: no successful lane.list polls ({len(failed)}/{len(ls)} failed)"
+                    )
+                if missing_lanes_count > 0:
+                    phase_violations.append(
+                        f"{phase}: {missing_lanes_count}/{len(ok)} polls dropped lane(s) {sorted(ever_missing_lanes)}"
+                    )
+                if missing_agents_count > 0:
+                    phase_violations.append(
+                        f"{phase}: {missing_agents_count}/{len(ok)} polls dropped managed window(s) {sorted(ever_missing_windows)}"
+                    )
+                if is_recover and ok and not recovered_fresh:
+                    phase_violations.append(
+                        f"{phase}: fleet stuck in last_known ({final_last_known} lane(s)) at end of recovery"
+                    )
+                if phase == "calm":
+                    if failed:
+                        phase_violations.append(f"{phase}: {len(failed)} lane.list RPC failure(s) under calm load")
+                    if ss_failed:
+                        phase_violations.append(f"{phase}: {len(ss_failed)} daemon.status RPC failure(s) under calm load")
+                    if phase_viewer_errors:
+                        phase_violations.append(f"{phase}: {len(phase_viewer_errors)} viewer error(s) under calm load")
+                else:
+                    if ls and len(failed) > 1 and (len(failed) / len(ls)) > MAX_RPC_FAILURE_RATIO:
+                        phase_violations.append(
+                            f"{phase}: excessive lane.list RPC failures ({len(failed)}/{len(ls)})"
+                        )
+                    if ss and (
+                        len(ss_failed) == len(ss)
+                        or (len(ss_failed) > 1 and (len(ss_failed) / len(ss)) > MAX_STATUS_FAILURE_RATIO)
+                    ):
+                        phase_violations.append(
+                            f"{phase}: excessive daemon.status RPC failures ({len(ss_failed)}/{len(ss)})"
+                        )
+                violations.extend(phase_violations)
+
                 result["scenarios"][phase] = {
                     "lane_list_samples": len(ls),
-                    "lane_list_failed": len(ls) - len(ok),
-                    "samples_missing_agents": len(missing_agents),
-                    "samples_missing_lanes": len(missing_lanes),
-                    "min_agents_seen": min((s[3][1] for s in ok), default=None),
-                    "min_lanes_seen": min((s[3][0] for s in ok), default=None),
+                    "lane_list_failed": len(failed),
+                    "samples_missing_agents": missing_agents_count,
+                    "samples_missing_lanes": missing_lanes_count,
+                    "missing_lane_ids": sorted(ever_missing_lanes),
+                    "missing_windows": sorted(ever_missing_windows),
+                    "min_agents_seen": min((s[3]["agent_count"] for s in ok), default=None),
+                    "min_lanes_seen": min((s[3]["lane_count"] for s in ok), default=None),
+                    "samples_with_last_known": samples_with_last_known,
+                    "max_last_known_lanes": max_last_known,
+                    "final_last_known_lanes": final_last_known,
+                    "recovered_fresh": recovered_fresh,
                     "longest_bad_streak": longest,
-                    "lane_list_p50_ms": round(pct(lat, 50) * 1000),
-                    "lane_list_p95_ms": round(pct(lat, 95) * 1000),
-                    "lane_list_max_ms": round(max(lat, default=0) * 1000),
+                    "lane_list_p50_ms": ms_or_none(pct(ok_lat, 50)),
+                    "lane_list_p95_ms": ms_or_none(pct(ok_lat, 95)),
+                    "lane_list_max_ms": ms_or_none(max(ok_lat, default=None)),
+                    "lane_list_fail_p50_ms": ms_or_none(pct(fail_lat, 50)),
+                    "lane_list_fail_max_ms": ms_or_none(max(fail_lat, default=None)),
                     "status_samples": len(ss),
-                    "status_failed": len([s for s in ss if not s[2]]),
-                    "status_max_ms": round(max(slat, default=0) * 1000),
+                    "status_failed": len(ss_failed),
+                    "status_p50_ms": ms_or_none(pct(ok_slat, 50)),
+                    "status_p95_ms": ms_or_none(pct(ok_slat, 95)),
+                    "status_max_ms": ms_or_none(max(ok_slat, default=None)),
+                    "status_fail_max_ms": ms_or_none(max(fail_slat, default=None)),
+                    "viewer_errors": len(phase_viewer_errors),
+                    "violations": phase_violations,
                 }
+
+        if viewer.heartbeats_ok == 0:
+            violations.append("viewer never completed a successful heartbeat")
+
         result["expected_agents"] = expected
         result["total_lanes"] = total_lanes
+        result["baseline_lane_ids"] = sorted(baseline_lane_ids)
+        result["expected_windows"] = sorted(baseline_windows)
+        result["viewer"] = {
+            "heartbeats_ok": viewer.heartbeats_ok,
+            "events_received": viewer.events_received,
+            "error_count": len(viewer.errors),
+            "errors": viewer.errors[:50],
+        }
+        result["warnings"] = warnings
+        result["violations"] = violations
+        result["passed"] = not violations
+
         if args.out:
             Path(args.out).write_text(json.dumps(result, indent=2))
         print(json.dumps(result, indent=2))
+        if violations:
+            print(f"[{args.label}] FAILED ({len(violations)} invariant violation(s)):", file=sys.stderr)
+            for v in violations:
+                print(f"  - {v}", file=sys.stderr)
+            return 1
+        return 0
     finally:
         for h in hogs:
             h.kill()

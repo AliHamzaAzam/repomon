@@ -193,9 +193,9 @@ daemon knows which is live:
   `attach`, `kill-window`). tmux itself is resolved in order: a system install on `PATH`, then a portable
   tmux binary bundled with the app as a sidecar, so macOS and Linux need no separate tmux install.
 - **Windows, `WindowsBackend`.** No tmux. Each agent runs in its own detached host process,
-  `repomon-agent-host.exe`, which owns a ConPTY child plus a server-side `vt100` screen with 50 000 lines
-  of scrollback (parity with tmux `history-limit 50000`). The backend is a named-pipe client of those
-  hosts.
+  `repomon-agent-host.exe`, which owns a ConPTY child plus a server-side `vt100` screen with 5 000 lines
+  of scrollback (capped for memory efficiency: about 40 MB vs 400 MB per wide pane). The backend is a
+  named-pipe client of those hosts.
 
 Commands are assembled structurally as a `SpawnSpec { program, args, cwd, env }` rather than a shell string: the tmux
 backend renders it through its existing shell-quoting, and the Windows host feeds it straight to ConPTY, so there is no
