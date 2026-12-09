@@ -639,37 +639,87 @@ mod tests {
     }
 
     fn lines(v: &[&str]) -> Vec<String> {
-        static SEED: std::sync::Once = std::sync::Once::new();
-        SEED.call_once(|| {
-            set_path_executables_cache(
-                ["sh", "bash", "install", "test", "true", "find", "read"]
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect(),
-            );
-        });
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn simulated_unix_path_executables() -> HashSet<String> {
+        [
+            "sh",
+            "bash",
+            "zsh",
+            "dash",
+            "env",
+            "python",
+            "python3",
+            "python3.12",
+            "perl",
+            "perl5.34",
+            "ruby",
+            "erb",
+            "node",
+            "swift",
+            "xcrun",
+            "expect",
+            "tclsh",
+            "tccutil",
+            "launchctl",
+            "defaults",
+            "killall",
+            "pkill",
+            "curl",
+            "wget",
+            "sqlite3",
+            "whoami",
+            "pwsh",
+            "osascript",
+            "install",
+            "test",
+            "open",
+            "make",
+            "time",
+            "watch",
+            "read",
+            "wait",
+            "write",
+            "find",
+            "sort",
+            "diff",
+            "true",
+            "false",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
     }
 
     #[test]
     fn a_command_with_its_description_reads_as_the_command() {
+        let execs = simulated_unix_path_executables();
         assert_eq!(
-            command_from_lines(&lines(&["cargo --version", "Check cargo version"])).as_deref(),
+            command_from_lines_with_executables(
+                &lines(&["cargo --version", "Check cargo version"]),
+                &execs
+            )
+            .as_deref(),
             Some("cargo --version")
         );
         assert_eq!(
-            command_from_lines(&lines(&["", "git status", ""])).as_deref(),
+            command_from_lines_with_executables(&lines(&["", "git status", ""]), &execs).as_deref(),
             Some("git status")
         );
         assert_eq!(
-            command_from_lines(&lines(&["cargo build --release", "Build the repomon TUI"]))
-                .as_deref(),
+            command_from_lines_with_executables(
+                &lines(&["cargo build --release", "Build the repomon TUI"]),
+                &execs
+            )
+            .as_deref(),
             Some("cargo build --release")
         );
     }
 
     #[test]
     fn ambiguous_command_lines_fail_closed() {
+        let execs = simulated_unix_path_executables();
         for body in [
             vec!["ls", "sh -c 'id>/tmp/pwned'"],
             vec!["ls", "Sh payload"],
@@ -685,7 +735,11 @@ mod tests {
             vec!["cat README.md docs/a.md docs/b\u{2026}"],
             vec![],
         ] {
-            assert_eq!(command_from_lines(&lines(&body)), None, "{body:?}");
+            assert_eq!(
+                command_from_lines_with_executables(&lines(&body), &execs),
+                None,
+                "{body:?}"
+            );
         }
     }
 
@@ -752,18 +806,18 @@ mod tests {
 
     #[test]
     fn real_descriptions_pass_and_smuggled_second_line_commands_fail() {
-        let valid_descriptions = [
+        let original_descriptions = [
             "Run tests",
             "Build workspace",
             "List sources",
-            "Audit workspace dependencies",
-            "Compile the repomon TUI",
+            "Install dependencies",
+            "Install the repomon TUI",
             "Check Node.js version",
             "Check cargo version",
             "Build the repomon TUI",
-            "Reformat Rust code",
+            "Format Rust code",
             "Verify Cargo.toml workspace dependencies",
-            "Validate package.json scripts",
+            "Read package.json scripts",
             "Check v0.11.0 release tag",
             "Don't overwrite user's config",
             "Build: release binary",
@@ -772,15 +826,63 @@ mod tests {
             "Count matching lines",
             "Inspect git status",
             "Search for unused imports",
-            "Summarize baseline and candidate outputs",
+            "Compare baseline and candidate outputs",
             "Update lockfile",
             "Start local server",
         ];
-        for desc in valid_descriptions {
+
+        // With an empty PATH executable set, all 22 original descriptions pass.
+        let empty_execs = HashSet::new();
+        for desc in original_descriptions {
             assert_eq!(
-                command_from_lines(&lines(&["ls", desc])).as_deref(),
+                command_from_lines_with_executables(&lines(&["ls", desc]), &empty_execs).as_deref(),
                 Some("ls"),
-                "expected valid description to pass: {desc:?}"
+                "expected valid description to pass when PATH has no collisions: {desc:?}"
+            );
+        }
+
+        // With a simulated Unix PATH containing `install` and `read`, colliding descriptions hold
+        // while all non-colliding entries (including the non-colliding alternatives) pass.
+        let unix_execs = simulated_unix_path_executables();
+        let colliding_unix = [
+            "Install dependencies",
+            "Install the repomon TUI",
+            "Read package.json scripts",
+        ];
+        for desc in colliding_unix {
+            assert_eq!(
+                command_from_lines_with_executables(&lines(&["ls", desc]), &unix_execs),
+                None,
+                "expected description colliding with Unix PATH binary to hold: {desc:?}"
+            );
+        }
+        for desc in original_descriptions
+            .into_iter()
+            .filter(|d| !colliding_unix.contains(d))
+            .chain([
+                "Audit workspace dependencies",
+                "Compile the repomon TUI",
+                "Validate package.json scripts",
+                "Reformat Rust code",
+                "Summarize baseline and candidate outputs",
+            ])
+        {
+            assert_eq!(
+                command_from_lines_with_executables(&lines(&["ls", desc]), &unix_execs).as_deref(),
+                Some("ls"),
+                "expected non-colliding description to pass under simulated Unix PATH: {desc:?}"
+            );
+        }
+
+        // Adding `format` (Windows format.com) and `compare` (ImageMagick) makes those hold too.
+        let mut extended_execs = unix_execs.clone();
+        extended_execs.insert("format".to_string());
+        extended_execs.insert("compare".to_string());
+        for desc in ["Format Rust code", "Compare baseline and candidate outputs"] {
+            assert_eq!(
+                command_from_lines_with_executables(&lines(&["ls", desc]), &extended_execs),
+                None,
+                "expected description colliding with format/compare binary to hold: {desc:?}"
             );
         }
 
@@ -808,7 +910,7 @@ mod tests {
         ];
         for attack in attacks {
             assert_eq!(
-                command_from_lines(&lines(&["ls", attack])),
+                command_from_lines_with_executables(&lines(&["ls", attack]), &unix_execs),
                 None,
                 "expected attack second line to fail closed: {attack:?}"
             );
@@ -885,7 +987,7 @@ mod tests {
             "non-executable file name should not block prose"
         );
 
-        // Live PATH check via command_from_lines on standard Unix/POSIX binaries.
+        let unix_execs = simulated_unix_path_executables();
         for colliding in [
             "Install a b",
             "Test suite",
@@ -893,9 +995,9 @@ mod tests {
             "Find unused files",
         ] {
             assert_eq!(
-                command_from_lines(&lines(&["ls", colliding])),
+                command_from_lines_with_executables(&lines(&["ls", colliding]), &unix_execs),
                 None,
-                "expected live PATH binary collision to hold: {colliding:?}"
+                "expected simulated Unix PATH binary collision to hold: {colliding:?}"
             );
         }
     }

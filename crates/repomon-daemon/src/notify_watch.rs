@@ -843,7 +843,7 @@ mod legacy_auto_approve_tests {
         │ Bash command                                 │\n\
         │                                              │\n\
         │   cargo install --path crates/repomon-tui    │\n\
-        │   Build the repomon TUI                      │\n\
+        │   Install the repomon TUI                    │\n\
         │                                              │\n\
         │ Do you want to proceed?                      │\n\
         │ ❯ 1. Yes                                     │\n\
@@ -938,7 +938,7 @@ mod legacy_auto_approve_tests {
     }
 
     #[tokio::test]
-    async fn legacy_rule_still_approves_when_unsupervised() {
+    async fn legacy_rule_holds_dialog_whose_description_collides_with_install_binary() {
         let backend = Arc::new(ScriptedBackend::new(vec![DIALOG_A.to_string()]));
         let ctx = make_ctx(backend.clone());
 
@@ -948,6 +948,29 @@ mod legacy_auto_approve_tests {
             .unwrap();
 
         let dialog = detect_dialog(DIALOG_A).expect("dialog detected");
+        let session = sample_session(dialog);
+        let lane = sample_lane(session.clone());
+
+        let suppressed = legacy_rule_auto_approve(&ctx, lane.id, &lane, Some(&session)).await;
+        assert!(
+            !suppressed,
+            "dialog whose description starts with an executable on PATH (install) must hold"
+        );
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_rule_still_approves_when_unsupervised() {
+        let dialog_box = DIALOG_A.replace("Install the repomon TUI", "Build the repomon TUI  ");
+        let backend = Arc::new(ScriptedBackend::new(vec![dialog_box.clone()]));
+        let ctx = make_ctx(backend.clone());
+
+        ctx.store
+            .add_approval_rule("test-repo".into(), "cargo install".into())
+            .await
+            .unwrap();
+
+        let dialog = detect_dialog(&dialog_box).expect("dialog detected");
         let session = sample_session(dialog);
         let lane = sample_lane(session.clone());
 
@@ -973,14 +996,15 @@ mod legacy_auto_approve_tests {
 
     #[tokio::test]
     async fn legacy_rule_never_answers_a_chain_or_a_second_line() {
+        let dialog_box = DIALOG_A.replace("Install the repomon TUI", "Build the repomon TUI  ");
         // A rule learned from `cargo install` matched any command whose first two words were
         // `cargo install`, whatever followed them on the line or on the next one.
         for pane in [
-            DIALOG_A.replace(
+            dialog_box.replace(
                 "cargo install --path crates/repomon-tui    ",
                 "cargo install --path x;sh -c id            ",
             ),
-            DIALOG_A.replace("Build the repomon TUI  ", "sh -c id               "),
+            dialog_box.replace("Build the repomon TUI  ", "sh -c id               "),
         ] {
             let backend = Arc::new(ScriptedBackend::new(vec![pane.clone()]));
             let ctx = make_ctx(backend.clone());
@@ -1002,6 +1026,7 @@ mod legacy_auto_approve_tests {
     async fn legacy_rule_skips_when_dialog_changed() {
         // If the prompt disappears before verified delivery, skip the key and retain the human
         // alert.
+        let dialog_box = DIALOG_A.replace("Install the repomon TUI", "Build the repomon TUI  ");
         let backend = Arc::new(ScriptedBackend::new(vec![IDLE_PANE.to_string()]));
         let ctx = make_ctx(backend.clone());
 
@@ -1010,7 +1035,7 @@ mod legacy_auto_approve_tests {
             .await
             .unwrap();
 
-        let dialog = detect_dialog(DIALOG_A).expect("dialog detected");
+        let dialog = detect_dialog(&dialog_box).expect("dialog detected");
         let session = sample_session(dialog);
         let lane = sample_lane(session.clone());
 
