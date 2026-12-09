@@ -196,6 +196,37 @@ pub fn parse_query_status(csv: &str) -> Option<String> {
     }
 }
 
+pub fn launchd_status_from_probe(list_output: Option<String>, plist_exists: bool) -> String {
+    match list_output {
+        Some(out) => out,
+        None if plist_exists => "stopped".to_string(),
+        None => "not installed".to_string(),
+    }
+}
+
+pub fn drive_launchd_start(
+    domain: &str,
+    plist: &Path,
+    plist_exists: bool,
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+) -> Result<()> {
+    let target = format!("{domain}/{LABEL}");
+    match run(&["kickstart", "-k", &target]) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            if !plist_exists {
+                return Err(err);
+            }
+            let plist_str = plist.to_string_lossy();
+            run(&["bootstrap", domain, plist_str.as_ref()])?;
+            // Do not pass `-k` on a freshly bootstrapped `RunAtLoad` job, which would kill the
+            // process launchd just started.
+            let _ = run(&["kickstart", &target]);
+            Ok(())
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
@@ -260,12 +291,7 @@ mod platform {
     pub fn start() -> Result<()> {
         let plist = service_file_path();
         let domain = format!("gui/{}", uid()?);
-        let target = format!("{domain}/{LABEL}");
-        if launchctl(&["kickstart", "-k", &target]).is_err() && plist.exists() {
-            launchctl(&["bootstrap", &domain, &plist.to_string_lossy()])?;
-            launchctl(&["kickstart", "-k", &target])?;
-        }
-        Ok(())
+        drive_launchd_start(&domain, &plist, plist.exists(), launchctl)
     }
 
     pub fn stop() -> Result<()> {
@@ -273,14 +299,18 @@ mod platform {
         // `repomond` immediately. `bootout` cleanly stops the job without removing the plist.
         let domain = format!("gui/{}", uid()?);
         let target = format!("{domain}/{LABEL}");
-        launchctl(&["bootout", &target]).map(|_| ())
+        match launchctl(&["bootout", &target]) {
+            Ok(_) => Ok(()),
+            Err(_) if launchctl(&["list", LABEL]).is_err() => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn status() -> Result<String> {
-        match launchctl(&["list", LABEL]) {
-            Ok(out) => Ok(out),
-            Err(_) => Ok("not installed".to_string()),
-        }
+        Ok(launchd_status_from_probe(
+            launchctl(&["list", LABEL]).ok(),
+            service_file_path().exists(),
+        ))
     }
 }
 
@@ -796,5 +826,46 @@ mod tests {
         let (program, args) = mcp_bridge_argv_beside(Path::new("repomond"));
         assert_eq!(program, Path::new("repomond"));
         assert_eq!(args, ["mcp"]);
+    }
+
+    #[test]
+    fn launchd_stop_keeps_service_installed_and_start_bootstraps_it_back() {
+        assert_eq!(
+            launchd_status_from_probe(Some("1234\t0\tcom.repomon.daemon".into()), true),
+            "1234\t0\tcom.repomon.daemon"
+        );
+        assert_eq!(launchd_status_from_probe(None, true), "stopped");
+        assert_eq!(launchd_status_from_probe(None, false), "not installed");
+
+        let plist = Path::new("/Users/u/Library/LaunchAgents/com.repomon.daemon.plist");
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        drive_launchd_start("gui/501", plist, true, |args| {
+            calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            if args.first().copied() == Some("kickstart") && args.contains(&"-k") {
+                Err(Error::Other("Could not find service".into()))
+            } else {
+                Ok(String::new())
+            }
+        })
+        .expect("start should bootstrap a stopped plist");
+
+        assert_eq!(
+            calls,
+            vec![
+                vec!["kickstart", "-k", "gui/501/com.repomon.daemon"],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/u/Library/LaunchAgents/com.repomon.daemon.plist"
+                ],
+                vec!["kickstart", "gui/501/com.repomon.daemon"],
+            ]
+        );
+
+        let err = drive_launchd_start("gui/501", plist, false, |_| {
+            Err(Error::Other("Could not find service".into()))
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Could not find service"));
     }
 }

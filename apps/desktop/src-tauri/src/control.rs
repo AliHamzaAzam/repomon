@@ -230,4 +230,18 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn launchd_stopped_plist_still_reports_service_managed() {
+        let status = repomon_core::service::launchd_status_from_probe(None, true);
+        assert_eq!(status, "stopped");
+        assert!(service_is_installed(&status));
+        assert_eq!(
+            service_info(Ok(status)),
+            DaemonServiceInfo {
+                service_managed: true,
+                status: "stopped".into(),
+            }
+        );
+    }
 }
