@@ -201,8 +201,83 @@ pub async fn fetch_daemon_status(client: &DaemonClient) -> Result<DaemonStatus> 
     client.call_typed("daemon.status", None).await
 }
 
+#[derive(Debug)]
+enum InitialConnectWait {
+    ServiceStopped,
+    ServiceRetrying(String),
+    LaunchFailed(DaemonLaunchError),
+}
+
+async fn initial_connect_step<T, C, CF, S, SF, E, EF>(
+    socket_override_is_none: bool,
+    connect: C,
+    service_info: S,
+    ensure_unmanaged: E,
+) -> std::result::Result<T, InitialConnectWait>
+where
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = anyhow::Result<T>>,
+    S: FnOnce() -> SF,
+    SF: std::future::Future<Output = crate::control::DaemonServiceInfo>,
+    E: FnOnce() -> EF,
+    EF: std::future::Future<Output = std::result::Result<T, DaemonLaunchError>>,
+{
+    let connect_error = match connect().await {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+
+    let info = if socket_override_is_none {
+        service_info().await
+    } else {
+        crate::control::DaemonServiceInfo {
+            service_managed: false,
+            status: String::new(),
+        }
+    };
+
+    if info.service_managed {
+        let normalized = info.status.trim();
+        if normalized.eq_ignore_ascii_case("stopped") || normalized.eq_ignore_ascii_case("inactive")
+        {
+            return Err(InitialConnectWait::ServiceStopped);
+        }
+        let detail = if normalized.is_empty() {
+            connect_error.to_string()
+        } else {
+            format!("{connect_error} (service status: {normalized})")
+        };
+        return Err(InitialConnectWait::ServiceRetrying(detail));
+    }
+
+    ensure_unmanaged()
+        .await
+        .map_err(InitialConnectWait::LaunchFailed)
+}
+
+async fn relaunch_if_unmanaged<T, S, SF, E, EF>(
+    socket_override_is_none: bool,
+    is_service_managed: S,
+    ensure_unmanaged: E,
+) -> std::result::Result<Option<T>, DaemonLaunchError>
+where
+    S: FnOnce() -> SF,
+    SF: std::future::Future<Output = bool>,
+    E: FnOnce() -> EF,
+    EF: std::future::Future<Output = std::result::Result<T, DaemonLaunchError>>,
+{
+    let service_managed = socket_override_is_none && is_service_managed().await;
+    if service_managed {
+        return Ok(None);
+    }
+    ensure_unmanaged().await.map(Some)
+}
+
 pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<PathBuf>) {
     let endpoint = app.state::<AppState>().endpoint().to_string();
+    let socket = socket_override
+        .clone()
+        .unwrap_or_else(|| repomon_core::config::socket_path(&config));
     publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
 
     let client = loop {
@@ -220,9 +295,16 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
             continue;
         }
 
-        match repomon_core::launch::ensure_daemon(&config, socket_override.clone()).await {
+        match initial_connect_step(
+            socket_override.is_none(),
+            || DaemonClient::connect(&socket),
+            crate::control::service_info_async,
+            || repomon_core::launch::ensure_daemon(&config, socket_override.clone()),
+        )
+        .await
+        {
             Ok(client) => break client,
-            Err(error) => {
+            Err(wait_reason) => {
                 if app
                     .state::<AppState>()
                     .manual_stop
@@ -237,13 +319,30 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
                     continue;
                 }
 
-                publish(
-                    &app,
-                    ConnectionSnapshot::retrying_from_launch(&endpoint, &error),
-                )
-                .await;
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
+                match wait_reason {
+                    InitialConnectWait::ServiceStopped => {
+                        publish(
+                            &app,
+                            ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    InitialConnectWait::ServiceRetrying(detail) => {
+                        publish(&app, ConnectionSnapshot::retrying(&endpoint, detail)).await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
+                    }
+                    InitialConnectWait::LaunchFailed(error) => {
+                        publish(
+                            &app,
+                            ConnectionSnapshot::retrying_from_launch(&endpoint, &error),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
+                    }
+                }
             }
         }
     };
@@ -251,9 +350,6 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
     let state = app.state::<AppState>();
     let _ = state.client.set(client);
 
-    let socket = socket_override
-        .clone()
-        .unwrap_or_else(|| repomon_core::config::socket_path(&config));
     let mut failures: u32 = 0;
     let mut last_status: Option<DaemonStatus> = None;
     let mut backoff = RETRY_BACKOFF_MIN;
@@ -337,10 +433,15 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
                 // close it, or its connection and keepalive outlive this loop iteration for as
                 // long as the daemon runs.
                 if !endpoint_is_listening(&socket).await {
-                    match repomon_core::launch::ensure_daemon(&config, socket_override.clone())
-                        .await
+                    match relaunch_if_unmanaged(
+                        socket_override.is_none(),
+                        crate::control::is_service_managed_async,
+                        || repomon_core::launch::ensure_daemon(&config, socket_override.clone()),
+                    )
+                    .await
                     {
-                        Ok(spare) => spare.shutdown(),
+                        Ok(Some(spare)) => spare.shutdown(),
+                        Ok(None) => {}
                         // Prefer a relaunch failure over the less specific socket error.
                         Err(launch_error) => {
                             publish(
@@ -721,5 +822,122 @@ mod tests {
         assert_eq!(status.version, "0.5.0");
         assert_eq!(status.protocol_revision, Some(2));
         assert_eq!(status.capabilities, vec!["terminal.checkpoint.v1"]);
+    }
+
+    #[tokio::test]
+    async fn supervise_never_spawns_unmanaged_daemon_when_service_managed() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{InitialConnectWait, initial_connect_step, relaunch_if_unmanaged};
+        use crate::control::DaemonServiceInfo;
+
+        let ensure_count = Arc::new(AtomicUsize::new(0));
+
+        // 1. Service-managed and stopped -> ServiceStopped, ensure_unmanaged count = 0.
+        let res_stopped = initial_connect_step(
+            true,
+            || async { Err::<(), _>(anyhow::anyhow!("connection refused")) },
+            || async {
+                DaemonServiceInfo {
+                    service_managed: true,
+                    status: "stopped".into(),
+                }
+            },
+            || {
+                let ensure_count = Arc::clone(&ensure_count);
+                async move {
+                    ensure_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(matches!(
+            res_stopped,
+            Err(InitialConnectWait::ServiceStopped)
+        ));
+        assert_eq!(ensure_count.load(Ordering::SeqCst), 0);
+
+        // 2. Service-managed and active (starting / busy) -> ServiceRetrying, count = 0.
+        let res_active = initial_connect_step(
+            true,
+            || async { Err::<(), _>(anyhow::anyhow!("connection refused")) },
+            || async {
+                DaemonServiceInfo {
+                    service_managed: true,
+                    status: "active".into(),
+                }
+            },
+            || {
+                let ensure_count = Arc::clone(&ensure_count);
+                async move {
+                    ensure_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(matches!(
+            res_active,
+            Err(InitialConnectWait::ServiceRetrying(_))
+        ));
+        assert_eq!(ensure_count.load(Ordering::SeqCst), 0);
+
+        // 3. relaunch_if_unmanaged when service_managed == true -> Ok(None), count = 0.
+        let relaunch_managed = relaunch_if_unmanaged(
+            true,
+            || async { true },
+            || {
+                let ensure_count = Arc::clone(&ensure_count);
+                async move {
+                    ensure_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(relaunch_managed, None);
+        assert_eq!(ensure_count.load(Ordering::SeqCst), 0);
+
+        // 4. Unmanaged initial_connect_step -> calls ensure_unmanaged once (count = 1).
+        let res_unmanaged = initial_connect_step(
+            true,
+            || async { Err::<(), _>(anyhow::anyhow!("connection refused")) },
+            || async {
+                DaemonServiceInfo {
+                    service_managed: false,
+                    status: "not installed".into(),
+                }
+            },
+            || {
+                let ensure_count = Arc::clone(&ensure_count);
+                async move {
+                    ensure_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert!(res_unmanaged.is_ok());
+        assert_eq!(ensure_count.load(Ordering::SeqCst), 1);
+
+        // 5. Unmanaged relaunch_if_unmanaged -> calls ensure_unmanaged once more (count = 2).
+        let relaunch_unmanaged = relaunch_if_unmanaged(
+            true,
+            || async { false },
+            || {
+                let ensure_count = Arc::clone(&ensure_count);
+                async move {
+                    ensure_count.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(relaunch_unmanaged, Some(()));
+        assert_eq!(ensure_count.load(Ordering::SeqCst), 2);
     }
 }

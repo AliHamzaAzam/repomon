@@ -131,13 +131,14 @@ pub async fn daemon_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(
 
 #[tauri::command]
 pub async fn daemon_start(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.manual_stop.store(false, Ordering::SeqCst);
     let endpoint = state.endpoint().to_string();
     let service_managed = is_service_managed_async().await;
 
     if service_managed {
         service_start_blocking().await?;
+        state.manual_stop.store(false, Ordering::SeqCst);
     } else {
+        state.manual_stop.store(false, Ordering::SeqCst);
         let socket = PathBuf::from(&endpoint);
         // Observe early child exits so a loader failure is reported as a failed start.
         if let Err(error) =
@@ -164,11 +165,29 @@ pub fn launch_message(error: &repomon_core::launch::DaemonLaunchError) -> String
     }
 }
 
-struct ManualStopResetGuard<'a>(&'a AtomicBool);
+struct ManualStopResetGuard<'a> {
+    manual_stop: &'a AtomicBool,
+    clear_on_drop: bool,
+}
+
+impl<'a> ManualStopResetGuard<'a> {
+    fn new(manual_stop: &'a AtomicBool) -> Self {
+        Self {
+            manual_stop,
+            clear_on_drop: true,
+        }
+    }
+
+    fn keep_stopped(&mut self) {
+        self.clear_on_drop = false;
+    }
+}
 
 impl Drop for ManualStopResetGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if self.clear_on_drop {
+            self.manual_stop.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -189,12 +208,15 @@ where
     SL: FnMut(Duration) -> SLF,
     SLF: std::future::Future<Output = ()>,
 {
-    let _reset_manual_stop = ManualStopResetGuard(manual_stop);
+    let mut reset_guard = ManualStopResetGuard::new(manual_stop);
     stop().await;
     wait_unreachable().await;
     if start().await.is_err() {
         sleep(Duration::from_millis(500)).await;
-        start().await?;
+        if let Err(err) = start().await {
+            reset_guard.keep_stopped();
+            return Err(err);
+        }
     }
     Ok(())
 }
@@ -202,7 +224,7 @@ where
 #[tauri::command]
 pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.manual_stop.store(true, Ordering::SeqCst);
-    let reset_manual_stop = ManualStopResetGuard(&state.manual_stop);
+    let mut reset_manual_stop = ManualStopResetGuard::new(&state.manual_stop);
     let endpoint = state.endpoint().to_string();
     let service_managed = is_service_managed_async().await;
 
@@ -216,8 +238,8 @@ pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Resul
         wait_until_unreachable(&socket, Duration::from_secs(3)).await;
     }
 
-    let result = if service_managed {
-        run_managed_service_restart(
+    if service_managed {
+        if let Err(err) = run_managed_service_restart(
             &state.manual_stop,
             || async {
                 let _ = service_stop_blocking().await;
@@ -227,14 +249,22 @@ pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Resul
             tokio::time::sleep,
         )
         .await
+        {
+            reset_manual_stop.keep_stopped();
+            publish(
+                &app,
+                ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
+            )
+            .await;
+            return Err(err);
+        }
     } else {
         let _ = repomon_core::launch::spawn_and_watch_boot(&socket, BOOT_WATCH_WINDOW).await;
-        Ok(())
-    };
+    }
 
     drop(reset_manual_stop);
     publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
-    result
+    Ok(())
 }
 
 #[cfg(test)]
@@ -314,7 +344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_restart_retries_start_and_clears_manual_stop_on_failure() {
+    async fn daemon_restart_retries_start_and_keeps_manual_stop_true_on_managed_failure() {
         // Case A: stop runs, start fails once then succeeds on retry -> Ok(()) and manual_stop=false.
         let manual_stop_a = AtomicBool::new(true);
         let mut stop_calls_a = 0usize;
@@ -348,7 +378,7 @@ mod tests {
         assert_eq!(sleeps_a, vec![Duration::from_millis(500)]);
         assert!(!manual_stop_a.load(Ordering::SeqCst));
 
-        // Case B: stop runs, start fails on all attempts -> Err(...) and manual_stop=false.
+        // Case B: stop runs, start fails on all attempts -> Err(...) and manual_stop=true.
         let manual_stop_b = AtomicBool::new(true);
         let mut stop_calls_b = 0usize;
         let mut start_calls_b = 0usize;
@@ -375,8 +405,8 @@ mod tests {
         assert_eq!(start_calls_b, 2);
         assert_eq!(sleeps_b, vec![Duration::from_millis(500)]);
         assert!(
-            !manual_stop_b.load(Ordering::SeqCst),
-            "manual_stop must be cleared even when restart fails so the health loop can reconnect"
+            manual_stop_b.load(Ordering::SeqCst),
+            "manual_stop must stay true when managed restart fails so supervise does not spawn an unmanaged daemon"
         );
     }
 
