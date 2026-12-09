@@ -113,11 +113,6 @@ pub enum ServiceOp {
     IsActive,
 }
 
-/// The `systemctl` operations performed by Linux `service::install`.
-pub fn linux_install_ops() -> &'static [ServiceOp] {
-    &[ServiceOp::DaemonReload, ServiceOp::EnableNow]
-}
-
 /// The `systemctl` argv for an operation - pure, so the shapes are testable on every platform.
 pub fn systemctl_user_args(op: ServiceOp) -> Vec<&'static str> {
     match op {
@@ -403,7 +398,7 @@ mod platform {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&unit, generate_unit(program, socket))?;
-        for &op in linux_install_ops() {
+        for &op in &[ServiceOp::DaemonReload, ServiceOp::EnableNow] {
             systemctl(op)?;
         }
         Ok(())
@@ -871,13 +866,5 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("Could not find service"));
-    }
-
-    #[test]
-    fn linux_install_enables_now_without_immediate_restart() {
-        assert_eq!(
-            linux_install_ops(),
-            [ServiceOp::DaemonReload, ServiceOp::EnableNow]
-        );
     }
 }

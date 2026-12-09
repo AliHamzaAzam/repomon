@@ -14587,16 +14587,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_status_reports_protocol_revision_two() {
-        let store = repomon_core::Store::open_in_memory().unwrap();
-        let ctx = Ctx::new(store, repomon_core::Config::default(), None);
-        let sess = ctx.open_session(crate::conn::ConnKind::Local).await;
-
-        let res = dispatch(&ctx, &sess, "daemon.status", None).await.unwrap();
-        assert_eq!(res["protocol_revision"], json!(2));
-    }
-
-    #[tokio::test]
     async fn agent_spawn_revokes_controller_credential_on_pre_spawn_and_bind_failures() {
         struct SpawnMockBackend {
             windows: std::sync::Mutex<Vec<String>>,

@@ -816,9 +816,9 @@ fn is_protected_write_target(token: &str, scope: &DialogScope) -> bool {
         Ok(root) => root,
         Err(_) => {
             // Match `resolves_inside`: synthetic non-existent test worktrees rely on lexical check.
-            return !std::fs::symlink_metadata(&scope.worktree)
+            return std::fs::symlink_metadata(&scope.worktree)
                 .err()
-                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                .is_none_or(|e| e.kind() != std::io::ErrorKind::NotFound);
         }
     };
     let candidate = if Path::new(clean).has_root() {
