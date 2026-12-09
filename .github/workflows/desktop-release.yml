@@ -1,9 +1,9 @@
 name: desktop release
 
-# Tag pushes publish draft desktop releases; manual dispatch requires an explicit v* release tag.
+# release.yml runs on v* tag push and creates the GitHub Release; desktop-release.yml is
+# dispatched afterwards via workflow_dispatch with that v* tag so it never races release.yml
+# to create the release.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: desktop-release-${{ inputs.tag || github.ref_name }}
+  group: desktop-release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -30,23 +30,11 @@ jobs:
         id: resolve
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ inputs.tag }}
           TAURI_SIGNING_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" ]]; then
-            if [[ "$REF_TYPE" != "tag" ]]; then
-              echo "::error::Push trigger must be a tag, got ref_type=$REF_TYPE ref_name=$REF_NAME"
-              exit 1
-            fi
-            TAG="$REF_NAME"
-          else
-            TAG="$INPUT_TAG"
-          fi
           if [[ -z "$TAG" || "$TAG" == "main" || "$TAG" != v* || "$TAG" =~ [[:space:]] ]]; then
             echo "::error::Refusing to release for invalid tag '$TAG' (must start with 'v', never 'main')."
             exit 1
