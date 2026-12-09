@@ -761,15 +761,21 @@ fn is_protected_write_path(token: &str) -> bool {
             ".git"
                 | ".claude"
                 | ".codex"
+                | ".opencode"
+                | ".cursor"
                 | ".githooks"
                 | ".husky"
                 | ".mcp.json"
+                | "opencode.json"
+                | "opencode.jsonc"
                 | ".npmrc"
                 | ".yarnrc"
                 | ".yarnrc.yml"
                 | ".gitmodules"
                 | ".gitattributes"
                 | ".env"
+                | "rust-toolchain"
+                | "rust-toolchain.toml"
         ) || lower.starts_with(".env.")
         {
             return true;
@@ -783,6 +789,9 @@ fn is_protected_write_path(token: &str) -> bool {
                 return true;
             }
             if lower == ".vscode" && matches!(next_lower.as_str(), "tasks.json" | "settings.json") {
+                return true;
+            }
+            if lower == ".gemini" && next_lower == "settings.json" {
                 return true;
             }
         }
@@ -2635,6 +2644,36 @@ mod adversarial_tests {
         }
         assert_eq!(get_url_host("https://localhost:80@evil.com/x"), None);
         assert_eq!(get_url_host("https://crates.io/api"), Some("crates.io"));
+    }
+
+    #[test]
+    fn additional_agent_and_toolchain_control_paths_are_held_on_write() {
+        let row = |s: &str| format!("│ {s:<60}│");
+        for path in [
+            "opencode.json",
+            "opencode.jsonc",
+            ".opencode/config.json",
+            ".gemini/settings.json",
+            ".cursor/mcp.json",
+            ".cursor/rules/foo.mdc",
+            "rust-toolchain.toml",
+            "rust-toolchain",
+        ] {
+            let name = Path::new(path).file_name().unwrap().to_string_lossy();
+            let pane = [
+                format!("╭{}╮", "─".repeat(61)),
+                row("Edit file"),
+                row(""),
+                row(&format!("  {path}")),
+                row(""),
+                row(&format!("Do you want to make this edit to {name}?")),
+                row("❯ 1. Yes"),
+                row("  2. No"),
+                format!("╰{}╯", "─".repeat(61)),
+            ]
+            .join("\n");
+            assert_held(path, &pane, AgentKind::ClaudeCode);
+        }
     }
 
     #[test]
