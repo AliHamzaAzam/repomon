@@ -12,8 +12,8 @@ use crate::connection::ConnectionSnapshot;
 use crate::lanes::SharedLaneRoots;
 use crate::terminal::RouteFrame;
 
-/// Per-window byte routes fed by the demux task.
-pub type TerminalRoutes = Arc<Mutex<HashMap<String, broadcast::Sender<Arc<RouteFrame>>>>>;
+/// Per-window byte routes fed by the demux task, tagged with the watch generation that owns them.
+pub type TerminalRoutes = Arc<Mutex<HashMap<String, (u64, broadcast::Sender<Arc<RouteFrame>>)>>>;
 /// Active terminal watch cancel handle tagged with its monotonic generation id.
 pub type TerminalWatches = Arc<Mutex<HashMap<String, (u64, oneshot::Sender<oneshot::Sender<()>>)>>>;
 
@@ -28,7 +28,7 @@ pub struct AppState {
     pub terminal_watches: TerminalWatches,
     /// Serializes `term_watch` / `term_unwatch` transitions per window so overlapping calls never
     /// tear down a replacement watch's route or daemon subscription.
-    pub terminal_watch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub terminal_watch_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub terminal_watch_gen: AtomicU64,
     /// Per-window byte routes fed by the demux task: each `event.agent.bytes` chunk is
     /// matched, decoded, and routed exactly once instead of being cloned into every mounted
@@ -58,7 +58,7 @@ impl AppState {
             connection: RwLock::new(ConnectionSnapshot::starting(&endpoint)),
             manual_stop: Arc::new(AtomicBool::new(false)),
             terminal_watches: Arc::new(Mutex::new(HashMap::new())),
-            terminal_watch_locks: Mutex::new(HashMap::new()),
+            terminal_watch_locks: Arc::new(Mutex::new(HashMap::new())),
             terminal_watch_gen: AtomicU64::new(1),
             terminal_routes: Arc::new(Mutex::new(HashMap::new())),
             ui_events: broadcast::channel(UI_EVENT_CAPACITY).0,

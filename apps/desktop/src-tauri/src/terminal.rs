@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -18,7 +19,7 @@ use tokio::time::Instant;
 
 use crate::connection::CONNECTION_EVENT;
 use crate::ipc::{RpcFailure, energy_trace, lagged_event, map_call_error};
-use crate::state::{AppState, TerminalRoutes};
+use crate::state::{AppState, TerminalRoutes, TerminalWatches};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const FLUSH_BYTES: usize = 32 * 1024;
@@ -197,14 +198,19 @@ fn event_stream_closed(event: &Notification) -> Option<(String, StreamClosed)> {
 }
 
 fn route_to(routes: &TerminalRoutes, window: &str, frame: RouteFrame) {
-    let tx = routes.lock().unwrap().get(window).cloned();
+    let tx = routes.lock().unwrap().get(window).map(|(_, tx)| tx.clone());
     if let Some(tx) = tx {
         let _ = tx.send(Arc::new(frame));
     }
 }
 
 fn route_to_all(routes: &TerminalRoutes, frame: fn() -> RouteFrame) {
-    let senders: Vec<_> = routes.lock().unwrap().values().cloned().collect();
+    let senders: Vec<_> = routes
+        .lock()
+        .unwrap()
+        .values()
+        .map(|(_, tx)| tx.clone())
+        .collect();
     for tx in senders {
         let _ = tx.send(Arc::new(frame()));
     }
@@ -1219,105 +1225,113 @@ pub async fn term_watch(
         }
     }
 
-    ensure_demux(&app, &state).await?;
-    let client = state
-        .client
-        .get()
-        .ok_or_else(RpcFailure::not_connected)?
-        .clone();
-    // Register this window's byte route (after the stale-watch teardown above, whose ack
-    // guarantees the old watch's cleanup - including its route removal - already ran).
-    let route_rx = {
-        let mut routes = state.terminal_routes.lock().unwrap();
-        routes
-            .entry(window.clone())
-            .or_insert_with(|| broadcast::channel(512).0)
-            .subscribe()
-    };
-    let value = match client
-        .call(
-            "agent.watch_bytes",
-            Some(json!({ "lane_id": lane_id, "window": window, "on": true })),
-        )
-        .await
-    {
-        Ok(value) => value,
-        Err(error) => {
-            state.terminal_routes.lock().unwrap().remove(&window);
-            return Err(map_call_error(error));
-        }
-    };
-    let ack = dimensions(&value);
-    let Some(initial_cursor) = stream_cursor(&value) else {
-        let _ = client
+    let outcome = async {
+        ensure_demux(&app, &state).await?;
+        let client = state
+            .client
+            .get()
+            .ok_or_else(RpcFailure::not_connected)?
+            .clone();
+        let generation = state
+            .terminal_watch_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Register this window's byte route (after the stale-watch teardown above, whose ack
+        // guarantees the old watch's cleanup - including its route removal - already ran).
+        let route_rx = {
+            let mut routes = state.terminal_routes.lock().unwrap();
+            let (tx, rx) = broadcast::channel(512);
+            routes.insert(window.clone(), (generation, tx));
+            rx
+        };
+        let value = match client
             .call(
                 "agent.watch_bytes",
-                Some(json!({ "lane_id": lane_id, "window": window, "on": false })),
+                Some(json!({ "lane_id": lane_id, "window": window, "on": true })),
             )
-            .await;
-        state.terminal_routes.lock().unwrap().remove(&window);
-        return Err(RpcFailure {
-            code: -32012,
-            message: "The running daemon is too old for reliable terminal rendering. Restart the Repomon daemon, then reopen this agent.".into(),
-            data: None,
-        });
-    };
-
-    let generation = state
-        .terminal_watch_gen
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (cancel_tx, cancel_rx) = oneshot::channel::<oneshot::Sender<()>>();
-    state
-        .terminal_watches
-        .lock()
-        .unwrap()
-        .insert(window.clone(), (generation, cancel_tx));
-    let watches = state.terminal_watches.clone();
-    let routes = state.terminal_routes.clone();
-    let (first_paint_tx, first_paint_rx) = oneshot::channel::<()>();
-
-    // The stream is started first. The task then captures a sequenced checkpoint and ignores every
-    // queued chunk already represented by that repaint. Unix needs this because control-mode
-    // output is future-only; Windows uses the same contract so a raced first replay frame cannot
-    // leave the pane blank.
-    let watch = Watch {
-        client: client.clone(),
-        channel: on_bytes,
-        lane_id,
-        window: window.clone(),
-        cursor: initial_cursor,
-    };
-    tauri::async_runtime::spawn(async move {
-        let cancelled = run_watch(watch, route_rx, cancel_rx, first_paint_tx).await;
-        // Only tear down the route and daemon subscription if this watch was either explicitly
-        // cancelled (caller holds `_window_guard` and awaits `ack`) or is still the current
-        // generation for `window`.
-        let still_owner = cancelled.is_some()
-            || watches
-                .lock()
-                .unwrap()
-                .get(&window)
-                .is_some_and(|(gen_id, _)| *gen_id == generation);
-        if still_owner {
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                let mut routes = state.terminal_routes.lock().unwrap();
+                if routes.get(&window).is_some_and(|(g, _)| *g == generation) {
+                    routes.remove(&window);
+                }
+                return Err(map_call_error(error));
+            }
+        };
+        let ack = dimensions(&value);
+        let Some(initial_cursor) = stream_cursor(&value) else {
             let _ = client
                 .call(
                     "agent.watch_bytes",
                     Some(json!({ "lane_id": lane_id, "window": window, "on": false })),
                 )
                 .await;
-            routes.lock().unwrap().remove(&window);
-            let mut guard = watches.lock().unwrap();
-            if guard
-                .get(&window)
-                .is_some_and(|(gen_id, _)| *gen_id == generation)
-            {
-                guard.remove(&window);
+            let mut routes = state.terminal_routes.lock().unwrap();
+            if routes.get(&window).is_some_and(|(g, _)| *g == generation) {
+                routes.remove(&window);
             }
-        }
-        if let Some(ack) = cancelled {
-            let _ = ack.send(());
-        }
-    });
+            return Err(RpcFailure {
+                code: -32012,
+                message: "The running daemon is too old for reliable terminal rendering. Restart the Repomon daemon, then reopen this agent.".into(),
+                data: None,
+            });
+        };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel::<oneshot::Sender<()>>();
+        state
+            .terminal_watches
+            .lock()
+            .unwrap()
+            .insert(window.clone(), (generation, cancel_tx));
+        let watch_locks = state.terminal_watch_locks.clone();
+        let watches = state.terminal_watches.clone();
+        let routes = state.terminal_routes.clone();
+        let (first_paint_tx, first_paint_rx) = oneshot::channel::<()>();
+
+        // The stream is started first. The task then captures a sequenced checkpoint and ignores every
+        // queued chunk already represented by that repaint. Unix needs this because control-mode
+        // output is future-only; Windows uses the same contract so a raced first replay frame cannot
+        // leave the pane blank.
+        let watch = Watch {
+            client: client.clone(),
+            channel: on_bytes,
+            lane_id,
+            window: window.clone(),
+            cursor: initial_cursor,
+        };
+        let task_lock = window_lock.clone();
+        let task_window = window.clone();
+        tauri::async_runtime::spawn(async move {
+            let cancelled = run_watch(watch, route_rx, cancel_rx, first_paint_tx).await;
+            finish_watch_generation(
+                &client,
+                &task_lock,
+                &watch_locks,
+                &watches,
+                &routes,
+                lane_id,
+                &task_window,
+                generation,
+                cancelled,
+            )
+            .await;
+            drop(task_lock);
+            prune_idle_watch_lock(&watch_locks, &watches, &task_window);
+        });
+
+        Ok::<_, RpcFailure>((ack, first_paint_rx))
+    }
+    .await;
+
+    drop(_window_guard);
+    drop(window_lock);
+    prune_idle_watch_lock(
+        &state.terminal_watch_locks,
+        &state.terminal_watches,
+        &window,
+    );
+    let (ack, first_paint_rx) = outcome?;
 
     // The repaint normally lands well inside this window and is then already queued on the channel
     // when the ack arrives. A starved daemon gets the pane opened without it instead of an error:
@@ -1325,6 +1339,79 @@ pub async fn term_watch(
     let _ = tokio::time::timeout(ATTACH_WAIT, first_paint_rx).await;
 
     Ok(ack)
+}
+
+fn prune_idle_watch_lock(
+    watch_locks: &Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    watches: &TerminalWatches,
+    window: &str,
+) {
+    let mut locks = watch_locks.lock().unwrap();
+    let watches = watches.lock().unwrap();
+    if !watches.contains_key(window)
+        && locks
+            .get(window)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+    {
+        locks.remove(window);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_watch_generation(
+    client: &DaemonClient,
+    window_lock: &Arc<tokio::sync::Mutex<()>>,
+    watch_locks: &Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    watches: &TerminalWatches,
+    routes: &TerminalRoutes,
+    lane_id: i64,
+    window: &str,
+    generation: u64,
+    cancelled: Option<oneshot::Sender<()>>,
+) {
+    // On a natural exit, synchronize with `term_watch` / `term_unwatch` before checking
+    // ownership so a retiring generation cannot observe a mid-transition map and tear down a
+    // replacement watch. Explicit cancellation runs while the caller already holds `window_lock`.
+    let _guard = if cancelled.is_none() {
+        Some(window_lock.lock().await)
+    } else {
+        None
+    };
+    let still_owner = cancelled.is_some()
+        || watches
+            .lock()
+            .unwrap()
+            .get(window)
+            .is_some_and(|(gen_id, _)| *gen_id == generation);
+    if still_owner {
+        let _ = client
+            .call(
+                "agent.watch_bytes",
+                Some(json!({ "lane_id": lane_id, "window": window, "on": false })),
+            )
+            .await;
+        {
+            let mut routes_guard = routes.lock().unwrap();
+            if routes_guard
+                .get(window)
+                .is_some_and(|(g, _)| *g == generation)
+            {
+                routes_guard.remove(window);
+            }
+        }
+        let mut guard = watches.lock().unwrap();
+        if guard
+            .get(window)
+            .is_some_and(|(gen_id, _)| *gen_id == generation)
+        {
+            guard.remove(window);
+        }
+    }
+    if let Some(ack) = cancelled {
+        let _ = ack.send(());
+    }
+    drop(_guard);
+    prune_idle_watch_lock(watch_locks, watches, window);
 }
 
 #[tauri::command]
@@ -1344,6 +1431,13 @@ pub async fn term_unwatch(state: State<'_, AppState>, window: String) -> Result<
             let _ = ack_rx.await;
         }
     }
+    drop(_window_guard);
+    drop(window_lock);
+    prune_idle_watch_lock(
+        &state.terminal_watch_locks,
+        &state.terminal_watches,
+        &window,
+    );
     Ok(())
 }
 
@@ -2488,6 +2582,139 @@ mod tests {
             assert!((&mut watch.task).await.unwrap().is_none());
             assert_eq!(watch.seen().last().map(String::as_str), Some("closed"));
             assert_eq!(daemon.asked("agent.watch_bytes"), 3);
+        }
+
+        #[tokio::test]
+        async fn natural_watch_exit_never_tears_down_newer_generation_and_prunes_idle_locks() {
+            let off_calls = Arc::new(AtomicU64::new(0));
+            let off_seen = off_calls.clone();
+            let daemon = FakeDaemon::start(Arc::new(move |request| {
+                if request.method == "agent.watch_bytes"
+                    && request
+                        .params
+                        .as_ref()
+                        .and_then(|p| p.get("on"))
+                        .and_then(Value::as_bool)
+                        == Some(false)
+                {
+                    off_seen.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Value::Null)
+            }))
+            .await;
+
+            let window = "lane-7";
+            let watch_locks: Arc<
+                Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+            > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let watches: super::super::TerminalWatches =
+                Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let routes: super::super::TerminalRoutes =
+                Arc::new(Mutex::new(std::collections::HashMap::new()));
+
+            let lock_for_gen1 = {
+                let mut locks = watch_locks.lock().unwrap();
+                locks
+                    .entry(window.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            };
+
+            // Hold `window_lock` as `term_watch` for gen 2 does while replacing gen 1:
+            // gen 1's natural exit must wait for the lock instead of reading `watches` mid-swap.
+            let guard = lock_for_gen1.lock().await;
+            let gen1_task = tokio::spawn({
+                let client = daemon.client.clone();
+                let lock_for_gen1 = lock_for_gen1.clone();
+                let watch_locks = watch_locks.clone();
+                let watches = watches.clone();
+                let routes = routes.clone();
+                async move {
+                    super::super::finish_watch_generation(
+                        &client,
+                        &lock_for_gen1,
+                        &watch_locks,
+                        &watches,
+                        &routes,
+                        7,
+                        window,
+                        1,
+                        None,
+                    )
+                    .await;
+                }
+            });
+
+            // Yield to let gen 1 reach `finish_watch_generation` while `guard` is held.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                off_calls.load(Ordering::SeqCst),
+                0,
+                "gen 1 natural exit must wait on window_lock before running teardown"
+            );
+
+            // Gen 2 installs its route and watch handle, then releases `guard`.
+            let (route_tx2, _) = broadcast::channel(8);
+            routes
+                .lock()
+                .unwrap()
+                .insert(window.to_string(), (2, route_tx2));
+            let (cancel_tx2, _cancel_rx2) = oneshot::channel();
+            watches
+                .lock()
+                .unwrap()
+                .insert(window.to_string(), (2, cancel_tx2));
+            drop(guard);
+            drop(lock_for_gen1);
+
+            gen1_task.await.unwrap();
+
+            assert_eq!(
+                off_calls.load(Ordering::SeqCst),
+                0,
+                "gen 1 teardown must not send on:false when gen 2 owns the window"
+            );
+            assert!(
+                routes
+                    .lock()
+                    .unwrap()
+                    .get(window)
+                    .is_some_and(|(g, _)| *g == 2),
+                "gen 1 teardown must not remove gen 2 route"
+            );
+            assert!(
+                watches
+                    .lock()
+                    .unwrap()
+                    .get(window)
+                    .is_some_and(|(g, _)| *g == 2),
+                "gen 1 teardown must not remove gen 2 watch"
+            );
+
+            // Now gen 2 finishes naturally and releases its lock clone; the idle lock must be pruned.
+            let lock_for_gen2 = watch_locks.lock().unwrap().get(window).unwrap().clone();
+            super::super::finish_watch_generation(
+                &daemon.client,
+                &lock_for_gen2,
+                &watch_locks,
+                &watches,
+                &routes,
+                7,
+                window,
+                2,
+                None,
+            )
+            .await;
+            drop(lock_for_gen2);
+            super::super::prune_idle_watch_lock(&watch_locks, &watches, window);
+
+            assert_eq!(off_calls.load(Ordering::SeqCst), 1);
+            assert!(routes.lock().unwrap().is_empty());
+            assert!(watches.lock().unwrap().is_empty());
+            assert!(
+                watch_locks.lock().unwrap().is_empty(),
+                "idle watch lock must be pruned after gen 2 finishes"
+            );
         }
     }
 }
