@@ -164,6 +164,44 @@ async fn folder_of(ctx: &Ctx, params: &Option<Value>) -> Option<PathBuf> {
     Some(PathBuf::from(path))
 }
 
+struct ParkOnCancel<T: Send + 'static> {
+    folder: PathBuf,
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> Drop for ParkOnCancel<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            if !handle.is_finished() {
+                let task = tokio::spawn(async move {
+                    let _ = handle.await;
+                });
+                parked()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(self.folder.clone())
+                    .or_default()
+                    .push(task);
+            }
+        }
+    }
+}
+
+/// Run blocking work for `folder` on the blocking pool, parking the handle in [`parked`] if the
+/// caller's future is dropped before completion (for example, when [`dispatch`] times out).
+pub async fn run_blocking_in_folder<T: Send + 'static>(
+    folder: PathBuf,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let mut guard = ParkOnCancel {
+        folder,
+        handle: Some(tokio::task::spawn_blocking(f)),
+    };
+    let res = guard.handle.as_mut().expect("handle present").await;
+    guard.handle = None;
+    res
+}
+
 /// [`crate::rpc::dispatch`], with worktree requests bounded as the module describes. Every other
 /// request passes straight through.
 pub async fn dispatch(
@@ -195,10 +233,35 @@ pub async fn dispatch(
         return crate::rpc::dispatch(ctx, sess, method, params).await;
     }
 
-    // Run where a deadline can leave it: dropping a future does not stop a read or write stuck in
+    // Changes run inline on the connection task so the RPC response always precedes
+    // `event.file.changed`. Their blocking file I/O uses `run_blocking_in_folder`, which parks
+    // an unfinished handle in `parked()` if `timeout` drops the future.
+    if CHANGES.contains(&method) {
+        let folder = folder.unwrap_or_else(|| PathBuf::from(method));
+        return match tokio::time::timeout(DEADLINE, crate::rpc::dispatch(ctx, sess, method, params))
+            .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::warn!(
+                    method,
+                    folder = %folder.display(),
+                    is_change = true,
+                    "a file request did not finish in time; its caller was told the folder is not answering"
+                );
+                fleet_should_know(ctx, lane).await;
+                let mut err = unavailable(&folder);
+                err.message.push_str(
+                    " The write may still finish if the drive recovers; reload before retrying.",
+                );
+                Err(err)
+            }
+        };
+    }
+
+    // Run reads where a deadline can leave them: dropping a future does not stop a read stuck in
     // the kernel, only loses track of it. Recording timed-out tasks in `parked()` caps blocked
-    // threads per folder for both reads and changes.
-    let is_change = CHANGES.contains(&method);
+    // threads per folder.
     let (answer, answered) = tokio::sync::oneshot::channel();
     let task = {
         let ctx = ctx.clone();
@@ -217,7 +280,7 @@ pub async fn dispatch(
             tracing::warn!(
                 method,
                 folder = %folder.display(),
-                is_change,
+                is_change = false,
                 "a file request did not finish in time; its caller was told the folder is not answering"
             );
             parked()
@@ -227,13 +290,7 @@ pub async fn dispatch(
                 .or_default()
                 .push(task);
             fleet_should_know(ctx, lane).await;
-            let mut err = unavailable(&folder);
-            if is_change {
-                err.message.push_str(
-                    " The write may still finish if the drive recovers; reload before retrying.",
-                );
-            }
-            Err(err)
+            Err(unavailable(&folder))
         }
     }
 }
@@ -270,5 +327,33 @@ mod tests {
         for method in ["lane.create", "config.set", "terminal.open", "agent.spawn"] {
             assert_eq!(scope(method, &Some(json!({ "lane_id": 7 }))), None);
         }
+    }
+
+    #[tokio::test]
+    async fn timed_out_blocking_change_is_counted_as_parked_until_it_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let fut = run_blocking_in_folder(folder.clone(), move || {
+            let _ = started_tx.send(());
+            let _ = rx.recv();
+        });
+        let timed_out = tokio::time::timeout(Duration::from_millis(50), fut).await;
+        assert!(timed_out.is_err());
+        let _ = started_rx.await;
+        assert!(not_answering(&folder));
+        assert_eq!(still_parked(&folder), 1);
+
+        tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while still_parked(&folder) > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("parked task never drained");
+        assert_eq!(still_parked(&folder), 0);
+        assert!(!not_answering(&folder));
     }
 }

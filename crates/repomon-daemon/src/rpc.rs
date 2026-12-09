@@ -2508,17 +2508,17 @@ pub async fn dispatch(
             let p: FileWrite = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let Some(target) = crate::files::worktree_path_allowed(&root, &p.path) else {
-                return Err(RpcError::invalid_params("path escapes the worktree root"));
-            };
+            let path = p.path.clone();
             let content = p.content.clone();
             let expected = p.expected_mtime_ms;
-            let result = tokio::task::spawn_blocking(move || {
-                crate::files::write_file(&target, &content, expected)
+            let result = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
+                let Some(target) = crate::files::worktree_path_allowed(&root, &path) else {
+                    return Err(RpcError::invalid_params("path escapes the worktree root"));
+                };
+                crate::files::write_file(&target, &content, expected).map_err(file_write_error)
             })
             .await
-            .map_err(internal)?
-            .map_err(file_write_error)?;
+            .map_err(internal)??;
             ctx.invalidate_file_index(p.lane_id).await;
             ctx.broadcast(
                 "event.file.changed",
@@ -2587,7 +2587,7 @@ pub async fn dispatch(
             let p: FileCreate = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
                 crate::files::create_file_or_dir(&root, &p.path, p.is_dir)
             })
             .await
@@ -2610,7 +2610,7 @@ pub async fn dispatch(
             let p: FileRename = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
                 crate::files::rename_path(&root, &p.from, &p.to)
             })
             .await
@@ -2634,7 +2634,7 @@ pub async fn dispatch(
             let p: FileDelete = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
                 crate::files::delete_path(&root, &p.path, p.recursive)
             })
             .await
