@@ -306,7 +306,6 @@ pub fn refresh_path_executables_cache() {
 /// as a second command. Descriptions must have at least two words, begin with a capitalized prose
 /// word (not an ALL-CAPS identifier, a known launcher/tool, or an executable on `PATH`), and
 /// contain no flags, paths, assignments, shell quotes, or mid-word colons.
-
 fn looks_like_description_with_executables(line: &str, path_executables: &HashSet<String>) -> bool {
     let words: Vec<&str> = line.split_whitespace().collect();
     if words.len() < 2 {

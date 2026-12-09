@@ -458,7 +458,8 @@ mod tests {
     fn an_unscheduled_probe_thread_does_not_mark_a_healthy_path_unresponsive() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let queued: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::new(Mutex::new(None));
+        type QueuedProbe = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+        let queued: QueuedProbe = Arc::new(Mutex::new(None));
         let spawns = Arc::new(AtomicUsize::new(0));
 
         let ok = responsive_with_spawner(&path, Duration::from_millis(30), |_| {}, {
