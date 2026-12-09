@@ -209,8 +209,22 @@ pub fn drive_launchd_start(
     domain: &str,
     plist: &Path,
     plist_exists: bool,
-    mut run: impl FnMut(&[&str]) -> Result<String>,
+    run: impl FnMut(&[&str]) -> Result<String>,
 ) -> Result<()> {
+    drive_launchd_start_with_retry(domain, plist, plist_exists, run, std::thread::sleep)
+}
+
+pub fn drive_launchd_start_with_retry(
+    domain: &str,
+    plist: &Path,
+    plist_exists: bool,
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    // `launchctl bootout` returns before launchd finishes tearing down the job slot, so an
+    // immediate `bootstrap` can fail transiently with EIO ("5: Input/output error"). Retry across
+    // a 3.0s total window before surfacing an error.
+    const BOOTSTRAP_RETRY_DELAYS_MS: [u64; 5] = [250, 500, 500, 750, 1000];
     let target = format!("{domain}/{LABEL}");
     match run(&["kickstart", "-k", &target]) {
         Ok(_) => Ok(()),
@@ -219,11 +233,25 @@ pub fn drive_launchd_start(
                 return Err(err);
             }
             let plist_str = plist.to_string_lossy();
-            run(&["bootstrap", domain, plist_str.as_ref()])?;
-            // Do not pass `-k` on a freshly bootstrapped `RunAtLoad` job, which would kill the
-            // process launchd just started.
-            let _ = run(&["kickstart", &target]);
-            Ok(())
+            let mut attempt = 0usize;
+            loop {
+                match run(&["bootstrap", domain, plist_str.as_ref()]) {
+                    Ok(_) => {
+                        // Do not pass `-k` on a freshly bootstrapped `RunAtLoad` job, which would
+                        // kill the process launchd just started.
+                        let _ = run(&["kickstart", &target]);
+                        return Ok(());
+                    }
+                    Err(err) => {
+                        if let Some(&delay_ms) = BOOTSTRAP_RETRY_DELAYS_MS.get(attempt) {
+                            attempt += 1;
+                            sleep(std::time::Duration::from_millis(delay_ms));
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -866,5 +894,98 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("Could not find service"));
+    }
+
+    #[test]
+    fn drive_launchd_start_retries_bootstrap_after_recent_bootout() {
+        let plist = Path::new("/Users/u/Library/LaunchAgents/com.repomon.daemon.plist");
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let mut sleeps: Vec<std::time::Duration> = Vec::new();
+        let mut bootstrap_attempts = 0usize;
+
+        drive_launchd_start_with_retry(
+            "gui/501",
+            plist,
+            true,
+            |args| {
+                calls.push(args.iter().map(|s| (*s).to_string()).collect());
+                if args.first().copied() == Some("kickstart") && args.contains(&"-k") {
+                    Err(Error::Other("Could not find service".into()))
+                } else if args.first().copied() == Some("bootstrap") {
+                    bootstrap_attempts += 1;
+                    if bootstrap_attempts <= 2 {
+                        Err(Error::Other(
+                            "launchctl bootstrap failed: 5: Input/output error".into(),
+                        ))
+                    } else {
+                        Ok(String::new())
+                    }
+                } else {
+                    Ok(String::new())
+                }
+            },
+            |delay| sleeps.push(delay),
+        )
+        .expect("bootstrap should succeed on the 3rd attempt after transient bootout errors");
+
+        assert_eq!(
+            sleeps,
+            vec![
+                std::time::Duration::from_millis(250),
+                std::time::Duration::from_millis(500),
+            ]
+        );
+        assert_eq!(
+            calls,
+            vec![
+                vec!["kickstart", "-k", "gui/501/com.repomon.daemon"],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/u/Library/LaunchAgents/com.repomon.daemon.plist",
+                ],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/u/Library/LaunchAgents/com.repomon.daemon.plist",
+                ],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/u/Library/LaunchAgents/com.repomon.daemon.plist",
+                ],
+                vec!["kickstart", "gui/501/com.repomon.daemon"],
+            ]
+        );
+
+        let mut fail_sleeps: Vec<std::time::Duration> = Vec::new();
+        let mut fail_bootstraps = 0usize;
+        let err = drive_launchd_start_with_retry(
+            "gui/501",
+            plist,
+            true,
+            |args| {
+                if args.first().copied() == Some("bootstrap") {
+                    fail_bootstraps += 1;
+                    Err(Error::Other(format!("bootstrap failed #{fail_bootstraps}")))
+                } else {
+                    Err(Error::Other("Could not find service".into()))
+                }
+            },
+            |delay| fail_sleeps.push(delay),
+        )
+        .unwrap_err();
+        assert_eq!(fail_bootstraps, 6);
+        assert!(err.to_string().contains("bootstrap failed #6"));
+        assert_eq!(
+            fail_sleeps,
+            vec![
+                std::time::Duration::from_millis(250),
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(750),
+                std::time::Duration::from_millis(1000),
+            ]
+        );
     }
 }

@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use repomon_core::client::DaemonClient;
@@ -140,9 +140,43 @@ pub fn launch_message(error: &repomon_core::launch::DaemonLaunchError) -> String
     }
 }
 
+struct ManualStopResetGuard<'a>(&'a AtomicBool);
+
+impl Drop for ManualStopResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn run_managed_service_restart<S, W, WF, T, SL, SLF>(
+    manual_stop: &AtomicBool,
+    stop: S,
+    wait_unreachable: W,
+    mut start: T,
+    mut sleep: SL,
+) -> Result<(), String>
+where
+    S: FnOnce(),
+    W: FnOnce() -> WF,
+    WF: std::future::Future<Output = ()>,
+    T: FnMut() -> Result<(), String>,
+    SL: FnMut(Duration) -> SLF,
+    SLF: std::future::Future<Output = ()>,
+{
+    let _reset_manual_stop = ManualStopResetGuard(manual_stop);
+    stop();
+    wait_unreachable().await;
+    if start().is_err() {
+        sleep(Duration::from_millis(500)).await;
+        start()?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.manual_stop.store(true, Ordering::SeqCst);
+    let reset_manual_stop = ManualStopResetGuard(&state.manual_stop);
     let endpoint = state.endpoint().to_string();
     let service_managed = is_service_managed();
 
@@ -156,17 +190,25 @@ pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Resul
         wait_until_unreachable(&socket, Duration::from_secs(3)).await;
     }
 
-    if service_managed {
-        let _ = service::stop();
-        wait_until_unreachable(&socket, Duration::from_secs(3)).await;
-        service::start().map_err(|e| e.to_string())?;
+    let result = if service_managed {
+        run_managed_service_restart(
+            &state.manual_stop,
+            || {
+                let _ = service::stop();
+            },
+            || wait_until_unreachable(&socket, Duration::from_secs(3)),
+            || service::start().map_err(|e| e.to_string()),
+            tokio::time::sleep,
+        )
+        .await
     } else {
         let _ = repomon_core::launch::spawn_and_watch_boot(&socket, BOOT_WATCH_WINDOW).await;
-    }
+        Ok(())
+    };
 
-    state.manual_stop.store(false, Ordering::SeqCst);
+    drop(reset_manual_stop);
     publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -242,6 +284,66 @@ mod tests {
                 service_managed: true,
                 status: "stopped".into(),
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_restart_retries_start_and_clears_manual_stop_on_failure() {
+        // Case A: stop runs, start fails once then succeeds on retry -> Ok(()) and manual_stop=false.
+        let manual_stop_a = AtomicBool::new(true);
+        let mut stop_calls_a = 0usize;
+        let mut start_calls_a = 0usize;
+        let mut sleeps_a = Vec::new();
+        let res_a = run_managed_service_restart(
+            &manual_stop_a,
+            || stop_calls_a += 1,
+            || std::future::ready(()),
+            || {
+                start_calls_a += 1;
+                if start_calls_a == 1 {
+                    Err("transient bootout error".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |d| {
+                sleeps_a.push(d);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(res_a, Ok(()));
+        assert_eq!(stop_calls_a, 1);
+        assert_eq!(start_calls_a, 2);
+        assert_eq!(sleeps_a, vec![Duration::from_millis(500)]);
+        assert!(!manual_stop_a.load(Ordering::SeqCst));
+
+        // Case B: stop runs, start fails on all attempts -> Err(...) and manual_stop=false.
+        let manual_stop_b = AtomicBool::new(true);
+        let mut stop_calls_b = 0usize;
+        let mut start_calls_b = 0usize;
+        let mut sleeps_b = Vec::new();
+        let res_b = run_managed_service_restart(
+            &manual_stop_b,
+            || stop_calls_b += 1,
+            || std::future::ready(()),
+            || {
+                start_calls_b += 1;
+                Err(format!("start attempt {start_calls_b} failed"))
+            },
+            |d| {
+                sleeps_b.push(d);
+                std::future::ready(())
+            },
+        )
+        .await;
+        assert_eq!(res_b, Err("start attempt 2 failed".into()));
+        assert_eq!(stop_calls_b, 1);
+        assert_eq!(start_calls_b, 2);
+        assert_eq!(sleeps_b, vec![Duration::from_millis(500)]);
+        assert!(
+            !manual_stop_b.load(Ordering::SeqCst),
+            "manual_stop must be cleared even when restart fails so the health loop can reconnect"
         );
     }
 }
