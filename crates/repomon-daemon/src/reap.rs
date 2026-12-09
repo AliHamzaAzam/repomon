@@ -207,6 +207,34 @@ pub(crate) async fn kill_and_forget(ctx: &Ctx, window: &str) {
     ctx.invalidate_overlay().await;
 }
 
+async fn snapshot_controller_creds(store: &repomon_core::Store) -> Vec<(String, String)> {
+    store
+        .active_window_bound_controller_credentials()
+        .await
+        .unwrap_or_default()
+}
+
+async fn revoke_stale_controller_credentials(
+    store: &repomon_core::Store,
+    pre_probe_creds: Vec<(String, String)>,
+    windows: &[Win],
+) {
+    let live_window_names: HashSet<&str> = windows.iter().map(|w| w.name.as_str()).collect();
+    let stale_hashes: Vec<String> = pre_probe_creds
+        .into_iter()
+        .filter_map(|(token_hash, win)| {
+            if live_window_names.contains(win.as_str()) {
+                None
+            } else {
+                Some(token_hash)
+            }
+        })
+        .collect();
+    let _ = store
+        .revoke_controller_credential_hashes(stale_hashes)
+        .await;
+}
+
 /// Confirms orphan candidates, kills their windows, and invalidates liveness caches.
 pub async fn reap_orphan_windows(ctx: &Ctx) {
     // Any of these failing leaves the sweep without the facts it needs. Skip it: the next one
@@ -223,6 +251,7 @@ pub async fn reap_orphan_windows(ctx: &Ctx) {
     let lane_count = lanes.len();
     let recorded: Vec<(LaneId, RepoId)> = recorded.iter().map(|m| (m.id, m.repo_id)).collect();
     let registered: HashSet<RepoId> = repos.iter().map(|r| r.id).collect();
+    let pre_probe_creds = snapshot_controller_creds(&ctx.store).await;
 
     let tmux = ctx.backend.clone();
     // Path resolution touches the disk for every lane and every window, so it shares the
@@ -273,11 +302,7 @@ pub async fn reap_orphan_windows(ctx: &Ctx) {
     *ctx.saw_managed_windows.lock().await = true;
     *ctx.session_loss_confirm.lock().await = 0;
     // Revoke any window-bound controller credentials whose tmux window exited naturally.
-    let live_window_names: HashSet<String> = windows.iter().map(|w| w.name.clone()).collect();
-    let _ = ctx
-        .store
-        .revoke_controller_credentials_not_in(live_window_names)
-        .await;
+    revoke_stale_controller_credentials(&ctx.store, pre_probe_creds, &windows).await;
 
     // Verify database-based ownership before every destructive sweep so another daemon cannot reap
     // this server’s windows.
@@ -589,5 +614,67 @@ mod tests {
         let (count, fire) = advance_session_loss(0, false);
         assert!(!fire);
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn controller_spawned_between_reap_snapshot_and_revocation_survives() {
+        let store = repomon_core::Store::open_in_memory().unwrap();
+        let c1_stale = store
+            .create_controller_credential(Some(1), Some("lane-stale".into()), 10, false)
+            .await
+            .unwrap();
+        let c2_unbound = store
+            .create_controller_credential(Some(2), None, 10, false)
+            .await
+            .unwrap();
+        let c4_live = store
+            .create_controller_credential(Some(4), Some("lane-live".into()), 10, false)
+            .await
+            .unwrap();
+
+        let pre_probe_creds = snapshot_controller_creds(&store).await;
+
+        // Simulate agent.spawn / orchestrator.start minting and binding a new controller window
+        // while the reaper's blocking tmux probe is in flight.
+        let c3_new = store
+            .create_controller_credential(Some(3), Some("lane-new".into()), 10, false)
+            .await
+            .unwrap();
+
+        let windows = vec![idle("lane-live", "/repo")];
+        revoke_stale_controller_credentials(&store, pre_probe_creds, &windows).await;
+
+        assert!(
+            store
+                .resolve_controller_credential(c1_stale)
+                .await
+                .unwrap()
+                .is_none(),
+            "stale window-bound credential present before probe must be revoked"
+        );
+        assert!(
+            store
+                .resolve_controller_credential(c2_unbound)
+                .await
+                .unwrap()
+                .is_some(),
+            "unbound controller credential must survive"
+        );
+        assert!(
+            store
+                .resolve_controller_credential(c4_live)
+                .await
+                .unwrap()
+                .is_some(),
+            "live window-bound controller credential must survive"
+        );
+        assert!(
+            store
+                .resolve_controller_credential(c3_new)
+                .await
+                .unwrap()
+                .is_some(),
+            "controller credential minted between probe snapshot and revocation must survive"
+        );
     }
 }

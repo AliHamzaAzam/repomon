@@ -1287,6 +1287,46 @@ impl Store {
         .await
     }
 
+    /// Snapshot `(token_hash, window)` for all active window-bound controller credentials.
+    pub async fn active_window_bound_controller_credentials(
+        &self,
+    ) -> Result<Vec<(String, String)>> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT token_hash, window FROM mcp_identities
+                 WHERE role = 'controller' AND revoked_at IS NULL AND window IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Revoke only the specified active controller credential hashes.
+    pub async fn revoke_controller_credential_hashes(
+        &self,
+        token_hashes: Vec<String>,
+    ) -> Result<()> {
+        if token_hashes.is_empty() {
+            return Ok(());
+        }
+        self.call(move |c| {
+            let now = to_iso(&Utc::now());
+            for token_hash in token_hashes {
+                c.execute(
+                    "UPDATE mcp_identities SET revoked_at = ?2
+                     WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                    params![token_hash, now],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// Validate, thread, rate-limit, and atomically store one message.
     pub async fn send_message(
         &self,

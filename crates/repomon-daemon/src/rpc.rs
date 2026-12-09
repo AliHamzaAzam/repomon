@@ -3796,7 +3796,7 @@ pub async fn dispatch(
                 ctx.store
                     .create_controller_credential(
                         Some(p.lane_id),
-                        Some(expected_window.clone()),
+                        None,
                         crate::roles::DEFAULT_CONTROLLER_MAX_ACTIONS,
                         false,
                     )
@@ -3805,6 +3805,7 @@ pub async fn dispatch(
             } else {
                 String::new()
             };
+            let controller_token_for_bind = controller_token.clone();
             let socket = {
                 let config = ctx.config.read().await;
                 repomon_core::config::socket_path(&config)
@@ -3899,6 +3900,12 @@ pub async fn dispatch(
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
                         .await;
+                    if !controller_token_for_bind.is_empty() {
+                        let _ = ctx
+                            .store
+                            .revoke_controller_credential(controller_token_for_bind)
+                            .await;
+                    }
                     // The agent came up under a name its identity and bridge config were not
                     // written for. Left running it would be live but untracked.
                     crate::reap::kill_and_forget(ctx, &window).await;
@@ -3912,9 +3919,24 @@ pub async fn dispatch(
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
                         .await;
+                    if !controller_token_for_bind.is_empty() {
+                        let _ = ctx
+                            .store
+                            .revoke_controller_credential(controller_token_for_bind)
+                            .await;
+                    }
                     return Err(internal(error));
                 }
             };
+            if !controller_token_for_bind.is_empty() {
+                if let Err(error) = ctx
+                    .store
+                    .set_controller_credential_window(controller_token_for_bind, window.clone())
+                    .await
+                {
+                    tracing::warn!(%window, %error, "could not bind the controller credential to its window");
+                }
+            }
             if let Ok(Some(fingerprint)) = tokio::task::spawn_blocking({
                 let backend = ctx.backend.clone();
                 let window = window.clone();
