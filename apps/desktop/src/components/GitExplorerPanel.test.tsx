@@ -225,7 +225,7 @@ describe("GitExplorerPanel", () => {
 
     expect(await screen.findByText("last known")).toHaveAttribute(
       "title",
-      "Showing last confirmed state while the folder or probe recovers.",
+      "This folder is not answering. Showing what was last known.",
     );
   });
 

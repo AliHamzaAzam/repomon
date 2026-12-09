@@ -647,56 +647,6 @@ function App(props: AppProps) {
     return [shown, "Agents keep running in tmux."].filter(Boolean).join(" ");
   };
 
-  // One source of truth for sidebar header and footer repo/lane counts. When hidden repos or
-  // controller lanes make the visible sidebar subset smaller than the daemon's tracked total,
-  // both surfaces show matching visible/total counts and the same tooltip breakdown.
-  const fleetSummary = createMemo(() => {
-    const visibleRepos = fleet.visibleRepos().length;
-    const visibleLanes = fleet.fleetLanes().length;
-    const hiddenRepos = fleet.hiddenRepos().length;
-    const daemonRepos = daemonStats.status()?.repos ?? 0;
-    const totalRepos = fleet.synced()
-      ? Math.max(fleet.repos().length, daemonRepos)
-      : daemonRepos;
-    const totalLanes = fleet.lanes().length;
-    const hiddenLanes = Math.max(0, totalLanes - fleet.unhiddenLanes().length);
-    const controllerLanes = fleet.controllerLanes().length;
-    const hasDifference = visibleRepos !== totalRepos || visibleLanes !== totalLanes;
-
-    const repoCountLabel = visibleRepos === totalRepos
-      ? plural(totalRepos, "repo")
-      : `${visibleRepos}/${totalRepos} ${totalRepos === 1 ? "repo" : "repos"}`;
-    const laneCountLabel = visibleLanes === totalLanes
-      ? plural(totalLanes, "lane")
-      : `${visibleLanes}/${totalLanes} ${totalLanes === 1 ? "lane" : "lanes"}`;
-    const label = `${repoCountLabel} · ${laneCountLabel}`;
-
-    const breakdown: string[] = [
-      `Sidebar: ${plural(visibleRepos, "visible repo")} · ${plural(visibleLanes, "lane")}`,
-    ];
-    if (hiddenRepos > 0) {
-      breakdown.push(
-        `Hidden: ${plural(hiddenRepos, "repo")}${hiddenLanes > 0 ? ` (${plural(hiddenLanes, "lane")})` : ""}`,
-      );
-    }
-    if (controllerLanes > 0) {
-      breakdown.push(`Repomind: ${plural(controllerLanes, "controller lane")}`);
-    }
-    if (hasDifference) {
-      breakdown.push(`Daemon total: ${plural(totalRepos, "repo")} · ${plural(totalLanes, "lane")}`);
-    }
-
-    return {
-      visibleRepos,
-      visibleLanes,
-      hiddenRepos,
-      totalRepos,
-      totalLanes,
-      label,
-      title: breakdown.join("\n"),
-    };
-  });
-
   // Toasts: a failed action, and the one-line notice for a lane that stopped being reported.
   // Fleet load failures are not toasts; the strip above owns them, so a struggling daemon does
   // not raise a new alert on every poll.
@@ -1006,16 +956,13 @@ function App(props: AppProps) {
         >
           <div class="panel-header">
             <span class="section-label">Fleet</span>
-            <span
-              class="min-w-0 truncate font-mono text-[10px] text-muted"
-              title={fleet.synced() ? fleetSummary().title : undefined}
-            >
+            <span class="font-mono text-[10px] text-muted">
               {/* No counts before the first snapshot: "0 repos" would be a guess, not a fact. */}
               {!fleet.synced()
                 ? ""
                 : degraded() && asOf()
-                  ? `${plural(fleetSummary().visibleLanes, "lane")} · as of ${asOf()}`
-                  : fleetSummary().label}
+                  ? `${plural(fleet.fleetLanes().length, "lane")} · as of ${asOf()}`
+                  : `${plural(fleet.visibleRepos().length, "repo")} · ${plural(fleet.fleetLanes().length, "lane")}`}
             </span>
           </div>
           <FleetSidebar
@@ -1203,11 +1150,12 @@ function App(props: AppProps) {
           <Show when={daemonStats.status()}>
             {(daemon) => (
               <>
-                {/* Unified with the sidebar header: shows visible/total when hidden repos or
-                    controller lanes make them differ, with the full breakdown in the tooltip. */}
-                <span title={fleet.synced() ? fleetSummary().title : undefined}>
+                {/* Lanes are the listed ones, what the sidebar counts: the daemon's own count is
+                    database rows, long-gone lanes included. Until the fleet has loaded there is
+                    no listed count to show. */}
+                <span>
                   {fleet.synced()
-                    ? fleetSummary().label
+                    ? `${plural(daemon().repos, "repo")} / ${plural(fleet.lanes().length, "lane")}`
                     : plural(daemon().repos, "repo")}
                 </span>
                 <span>Uptime {formatUptime(daemonStats.uptimeSecs())}</span>

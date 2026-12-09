@@ -342,7 +342,7 @@ describe("fleet sidebar hiding", () => {
 
     const marks = screen.getAllByText("last known");
     expect(marks).toHaveLength(1);
-    expect(marks[0]).toHaveAttribute("title", "Showing last confirmed state while the folder or probe recovers.");
+    expect(marks[0]).toHaveAttribute("title", "This folder is not answering. Showing what was last known.");
   });
 
   it("marks a minimized lane shown from last-known state", () => {
@@ -355,7 +355,7 @@ describe("fleet sidebar hiding", () => {
     render(() => <FleetSidebar fleet={fleet} actions={actions} />);
 
     expect(screen.getByLabelText("Expand lane feat-x")).toBeInTheDocument();
-    expect(screen.getByText("last known")).toHaveAttribute("title", "Showing last confirmed state while the folder or probe recovers.");
+    expect(screen.getByText("last known")).toHaveAttribute("title", "This folder is not answering. Showing what was last known.");
     localStorage.removeItem("repomon:collapsed-lanes");
   });
 
