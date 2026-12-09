@@ -13,6 +13,8 @@ class StressLastKnownViolationTests(unittest.TestCase):
             ("tmux_slow", stress.SCENARIOS["tmux_slow"], 2, 10, 2),
             ("tmux_hang", stress.SCENARIOS["tmux_hang"], 1, 10, 1),
             ("tmux_flaky", stress.SCENARIOS["tmux_flaky"], 1, 10, 1),
+            ("cpu_hogs", stress.SCENARIOS["cpu_hogs"], 3, 10, 2),
+            ("starved_band", stress.SCENARIOS["starved_band"], 4, 10, 3),
         ]
         for phase, faults, samples, ok_count, max_lk in cases:
             with self.subTest(phase=phase):
@@ -21,18 +23,6 @@ class StressLastKnownViolationTests(unittest.TestCase):
                 )
                 self.assertIsNotNone(res)
                 self.assertIn(phase, res)
-
-    def test_cpu_hogs_is_exempt_from_last_known_violation(self):
-        res = stress.check_healthy_last_known_violation(
-            "cpu_hogs", stress.SCENARIOS["cpu_hogs"], 3, 10, 2
-        )
-        self.assertIsNone(res)
-
-    def test_starved_band_is_exempt_from_last_known_violation(self):
-        res = stress.check_healthy_last_known_violation(
-            "starved_band", stress.SCENARIOS["starved_band"], 4, 10, 3
-        )
-        self.assertIsNone(res)
 
     def test_git_flaky_is_exempt_from_last_known_violation(self):
         res = stress.check_healthy_last_known_violation(
