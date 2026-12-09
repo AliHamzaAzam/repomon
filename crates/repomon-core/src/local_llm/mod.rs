@@ -43,7 +43,15 @@ fn pin_for(repo: &str, file: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
+#[cfg(test)]
+static HASH_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+static TEST_HASH_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn sha256_hex_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String> {
+    #[cfg(test)]
+    HASH_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
@@ -61,29 +69,96 @@ fn sha256_hex_reader<R: std::io::Read>(reader: &mut R) -> std::io::Result<String
         .collect())
 }
 
-fn sha256_hex(path: &std::path::Path) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
-    sha256_hex_reader(&mut file)
+#[derive(Clone)]
+struct VerifiedDescriptor {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    expected: String,
 }
 
-/// Checks `path` against `expected`.
-fn verify_sha256(path: &std::path::Path, expected: &str) -> Result<()> {
-    let actual = sha256_hex(path)
-        .map_err(|e| Error::LocalLlm(format!("Failed to hash {}: {e}", path.display())))?;
-    if !actual.eq_ignore_ascii_case(expected) {
-        return Err(Error::LocalLlm(format!(
-            "{} does not match the expected SHA-256 (got {actual}); refusing to load it. \
-             Delete the file to download it again.",
-            path.display()
-        )));
+static VERIFIED: std::sync::Mutex<Vec<VerifiedDescriptor>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn descriptor_identity(
+    file: &File,
+) -> std::io::Result<(u64, u64, u64, Option<std::time::SystemTime>)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino(), meta.len(), meta.modified().ok()))
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct FileTime {
+    low_date_time: u32,
+    high_date_time: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetFileInformationByHandle(
+        hfile: isize,
+        lpfileinformation: *mut ByHandleFileInformation,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn descriptor_identity(
+    file: &File,
+) -> std::io::Result<(u64, u64, u64, Option<std::time::SystemTime>)> {
+    use std::os::windows::io::AsRawHandle;
+    let meta = file.metadata()?;
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    let ok =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle() as isize, info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    let info = unsafe { info.assume_init() };
+    let dev = u64::from(info.volume_serial_number);
+    let ino = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    Ok((dev, ino, meta.len(), meta.modified().ok()))
 }
 
-/// Hashes an already-open `File` descriptor against `expected` and rewinds it to 0 so the exact
-/// verified bytes are parsed without a verify-then-reopen TOCTOU window in the shared HF cache.
+/// Hashes an already-open `File` descriptor against `expected` (caching verified `(dev, ino,
+/// len, mtime)` descriptors) and rewinds it to 0 so the exact verified bytes are parsed without a
+/// verify-then-reopen TOCTOU window in the shared HF cache.
 fn verify_open_file_sha256(file: &mut File, path: &std::path::Path, expected: &str) -> Result<()> {
     use std::io::{Seek, SeekFrom};
+    let (dev, ino, len, mtime) = descriptor_identity(file)
+        .map_err(|e| Error::LocalLlm(format!("Failed to stat {}: {e}", path.display())))?;
+    {
+        let cache = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.iter().any(|entry| {
+            entry.dev == dev
+                && entry.ino == ino
+                && entry.len == len
+                && entry.mtime == mtime
+                && expected.eq_ignore_ascii_case(&entry.expected)
+        }) {
+            file.seek(SeekFrom::Start(0)).map_err(|e| {
+                Error::LocalLlm(format!("Failed to rewind {}: {e}", path.display()))
+            })?;
+            return Ok(());
+        }
+    }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| Error::LocalLlm(format!("Failed to seek {}: {e}", path.display())))?;
     let actual = sha256_hex_reader(file)
@@ -97,11 +172,25 @@ fn verify_open_file_sha256(file: &mut File, path: &std::path::Path, expected: &s
     }
     file.seek(SeekFrom::Start(0))
         .map_err(|e| Error::LocalLlm(format!("Failed to rewind {}: {e}", path.display())))?;
+    {
+        let mut cache = VERIFIED.lock().unwrap_or_else(|e| e.into_inner());
+        cache.retain(|entry| !(entry.dev == dev && entry.ino == ino));
+        if cache.len() >= 32 {
+            cache.remove(0);
+        }
+        cache.push(VerifiedDescriptor {
+            dev,
+            ino,
+            len,
+            mtime,
+            expected: expected.to_string(),
+        });
+    }
     Ok(())
 }
 
-/// Fetches `file` from `repo`, at the pinned commit and checked against the pinned hash when it
-/// is a default file.
+/// Fetches `file` from `repo` at the pinned commit when it is a default file.
+/// Hash verification happens once on the opened descriptor in [`generate_oneshot`].
 fn fetch_checked(api: &Api, repo: &str, file: &str, what: &str) -> Result<PathBuf> {
     let pin = pin_for(repo, file);
     let handle = match pin {
@@ -115,9 +204,6 @@ fn fetch_checked(api: &Api, repo: &str, file: &str, what: &str) -> Result<PathBu
     let path = handle
         .get(file)
         .map_err(|e| Error::LocalLlm(format!("Failed to retrieve {what} {file}: {e}")))?;
-    if let Some((_, expected)) = pin {
-        verify_sha256(&path, expected)?;
-    }
     Ok(path)
 }
 
@@ -432,6 +518,8 @@ mod tests {
             "tokenizer",
         )
         .unwrap();
+        let mut file = File::open(&path).unwrap();
+        verify_open_file_sha256(&mut file, &path, DEFAULT_TOKENIZER_SHA256).unwrap();
         assert!(path.to_string_lossy().contains(DEFAULT_TOKENIZER_REVISION));
     }
 
@@ -457,24 +545,83 @@ mod tests {
 
     #[test]
     fn a_file_is_loaded_only_when_its_hash_matches_and_is_rechecked_when_it_changes() {
+        let _guard = TEST_HASH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("weights.bin");
         std::fs::write(&path, b"abc").unwrap();
         // SHA-256 of "abc".
         let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        verify_sha256(&path, abc).unwrap();
+        {
+            let mut file = File::open(&path).unwrap();
+            verify_open_file_sha256(&mut file, &path, abc).unwrap();
+        }
         // Remembered: asking again does not fail.
-        verify_sha256(&path, abc).unwrap();
+        {
+            let mut file = File::open(&path).unwrap();
+            verify_open_file_sha256(&mut file, &path, abc).unwrap();
+        }
 
         let wrong = "0000000000000000000000000000000000000000000000000000000000000000";
         let other = dir.path().join("other.bin");
         std::fs::write(&other, b"abc").unwrap();
-        let error = verify_sha256(&other, wrong).unwrap_err();
+        let mut other_file = File::open(&other).unwrap();
+        let error = verify_open_file_sha256(&mut other_file, &other, wrong).unwrap_err();
         assert!(error.to_string().contains("SHA-256"), "{error}");
 
         // A replaced file is hashed again even though it passed before.
         std::fs::write(&path, b"replaced, and longer").unwrap();
-        assert!(verify_sha256(&path, abc).is_err());
+        let mut replaced_file = File::open(&path).unwrap();
+        assert!(verify_open_file_sha256(&mut replaced_file, &path, abc).is_err());
+    }
+
+    #[test]
+    fn open_file_hash_is_cached_by_descriptor_identity_and_rehashed_on_change() {
+        let _guard = TEST_HASH_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.bin");
+        let payload = b"cached-payload-1234";
+        std::fs::write(&path, payload).unwrap();
+        let expected = sha256_hex_reader(&mut File::open(&path).unwrap()).unwrap();
+
+        let original_mtime = filetime::FileTime::from_system_time(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+        );
+
+        let before = HASH_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+        {
+            let mut f1 = File::open(&path).unwrap();
+            verify_open_file_sha256(&mut f1, &path, &expected).unwrap();
+        }
+        {
+            let mut f2 = File::open(&path).unwrap();
+            verify_open_file_sha256(&mut f2, &path, &expected).unwrap();
+        }
+        let after = HASH_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            after - before,
+            1,
+            "second open of unchanged descriptor must hit cache without rehashing"
+        );
+
+        // Atomic rename replacement with identical byte length and restored mtime changes the
+        // inode (or descriptor identity) and must trigger a rehash and fail SHA-256 verification.
+        let staged = dir.path().join("model.bin.tmp");
+        let tampered = b"tampered-payload-99";
+        assert_eq!(tampered.len(), payload.len());
+        std::fs::write(&staged, tampered).unwrap();
+        filetime::set_file_mtime(&staged, original_mtime).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+
+        let before_tamper = HASH_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+        let mut f3 = File::open(&path).unwrap();
+        let err = verify_open_file_sha256(&mut f3, &path, &expected).unwrap_err();
+        let after_tamper = HASH_RUNS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            after_tamper - before_tamper,
+            1,
+            "replaced file with same len and mtime must miss cache and rehash"
+        );
+        assert!(err.to_string().contains("SHA-256"), "{err}");
     }
 
     #[test]
