@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,19 +27,31 @@ const PROBE_WAIT: Duration = Duration::from_millis(1500);
 /// probe still in flight is kept.
 const REMEMBERED: usize = 4096;
 
+/// Maximum concurrent callers permitted to park on an in-flight probe during its initial wait.
+const MAX_WAITERS_PER_PATH: usize = 8;
+
 type ProbeSignal = Arc<(Mutex<bool>, Condvar)>;
+
+struct WaiterGuard(Arc<AtomicUsize>);
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone)]
 enum Health {
     /// Answered at this instant.
     Answered(Instant),
     /// A probe started at `since` with initial wait deadline `deadline`; concurrent callers
-    /// arriving before `deadline` wait on the same signal rather than failing falsely on a healthy
-    /// disk, while callers arriving after `deadline` return `false` immediately.
+    /// arriving before `deadline` wait on the same signal up to `MAX_WAITERS_PER_PATH`, while
+    /// excess callers or callers arriving after `deadline` return `false` immediately.
     Probing {
         since: Instant,
         deadline: Instant,
         signal: ProbeSignal,
+        waiters: Arc<AtomicUsize>,
     },
 }
 
@@ -111,14 +124,34 @@ fn responsive_within(path: &Path, wait: Duration, probe: fn(&Path)) -> bool {
         match known.get(path) {
             Some(Health::Answered(at)) if now.duration_since(*at) < TRUST_FOR => return true,
             // One parked thread per hung path, never one per question. Callers arriving while the
-            // probe is still inside its initial wait share that probe instead of failing falsely.
+            // probe is still inside its initial wait share that probe up to `MAX_WAITERS_PER_PATH`
+            // instead of failing falsely, while excess callers fail fast without parking.
             Some(Health::Probing {
-                deadline, signal, ..
+                deadline,
+                signal,
+                waiters,
+                ..
             }) => {
                 let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
                     return false;
                 }
+                let mut current = waiters.load(Ordering::Acquire);
+                loop {
+                    if current >= MAX_WAITERS_PER_PATH {
+                        return false;
+                    }
+                    match waiters.compare_exchange_weak(
+                        current,
+                        current + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(observed) => current = observed,
+                    }
+                }
+                let _waiter = WaiterGuard(Arc::clone(waiters));
                 let shared = Arc::clone(signal);
                 drop(known);
                 return wait_for_probe(&shared, remaining);
@@ -135,6 +168,7 @@ fn responsive_within(path: &Path, wait: Duration, probe: fn(&Path)) -> bool {
                 since: now,
                 deadline: now + wait,
                 signal: Arc::clone(&signal),
+                waiters: Arc::new(AtomicUsize::new(0)),
             },
         );
         signal
@@ -246,5 +280,69 @@ mod tests {
             assert!(Instant::now() < deadline, "the path never recovered");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn excess_concurrent_callers_during_initial_hang_window_do_not_park() {
+        static GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
+        fn gated_probe(_: &Path) {
+            let (lock, cvar) = GATE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+            let guard = lock.lock().unwrap();
+            drop(cvar.wait_while(guard, |released| !*released).unwrap());
+        }
+        // Reset gate before starting.
+        {
+            let (lock, _) = GATE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+            *lock.lock().unwrap() = false;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let total = 24usize;
+        let barrier = Arc::new(std::sync::Barrier::new(total));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let handles: Vec<_> = (0..total)
+            .map(|_| {
+                let p = path.clone();
+                let b = Arc::clone(&barrier);
+                let tx = done_tx.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let started = Instant::now();
+                    let ok = responsive_within(&p, Duration::from_secs(5), gated_probe);
+                    let elapsed = started.elapsed();
+                    let _ = tx.send((ok, elapsed));
+                    (ok, elapsed)
+                })
+            })
+            .collect();
+        drop(done_tx);
+
+        // Wait 300ms while the probe is gated so fast-failing excess callers complete immediately
+        // while parked callers stay blocked on the probe.
+        std::thread::sleep(Duration::from_millis(300));
+        let mut fast_false = 0usize;
+        while let Ok((ok, elapsed)) = done_rx.try_recv() {
+            if !ok && elapsed < Duration::from_millis(50) {
+                fast_false += 1;
+            }
+        }
+
+        // Release the gated probe so the remaining parked callers unblock cleanly.
+        {
+            let (lock, cvar) = GATE.get_or_init(|| (Mutex::new(false), Condvar::new()));
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        for handle in handles {
+            let _ = handle.join().unwrap();
+        }
+
+        let min_fast_false = total - 1 - MAX_WAITERS_PER_PATH;
+        assert!(
+            fast_false >= min_fast_false,
+            "expected at least {min_fast_false} excess callers to return false in <50ms, got {fast_false}"
+        );
     }
 }
