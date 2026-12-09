@@ -3793,7 +3793,8 @@ pub async fn dispatch(
             // the controller. Every other lane gets the variable set empty, so nothing inherited
             // from the daemon's own environment can stand in for one.
             let controller_token = if is_controller {
-                ctx.store
+                match ctx
+                    .store
                     .create_controller_credential(
                         Some(p.lane_id),
                         None,
@@ -3801,7 +3802,16 @@ pub async fn dispatch(
                         false,
                     )
                     .await
-                    .map_err(internal)?
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        let _ = ctx
+                            .store
+                            .revoke_mcp_identity_for_window(expected_window.clone())
+                            .await;
+                        return Err(internal(error));
+                    }
+                }
             } else {
                 String::new()
             };
@@ -3811,7 +3821,22 @@ pub async fn dispatch(
                 repomon_core::config::socket_path(&config)
             };
             let command = if matches!(kind, AgentKind::ClaudeCode | AgentKind::Codex) {
-                let mcp_config = write_agent_mcp_config(&expected_window).map_err(internal)?;
+                let mcp_config = match write_agent_mcp_config(&expected_window) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let _ = ctx
+                            .store
+                            .revoke_mcp_identity_for_window(expected_window.clone())
+                            .await;
+                        if !controller_token_for_bind.is_empty() {
+                            let _ = ctx
+                                .store
+                                .revoke_controller_credential(controller_token_for_bind)
+                                .await;
+                        }
+                        return Err(internal(error));
+                    }
+                };
                 attach_agent_mcp(plan.command, &kind, &mcp_config)
             } else {
                 plan.command
@@ -3836,7 +3861,20 @@ pub async fn dispatch(
                 ("REPOMON_MCP_IDENTITY_TOKEN".into(), identity_token),
                 (crate::roles::CONTROLLER_TOKEN_ENV.into(), controller_token),
             ]);
-            configure_backend_mcp(&kind, &mut spec, boot.as_deref()).map_err(internal)?;
+            if let Err(error) = configure_backend_mcp(&kind, &mut spec, boot.as_deref()) {
+                remove_agent_mcp_config(&expected_window);
+                let _ = ctx
+                    .store
+                    .revoke_mcp_identity_for_window(expected_window.clone())
+                    .await;
+                if !controller_token_for_bind.is_empty() {
+                    let _ = ctx
+                        .store
+                        .revoke_controller_credential(controller_token_for_bind)
+                        .await;
+                }
+                return Err(internal(error));
+            }
             let inject = plan.effort_inject;
             spec = crate::spawn_input::task_spec(spec, &kind, task.as_deref());
             let tmux = ctx.backend.clone();
@@ -3844,7 +3882,7 @@ pub async fn dispatch(
             let kind_str = kind.as_str().into_owned();
             let delivery_kind = kind.clone();
             let cleanup_spec = spec.clone();
-            let spawned = tokio::task::spawn_blocking(
+            let spawned = match tokio::task::spawn_blocking(
                 move || -> repomon_core::Result<(String, Vec<String>)> {
                     let window = tmux.spawn_for_launch(lane, &spec)?;
                     let _ = tmux.set_window_agent_kind(&window, &kind_str);
@@ -3893,14 +3931,29 @@ pub async fn dispatch(
                 },
             )
             .await
-            .map_err(|e| {
-                repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
-                internal(e)
-            })?;
+            {
+                Ok(res) => res,
+                Err(error) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    remove_agent_mcp_config(&expected_window);
+                    let _ = ctx
+                        .store
+                        .revoke_mcp_identity_for_window(expected_window.clone())
+                        .await;
+                    if !controller_token_for_bind.is_empty() {
+                        let _ = ctx
+                            .store
+                            .revoke_controller_credential(controller_token_for_bind)
+                            .await;
+                    }
+                    return Err(internal(error));
+                }
+            };
             let (window, spawn_warnings) = match spawned {
                 Ok((window, warnings)) if window == expected_window => (window, warnings),
                 Ok((window, _)) => {
                     repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    remove_agent_mcp_config(&expected_window);
                     let _ = ctx
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
@@ -3920,6 +3973,7 @@ pub async fn dispatch(
                 }
                 Err(error) => {
                     repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    remove_agent_mcp_config(&expected_window);
                     tracing::error!(lane_id = p.lane_id, agent = %p.agent, window = %expected_window, %error, "agent.spawn failed");
                     let _ = ctx
                         .store
@@ -3937,10 +3991,29 @@ pub async fn dispatch(
             if !controller_token_for_bind.is_empty() {
                 if let Err(error) = ctx
                     .store
-                    .set_controller_credential_window(controller_token_for_bind, window.clone())
+                    .set_controller_credential_window(
+                        controller_token_for_bind.clone(),
+                        window.clone(),
+                    )
                     .await
                 {
-                    tracing::warn!(%window, %error, "could not bind the controller credential to its window");
+                    tracing::warn!(
+                        %window,
+                        %error,
+                        "could not bind the controller credential to its window; rolling back spawn"
+                    );
+                    let _ = ctx
+                        .store
+                        .revoke_controller_credential(controller_token_for_bind)
+                        .await;
+                    let _ = ctx
+                        .store
+                        .revoke_mcp_identity_for_window(window.clone())
+                        .await;
+                    remove_agent_mcp_config(&expected_window);
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    crate::reap::kill_and_forget(ctx, &window).await;
+                    return Err(internal(error));
                 }
             }
             if let Ok(Some(fingerprint)) = tokio::task::spawn_blocking({
@@ -9203,6 +9276,13 @@ fn write_agent_mcp_config(window: &str) -> std::io::Result<PathBuf> {
             .as_bytes(),
     )?;
     Ok(path)
+}
+
+fn remove_agent_mcp_config(window: &str) {
+    let path = repomon_core::config::config_dir()
+        .join("agent-mcp")
+        .join(format!("{window}.json"));
+    let _ = std::fs::remove_file(path);
 }
 
 fn attach_agent_mcp(command: String, kind: &AgentKind, mcp_config: &Path) -> String {
@@ -14514,5 +14594,363 @@ mod tests {
 
         let res = dispatch(&ctx, &sess, "daemon.status", None).await.unwrap();
         assert_eq!(res["protocol_revision"], json!(2));
+    }
+
+    #[tokio::test]
+    async fn agent_spawn_revokes_controller_credential_on_pre_spawn_and_bind_failures() {
+        struct SpawnMockBackend {
+            windows: std::sync::Mutex<Vec<String>>,
+            panic_on_spawn: std::sync::atomic::AtomicBool,
+        }
+
+        impl repomon_core::SessionBackend for SpawnMockBackend {
+            fn available(&self) -> bool {
+                true
+            }
+            fn label(&self) -> String {
+                "spawn-mock".to_string()
+            }
+            fn session_exists(&self) -> bool {
+                true
+            }
+            fn claim_or_verify_owner(&self, _me: &str) -> repomon_core::agent::backend::OwnerState {
+                repomon_core::agent::backend::OwnerState::Owned
+            }
+            fn list_windows(&self) -> repomon_core::Result<Vec<String>> {
+                Ok(self.windows.lock().unwrap().clone())
+            }
+            fn list_windows_with_activity(
+                &self,
+            ) -> repomon_core::Result<Vec<repomon_core::agent::backend::WindowActivity>>
+            {
+                Ok(vec![])
+            }
+            fn spawn(
+                &self,
+                lane: repomon_core::model::LaneId,
+                _spec: &repomon_core::agent::backend::SpawnSpec,
+            ) -> repomon_core::Result<String> {
+                if self
+                    .panic_on_spawn
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    panic!("simulated spawn_blocking panic");
+                }
+                let win = format!("lane-{lane}");
+                self.windows.lock().unwrap().push(win.clone());
+                Ok(win)
+            }
+            fn spawn_named(
+                &self,
+                window: &str,
+                _spec: &repomon_core::agent::backend::SpawnSpec,
+            ) -> repomon_core::Result<String> {
+                self.windows.lock().unwrap().push(window.to_string());
+                Ok(window.to_string())
+            }
+            fn open_named(&self, window: &str, _cwd: &Path) -> repomon_core::Result<String> {
+                Ok(window.to_string())
+            }
+            fn capture_named(
+                &self,
+                _window: &str,
+                _opts: repomon_core::agent::backend::CaptureOpts,
+            ) -> repomon_core::Result<String> {
+                Ok(String::new())
+            }
+            fn cursor_named(&self, _window: &str) -> Option<repomon_core::agent::Cursor> {
+                None
+            }
+            fn size_named(&self, _window: &str) -> Option<(u16, u16)> {
+                Some((80, 24))
+            }
+            fn resize_named(
+                &self,
+                _window: &str,
+                _cols: u16,
+                _rows: u16,
+            ) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn follow_client_named(&self, _window: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn alternate_on_named(&self, _window: &str) -> bool {
+                false
+            }
+            fn scroll_wheel_named(
+                &self,
+                _window: &str,
+                _event: repomon_core::agent::backend::ScrollEvent,
+            ) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn send_literal_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn send_text_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn send_key_named(&self, _window: &str, _key: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn kill_named(&self, window: &str) -> repomon_core::Result<()> {
+                self.windows.lock().unwrap().retain(|w| w != window);
+                Ok(())
+            }
+            fn configure(&self) {}
+            fn target_named(&self, window: &str) -> String {
+                window.to_string()
+            }
+            fn exact_target_named(&self, window: &str) -> String {
+                window.to_string()
+            }
+            fn attach_command(&self, target: &str) -> repomon_core::agent::backend::AttachCommand {
+                repomon_core::agent::backend::AttachCommand {
+                    program: "tmux".into(),
+                    args: vec!["attach".into(), "-t".into(), target.into()],
+                }
+            }
+            fn open_byte_stream(
+                &self,
+                _window: &str,
+            ) -> repomon_core::Result<repomon_core::agent::backend::ByteStream> {
+                let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Ok(repomon_core::agent::backend::ByteStream { tag: 0, rx })
+            }
+            fn close_byte_stream(&self, _window: &str, _tag: u64) -> repomon_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => unsafe { std::env::set_var(self.key, v) },
+                    None => unsafe { std::env::remove_var(self.key) },
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let _xdg_guard = EnvRestore {
+            key: "XDG_CONFIG_HOME",
+            prev: std::env::var_os("XDG_CONFIG_HOME"),
+        };
+        let _agy_guard = EnvRestore {
+            key: "REPOMON_ANTIGRAVITY_MCP_CONFIG",
+            prev: std::env::var_os("REPOMON_ANTIGRAVITY_MCP_CONFIG"),
+        };
+        let xdg_dir = dir.path().join("xdg");
+        std::fs::create_dir_all(xdg_dir.join("repomon")).unwrap();
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &xdg_dir);
+        }
+
+        let backend_impl = Arc::new(SpawnMockBackend {
+            windows: std::sync::Mutex::new(Vec::new()),
+            panic_on_spawn: std::sync::atomic::AtomicBool::new(false),
+        });
+        let backend: Arc<dyn repomon_core::SessionBackend> = backend_impl.clone();
+        let mut config = repomon_core::Config::default();
+        config.repomind.home = dir.path().join("repomind").to_string_lossy().into_owned();
+        let ctx = Ctx::new_with_backend(
+            repomon_core::Store::open_in_memory().unwrap(),
+            config,
+            None,
+            dir.path().join("config.toml"),
+            dir.path().join("notes"),
+            backend,
+        );
+        let sess = ctx.open_session(crate::conn::ConnKind::Local).await;
+
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        git(&repo_dir, &["init", "-b", "main"]);
+        git(&repo_dir, &["commit", "--allow-empty", "-m", "init"]);
+        let repo = ctx.registry.add(&repo_dir).await.unwrap();
+        let lane_val = dispatch(
+            &ctx,
+            &sess,
+            "lane.create",
+            Some(json!({
+                "repo_id": repo.id,
+                "branch": "controller",
+                "path": dir.path().join("controller-wt"),
+            })),
+        )
+        .await
+        .unwrap();
+        let lane_id = lane_val["id"].as_i64().unwrap();
+        ctx.store
+            .set_lane_role(lane_id, Some("controller".into()))
+            .await
+            .unwrap();
+
+        // Subcase A (Path 1): write_agent_mcp_config fails early before spawn_blocking.
+        let agent_mcp_blocker = xdg_dir.join("repomon").join("agent-mcp");
+        std::fs::write(&agent_mcp_blocker, "not-a-directory").unwrap();
+        let res_a = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "claude-code" })),
+        )
+        .await;
+        assert!(
+            res_a.is_err(),
+            "Subcase A: agent.spawn must fail when write_agent_mcp_config fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase A: controller credential must be revoked when write_agent_mcp_config fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase A: mcp identity must be revoked when write_agent_mcp_config fails"
+        );
+        std::fs::remove_file(&agent_mcp_blocker).unwrap();
+
+        // Subcase B (Path 2): configure_backend_mcp fails early before spawn_blocking.
+        let bad_agy_cfg = dir.path().join("bad-agy.json");
+        std::fs::write(&bad_agy_cfg, "{not valid json").unwrap();
+        unsafe {
+            std::env::set_var("REPOMON_ANTIGRAVITY_MCP_CONFIG", &bad_agy_cfg);
+        }
+        let res_b = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "antigravity" })),
+        )
+        .await;
+        assert!(
+            res_b.is_err(),
+            "Subcase B: agent.spawn must fail when configure_backend_mcp fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase B: controller credential must be revoked when configure_backend_mcp fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase B: mcp identity must be revoked when configure_backend_mcp fails"
+        );
+
+        // Subcase C (Path 3): spawn_blocking JoinError (panic inside spawn task).
+        backend_impl
+            .panic_on_spawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let res_c = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "claude-code" })),
+        )
+        .await;
+        backend_impl
+            .panic_on_spawn
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            res_c.is_err(),
+            "Subcase C: agent.spawn must fail on spawn_blocking JoinError"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase C: controller credential must be revoked on spawn_blocking JoinError"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase C: mcp identity must be revoked on spawn_blocking JoinError"
+        );
+        assert!(
+            !xdg_dir
+                .join("repomon")
+                .join("agent-mcp")
+                .join(format!("lane-{lane_id}.json"))
+                .exists(),
+            "Subcase C: agent-mcp config must be removed on spawn_blocking JoinError"
+        );
+
+        // Subcase D (Path 4): set_controller_credential_window fails after spawn succeeds.
+        ctx.store
+            .execute_sql_for_test(
+                "CREATE TEMP TRIGGER fail_controller_window_bind
+                 BEFORE UPDATE OF window ON mcp_identities
+                 WHEN NEW.role = 'controller'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated bind failure');
+                 END;"
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let res_d = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "claude-code" })),
+        )
+        .await;
+        assert!(
+            res_d.is_err(),
+            "Subcase D: agent.spawn must return error when set_controller_credential_window fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase D: unbound controller credential must be revoked when bind fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase D: mcp identity must be revoked when bind fails"
+        );
+        assert!(
+            backend_impl.windows.lock().unwrap().is_empty(),
+            "Subcase D: spawned window must be killed when bind fails"
+        );
+        assert!(
+            !xdg_dir
+                .join("repomon")
+                .join("agent-mcp")
+                .join(format!("lane-{lane_id}.json"))
+                .exists(),
+            "Subcase D: agent-mcp config must be removed when bind fails"
+        );
     }
 }

@@ -1257,32 +1257,38 @@ impl Store {
         .await
     }
 
-    /// Revoke active window-bound controller credentials whose tmux window is no longer present.
-    pub async fn revoke_controller_credentials_not_in(
-        &self,
-        live_windows: std::collections::HashSet<String>,
-    ) -> Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn execute_sql_for_test(&self, sql: String) -> Result<()> {
         self.call(move |c| {
-            let mut stmt = c.prepare(
-                "SELECT DISTINCT window FROM mcp_identities
-                 WHERE role = 'controller' AND revoked_at IS NULL AND window IS NOT NULL",
-            )?;
-            let bound: Vec<String> = stmt
-                .query_map([], |row| row.get(0))?
-                .filter_map(std::result::Result::ok)
-                .collect();
-            drop(stmt);
-            let now = to_iso(&Utc::now());
-            for window in bound {
-                if !live_windows.contains(&window) {
-                    c.execute(
-                        "UPDATE mcp_identities SET revoked_at = ?2
-                         WHERE window = ?1 AND revoked_at IS NULL AND role = 'controller'",
-                        params![window, now],
-                    )?;
-                }
-            }
+            c.execute_batch(&sql)?;
             Ok(())
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn active_controller_credential_count_for_test(&self) -> Result<i64> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM mcp_identities
+                 WHERE role = 'controller' AND revoked_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn active_mcp_identity_count_for_test(&self) -> Result<i64> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM mcp_identities WHERE revoked_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
         })
         .await
     }
