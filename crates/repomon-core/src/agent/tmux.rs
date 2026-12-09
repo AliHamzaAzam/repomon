@@ -1561,24 +1561,39 @@ pub fn cleanup_secret_env_for_spec(spec: &SpawnSpec) {
     let _ = spec;
 }
 
+#[cfg(unix)]
+const SECRET_ENV_SWEEP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[cfg(unix)]
+fn sweep_secret_env_dir_in(dir: &Path, min_age: std::time::Duration, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with("env-") && name.ends_with(".sh")) {
+            continue;
+        }
+        let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
+            continue;
+        };
+        if now.duration_since(mtime).is_ok_and(|age| age >= min_age) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Remove stale `env-*.sh` secret files left in the runtime env directory by crashed spawns.
 pub fn sweep_secret_env_dir() {
     #[cfg(unix)]
-    {
-        let dir = secret_env_dir();
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if name.starts_with("env-") && name.ends_with(".sh") {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
+    sweep_secret_env_dir_in(
+        &secret_env_dir(),
+        SECRET_ENV_SWEEP_MIN_AGE,
+        std::time::SystemTime::now(),
+    );
 }
 
 /// Monotonic identity for control clients, guarding an old reader's EOF cleanup from removing a
@@ -3860,10 +3875,12 @@ while True:
         }
     }
 
+    #[cfg(unix)]
+    static SECRET_ENV_DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[cfg(unix)]
     fn secret_env_file_is_removed_on_spawn_failure_window_mismatch_and_startup_sweep() {
-        static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         struct EnvGuard(Option<std::ffi::OsString>);
         impl Drop for EnvGuard {
             fn drop(&mut self) {
@@ -3874,7 +3891,9 @@ while True:
             }
         }
 
-        let _lock = DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = SECRET_ENV_DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = EnvGuard(std::env::var_os("REPOMON_DATA_DIR"));
         let dir = tempfile::tempdir().unwrap();
         unsafe { std::env::set_var("REPOMON_DATA_DIR", dir.path()) };
@@ -3937,12 +3956,70 @@ while True:
             "cleanup_secret_env_for_spec must remove only the matching secret env file"
         );
 
-        // 3. Startup sweep: sweep_secret_env_dir deletes any leftover env-*.sh files.
+        // 3. Startup sweep: sweep_secret_env_dir deletes stale leftover env-*.sh files.
+        let stale_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale_path)
+            .unwrap()
+            .set_modified(stale_mtime)
+            .unwrap();
         sweep_secret_env_dir();
         assert!(
             list_env_sh().is_empty(),
             "sweep_secret_env_dir must remove stale env-*.sh files: {:?}",
             list_env_sh()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sweep_secret_env_dir_preserves_recent_files_and_deletes_stale_ones() {
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => unsafe { std::env::set_var("REPOMON_DATA_DIR", prev) },
+                    None => unsafe { std::env::remove_var("REPOMON_DATA_DIR") },
+                }
+            }
+        }
+
+        let _lock = SECRET_ENV_DATA_DIR_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard(std::env::var_os("REPOMON_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("REPOMON_DATA_DIR", dir.path()) };
+
+        let env_dir = secret_env_dir();
+        std::fs::create_dir_all(&env_dir).unwrap();
+
+        let fresh = env_dir.join("env-fresh.sh");
+        let stale = env_dir.join("env-stale.sh");
+        let other = env_dir.join("keep-other.txt");
+        std::fs::write(&fresh, b"export TOKEN='fresh'\n").unwrap();
+        std::fs::write(&stale, b"export TOKEN='stale'\n").unwrap();
+        std::fs::write(&other, b"keep\n").unwrap();
+
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&other)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        sweep_secret_env_dir();
+
+        assert!(!stale.exists(), "stale env-*.sh file must be deleted");
+        assert!(fresh.exists(), "recent env-*.sh file must be preserved");
+        assert!(other.exists(), "non env-*.sh file must be preserved");
     }
 }
