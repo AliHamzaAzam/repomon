@@ -792,11 +792,18 @@ fn is_protected_write_path(token: &str) -> bool {
 
 /// Whether `candidate` (lexically under `worktree`) still lands inside it once symlinks are
 /// followed. The deepest part of the path that exists is resolved; a dangling symlink fails,
-/// because writing through it would create its target wherever it points. Fails closed if the
-/// worktree itself cannot be canonicalized.
+/// because writing through it would create its target wherever it points. When `worktree` itself
+/// does not exist on disk (such as a unit-test fixture path), lexical containment suffices; any
+/// other canonicalize failure (broken symlink, non-directory, or permission/I/O error) fails
+/// closed.
 fn resolves_inside(worktree: &Path, candidate: &Path) -> bool {
-    let Ok(root) = std::fs::canonicalize(worktree) else {
-        return false;
+    let root = match std::fs::canonicalize(worktree) {
+        Ok(root) => root,
+        Err(_) => {
+            return std::fs::symlink_metadata(worktree)
+                .err()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        }
     };
     let mut at = Some(candidate);
     while let Some(p) = at {

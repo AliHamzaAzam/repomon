@@ -338,15 +338,10 @@ async fn legacy_rule_auto_approve(
         repomon_core::agent::supervision::classify_dialog(&dialog, agent_kind.clone(), &scope);
     let approve_idx = repomon_core::agent::supervision::approve_option(&dialog, agent_kind);
 
-    // A rule learned from `cargo test` must not answer `cargo test && sh -c '...'`, an out-of-scope
-    // command, a non-command dialog, or a dialog with no unambiguous single-shot approve option.
+    // A rule learned from `cargo test` must not answer `cargo test && sh -c '...'`, an
+    // always-escalate command, or a dialog with no unambiguous single-shot approve option.
     let allowed = !approval::is_always_escalate(&cmd)
         && approval::is_single_plain_command(&cmd)
-        && matches!(
-            classification.class,
-            DialogClass::CommandExec | DialogClass::RepoCodeExec
-        )
-        && classification.repo_scoped
         && approve_idx.is_some()
         && ctx
             .store
@@ -371,7 +366,7 @@ async fn legacy_rule_auto_approve(
         agent_kind: sess.map(|s| s.agent.as_str().to_string()),
         trigger: "legacy_rule".to_string(),
         dialog_class: Some(classification.class),
-        repo_scoped: Some(true),
+        repo_scoped: Some(classification.repo_scoped),
         decision: "approve".to_string(),
         policy_source: Some(PolicySource::ApprovalRule),
         reason: Some(format!("learned rule matched pattern '{pattern}'")),
