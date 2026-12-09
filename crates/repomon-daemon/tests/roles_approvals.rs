@@ -674,11 +674,23 @@ async fn controller_cannot_bypass_allowlist_or_survive_revocation() {
 
     // Operator-only administration RPCs must be rejected on a controller connection.
     for (req_id, method, params) in [
-        (2, "config.set", Some(json!({ "merge_needs_approval": false }))),
+        (
+            2,
+            "config.set",
+            Some(json!({ "merge_needs_approval": false })),
+        ),
         (3, "config.get", None),
         (4, "remote.pair", Some(json!({ "name": "rogue" }))),
-        (5, "supervision.set", Some(json!({ "lane_id": d.lane_id, "enabled": true }))),
-        (6, "agent.add", Some(json!({ "name": "sh", "command": "/bin/sh" }))),
+        (
+            5,
+            "supervision.set",
+            Some(json!({ "lane_id": d.lane_id, "enabled": true })),
+        ),
+        (
+            6,
+            "agent.add",
+            Some(json!({ "name": "sh", "command": "/bin/sh" })),
+        ),
     ] {
         let resp = call(&mut controller, req_id, method, params).await;
         assert!(

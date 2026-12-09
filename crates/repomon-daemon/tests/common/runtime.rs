@@ -13,6 +13,7 @@ pub struct TestCtx;
 /// made a test's speed depend on how much history they have, and let tests write into their real
 /// data directory. Ambient overrides that would point back outside are dropped; a test that sets
 /// one itself afterwards still wins.
+#[cfg(unix)]
 fn isolate_home() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -20,12 +21,10 @@ fn isolate_home() {
             .join(format!("home-{}", std::process::id()));
         // A process id comes round again; never inherit an earlier run's files.
         let _ = std::fs::remove_dir_all(&home);
-        let data = home.join("data");
-        std::fs::create_dir_all(&data).expect("create the test home and data dir");
+        std::fs::create_dir_all(&home).expect("create the test home");
         // Set before any daemon thread of this process exists to read it.
         unsafe {
             std::env::set_var("HOME", &home);
-            std::env::set_var("REPOMON_DATA_DIR", &data);
             for ambient in [
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",

@@ -15,8 +15,7 @@ use crate::terminal::RouteFrame;
 /// Per-window byte routes fed by the demux task.
 pub type TerminalRoutes = Arc<Mutex<HashMap<String, broadcast::Sender<Arc<RouteFrame>>>>>;
 /// Active terminal watch cancel handle tagged with its monotonic generation id.
-pub type TerminalWatches =
-    Arc<Mutex<HashMap<String, (u64, oneshot::Sender<oneshot::Sender<()>>)>>>;
+pub type TerminalWatches = Arc<Mutex<HashMap<String, (u64, oneshot::Sender<oneshot::Sender<()>>)>>>;
 
 /// Room for a burst of UI events while the webview's forwarder is busy. A forwarder that still
 /// falls behind tells its listeners so (`event.client.lagged`) instead of dropping silently.

@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use repomon_core::Config;
 use repomon_core::agent;
 use repomon_core::agent::backend::CaptureOpts;
-use repomon_core::agent::supervision::{DialogClass, PolicySource};
+use repomon_core::agent::supervision::PolicySource;
 use repomon_core::model::{AgentSession, AgentStatus, Lane, LaneId};
 use repomon_core::notify::{
     NotifKind, SessKey, SessState, activity_allows_refire, compose, diff_session_transitions,
@@ -693,7 +693,7 @@ mod legacy_auto_approve_tests {
         WindowActivity,
     };
     use repomon_core::agent::prompt::detect_dialog;
-    use repomon_core::agent::supervision::{PolicyAction, SupervisionOverrides};
+    use repomon_core::agent::supervision::{DialogClass, PolicyAction, SupervisionOverrides};
     use repomon_core::model::{AgentKind, Repo, Worktree, WorktreeState};
     use repomon_core::{Config, Store};
     use std::path::PathBuf;

@@ -2573,7 +2573,11 @@ fn sidebar_lines(app: &App, content: Rect) -> Vec<Line<'static>> {
                 let counts = dirty_str(&lane.state.dirty);
                 let rest = format!(" {:<10} {}", trunc(&lane_name(lane), 10), counts);
                 let count = agent_count_badge(lane);
-                let stale = if lane.state.last_known { " [stale]" } else { "" };
+                let stale = if lane.state.last_known {
+                    " [stale]"
+                } else {
+                    ""
+                };
                 if selected {
                     let badge = count
                         .as_deref()

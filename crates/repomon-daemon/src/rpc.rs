@@ -6532,11 +6532,7 @@ async fn overlay_agents_at(ctx: &Ctx, lanes: &mut [Lane], _now: std::time::Insta
     // Per-lane binding candidates + their probe-window pools, resolved against pane
     // evidence and stamped as `@repomon_session` after the loop.
     let mut stamp_batches: Vec<StampBatch> = Vec::new();
-    for ((lane, summaries), canonical_path) in lanes
-        .iter_mut()
-        .zip(per_lane)
-        .zip(canonical_paths.into_iter())
-    {
+    for ((lane, summaries), canonical_path) in lanes.iter_mut().zip(per_lane).zip(canonical_paths) {
         // The lane's managed agent windows, in slot order. A window only exists while its
         // agent's process lives (tmux closes it on exit), so it doubles as proof of liveness
         // and as the routing target for keys/captures.

@@ -298,12 +298,9 @@ impl Lanes {
                 .zip(wt_fresh.iter())
                 .filter_map(|(repo, read)| {
                     if read.is_err() {
-                        cache.get(&repo.path).map(|c| {
-                            c.entries
-                                .iter()
-                                .map(|e| e.path.clone())
-                                .collect::<Vec<_>>()
-                        })
+                        cache
+                            .get(&repo.path)
+                            .map(|c| c.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())
                     } else {
                         None
                     }
