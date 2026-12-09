@@ -33,13 +33,6 @@ pub(crate) fn roots_from_lane_list(lanes: &Value, home: Option<&Path>) -> Vec<Pa
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|lane| {
-            !lane
-                .get("state")
-                .and_then(|s| s.get("last_known"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-        })
         .filter_map(|lane| lane.get("worktree")?.get("path")?.as_str())
         .filter(|path| repomon_core::fs_health::responsive(Path::new(path)))
         .filter_map(|path| Path::new(path).canonicalize().ok())
@@ -201,5 +194,23 @@ mod tests {
         assert_eq!(root_containing(&roots, Path::new("/repo/lane-ab/x")), None);
         assert_eq!(root_containing(&roots, Path::new("/repo")), None);
         assert_eq!(root_containing(&roots, Path::new("/etc/passwd")), None);
+    }
+
+    #[test]
+    fn last_known_lanes_remain_grantable_when_their_folder_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = dir.path().join("lane-a");
+        std::fs::create_dir(&lane).unwrap();
+        let lanes = json!([
+            {
+                "id": 1,
+                "worktree": { "path": lane.to_string_lossy() },
+                "state": { "last_known": true }
+            }
+        ]);
+        assert_eq!(
+            roots_from_lane_list(&lanes, None),
+            vec![lane.canonicalize().unwrap()]
+        );
     }
 }

@@ -6249,13 +6249,7 @@ async fn lanes_with_agents_within(
             }
         }
         if let Some((_, lanes)) = cache.last_known() {
-            let mut stale = lanes.clone();
-            if !ended {
-                for lane in &mut stale {
-                    lane.state.last_known = true;
-                }
-            }
-            return Ok(stale);
+            return Ok(lanes.clone());
         }
     }
     // Nothing was ever published: there is no answer but a recompute. Run the strict path here,
@@ -6481,11 +6475,6 @@ async fn overlay_agents_at(ctx: &Ctx, lanes: &mut [Lane], _now: std::time::Insta
         let mut empty_misses = ctx.window_empty_misses.lock().await;
         resolve_windows(fresh, &mut last_good, &mut empty_misses)
     };
-    if !probe_ok {
-        for lane in lanes.iter_mut() {
-            lane.state.last_known = true;
-        }
-    }
     // A vanished managed window makes the process count stale-high; invalidate it before computing
     // live sessions.
     let managed_now: std::collections::HashSet<String> = windows
@@ -14300,5 +14289,42 @@ mod tests {
             lanes_t2[0].agent_sessions[0].tmux_window,
             Some(format!("lane-{}", base_lane.id))
         );
+    }
+
+    #[tokio::test]
+    async fn a_recompute_that_misses_the_budget_or_fails_tmux_probe_keeps_healthy_lanes_fresh() {
+        // Test A: a slow recompute that misses the read budget keeps healthy cached lanes fresh.
+        let (_dir, ctx) = overlay_ctx().await;
+        publish_expired(&ctx, vec![mail_lane(1, &[])]).await;
+        let round = *ctx.overlay_round.borrow();
+        let hung = ctx.overlay_flight.lock().await;
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(!lanes[0].state.last_known);
+        drop(hung);
+        wait_for_round(&ctx, round).await;
+
+        // Test B: a failed tmux probe in overlay_agents keeps healthy lanes fresh.
+        let dir_b = tempfile::tempdir().unwrap();
+        let wt_dir = tempfile::tempdir().unwrap();
+        let mut lane = mail_lane(1, &[]);
+        lane.repo.path = wt_dir.path().to_path_buf();
+        lane.worktree.path = wt_dir.path().to_path_buf();
+        let backend: Arc<dyn repomon_core::SessionBackend> = Arc::new(ToggleProbeBackend {
+            window_name: "lane-1".to_string(),
+            fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let ctx_b = Ctx::new_with_backend(
+            repomon_core::Store::open_in_memory().unwrap(),
+            repomon_core::Config::default(),
+            None,
+            dir_b.path().join("config"),
+            dir_b.path().join("notes"),
+            backend,
+        );
+        let mut lanes_b = vec![lane];
+        overlay_agents(&ctx_b, &mut lanes_b).await;
+        assert!(!lanes_b[0].state.last_known);
     }
 }

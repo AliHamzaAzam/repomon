@@ -341,6 +341,17 @@ SCENARIOS = {
 }
 
 
+def check_healthy_last_known_violation(
+    phase, scenario_faults, samples_with_last_known, ok_count, max_last_known
+):
+    if "git_worktree_fail_pct" not in scenario_faults and samples_with_last_known > 0:
+        return (
+            f"{phase}: {samples_with_last_known}/{ok_count} polls marked healthy lane(s) "
+            f"last_known (max {max_last_known})"
+        )
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", required=True)
@@ -609,6 +620,15 @@ def main():
                     phase_violations.append(
                         f"{phase}: fleet stuck in last_known ({final_last_known} lane(s)) at end of recovery"
                     )
+                lk_violation = check_healthy_last_known_violation(
+                    phase,
+                    SCENARIOS[name],
+                    samples_with_last_known,
+                    len(ok),
+                    max_last_known,
+                )
+                if lk_violation:
+                    phase_violations.append(lk_violation)
                 if phase == "calm":
                     if failed:
                         phase_violations.append(f"{phase}: {len(failed)} lane.list RPC failure(s) under calm load")
