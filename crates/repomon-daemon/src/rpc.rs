@@ -6413,10 +6413,6 @@ const OVERLAY_SCAN_THREADS: usize = 4;
 const OVERLAY_SCAN_MIN_PER_THREAD: usize = 8;
 
 async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
-    overlay_agents_at(ctx, lanes, std::time::Instant::now()).await;
-}
-
-async fn overlay_agents_at(ctx: &Ctx, lanes: &mut [Lane], _now: std::time::Instant) {
     let paths: Vec<std::path::PathBuf> = lanes.iter().map(|l| l.worktree.path.clone()).collect();
     // All recently-active Claude sessions per worktree (one per transcript), so several
     // concurrent agents in one worktree each show up. Falls back to the generic monitor
@@ -14274,18 +14270,154 @@ mod tests {
         }
     }
 
+    struct ScriptedProbeBackend {
+        probes:
+            std::sync::Mutex<std::collections::VecDeque<Result<Vec<agent::WindowMeta>, String>>>,
+    }
+
+    impl repomon_core::SessionBackend for ScriptedProbeBackend {
+        fn available(&self) -> bool {
+            true
+        }
+        fn label(&self) -> String {
+            "scripted-probe".to_string()
+        }
+        fn session_exists(&self) -> bool {
+            true
+        }
+        fn claim_or_verify_owner(&self, _me: &str) -> repomon_core::agent::backend::OwnerState {
+            repomon_core::agent::backend::OwnerState::Owned
+        }
+        fn list_windows(&self) -> repomon_core::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn list_windows_meta_with_starts(
+            &self,
+        ) -> repomon_core::Result<(Vec<agent::WindowMeta>, agent::WindowStarts)> {
+            let next = self
+                .probes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("ScriptedProbeBackend ran out of scripted probes");
+            match next {
+                Ok(wins) => Ok((wins, HashMap::new())),
+                Err(msg) => Err(repomon_core::Error::Agent(msg)),
+            }
+        }
+        fn list_windows_with_activity(
+            &self,
+        ) -> repomon_core::Result<Vec<repomon_core::agent::backend::WindowActivity>> {
+            Ok(vec![])
+        }
+        fn spawn(
+            &self,
+            _lane: repomon_core::model::LaneId,
+            _spec: &repomon_core::agent::backend::SpawnSpec,
+        ) -> repomon_core::Result<String> {
+            Ok("lane-1".to_string())
+        }
+        fn spawn_named(
+            &self,
+            window: &str,
+            _spec: &repomon_core::agent::backend::SpawnSpec,
+        ) -> repomon_core::Result<String> {
+            Ok(window.to_string())
+        }
+        fn open_named(&self, window: &str, _cwd: &Path) -> repomon_core::Result<String> {
+            Ok(window.to_string())
+        }
+        fn capture_named(
+            &self,
+            _window: &str,
+            _opts: repomon_core::agent::backend::CaptureOpts,
+        ) -> repomon_core::Result<String> {
+            Ok(String::new())
+        }
+        fn cursor_named(&self, _window: &str) -> Option<repomon_core::agent::Cursor> {
+            None
+        }
+        fn size_named(&self, _window: &str) -> Option<(u16, u16)> {
+            Some((80, 24))
+        }
+        fn resize_named(&self, _window: &str, _cols: u16, _rows: u16) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn follow_client_named(&self, _window: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn alternate_on_named(&self, _window: &str) -> bool {
+            false
+        }
+        fn scroll_wheel_named(
+            &self,
+            _window: &str,
+            _event: repomon_core::agent::backend::ScrollEvent,
+        ) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_literal_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_text_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_key_named(&self, _window: &str, _key: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn kill_named(&self, _window: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn configure(&self) {}
+        fn target_named(&self, window: &str) -> String {
+            window.to_string()
+        }
+        fn exact_target_named(&self, window: &str) -> String {
+            window.to_string()
+        }
+        fn attach_command(&self, target: &str) -> repomon_core::agent::backend::AttachCommand {
+            repomon_core::agent::backend::AttachCommand {
+                program: "tmux".into(),
+                args: vec!["attach".into(), "-t".into(), target.into()],
+            }
+        }
+        fn open_byte_stream(
+            &self,
+            _window: &str,
+        ) -> repomon_core::Result<repomon_core::agent::backend::ByteStream> {
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Ok(repomon_core::agent::backend::ByteStream { tag: 0, rx })
+        }
+        fn close_byte_stream(&self, _window: &str, _tag: u64) -> repomon_core::Result<()> {
+            Ok(())
+        }
+    }
+
     #[tokio::test]
-    async fn failed_tmux_probes_past_sixty_seconds_keep_last_known_windows_and_sessions() {
+    async fn consecutive_failed_tmux_probes_never_drop_last_known_windows_or_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let wt_dir = tempfile::tempdir().unwrap();
         let mut base_lane = mail_lane(1, &[]);
         base_lane.repo.path = wt_dir.path().to_path_buf();
         base_lane.worktree.path = wt_dir.path().to_path_buf();
 
-        let fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let backend: Arc<dyn repomon_core::SessionBackend> = Arc::new(ToggleProbeBackend {
-            window_name: format!("lane-{}", base_lane.id),
-            fail: fail.clone(),
+        let win_name = format!("lane-{}", base_lane.id);
+        let live_win = agent::WindowMeta {
+            name: win_name.clone(),
+            wid: 1,
+            agent_kind: Some("claude-code".into()),
+            session: None,
+        };
+        let mut probes = std::collections::VecDeque::new();
+        probes.push_back(Ok(vec![live_win]));
+        for i in 0..10 {
+            probes.push_back(Err(format!("tmux probe timed out ({i})")));
+        }
+        probes.push_back(Ok(vec![]));
+        probes.push_back(Ok(vec![]));
+
+        let backend: Arc<dyn repomon_core::SessionBackend> = Arc::new(ScriptedProbeBackend {
+            probes: std::sync::Mutex::new(probes),
         });
         let ctx = Ctx::new_with_backend(
             repomon_core::Store::open_in_memory().unwrap(),
@@ -14296,28 +14428,45 @@ mod tests {
             backend,
         );
 
-        let t0 = std::time::Instant::now();
-        let mut lanes_t0 = vec![base_lane.clone()];
-        overlay_agents_at(&ctx, &mut lanes_t0, t0).await;
-        assert_eq!(lanes_t0[0].agent_sessions.len(), 1);
+        let mut lanes = vec![base_lane];
+        overlay_agents(&ctx, &mut lanes).await;
+        assert_eq!(lanes[0].agent_sessions.len(), 1);
         assert_eq!(
-            lanes_t0[0].agent_sessions[0].tmux_window,
-            Some(format!("lane-{}", base_lane.id))
+            lanes[0].agent_sessions[0].tmux_window,
+            Some(win_name.clone())
         );
+        assert_eq!(ctx.last_good_windows.lock().await.len(), 1);
 
-        fail.store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut lanes_t2 = vec![base_lane.clone()];
-        overlay_agents_at(
-            &ctx,
-            &mut lanes_t2,
-            t0 + std::time::Duration::from_secs(120),
-        )
-        .await;
-        assert_eq!(lanes_t2[0].agent_sessions.len(), 1);
-        assert_eq!(
-            lanes_t2[0].agent_sessions[0].tmux_window,
-            Some(format!("lane-{}", base_lane.id))
-        );
+        for iter in 0..10 {
+            lanes[0].agent_sessions.clear();
+            overlay_agents(&ctx, &mut lanes).await;
+            assert_eq!(
+                lanes[0].agent_sessions.len(),
+                1,
+                "failed probe iteration {iter} dropped agent session"
+            );
+            assert!(
+                !lanes[0].state.last_known,
+                "failed probe iteration {iter} marked lane last_known"
+            );
+            assert_eq!(
+                ctx.last_good_windows.lock().await.len(),
+                1,
+                "failed probe iteration {iter} dropped last_good_windows"
+            );
+        }
+
+        // First empty probe: still kept (EMPTY_WINDOWS_CONFIRM = 2).
+        lanes[0].agent_sessions.clear();
+        overlay_agents(&ctx, &mut lanes).await;
+        assert_eq!(lanes[0].agent_sessions.len(), 1);
+        assert_eq!(ctx.last_good_windows.lock().await.len(), 1);
+
+        // Second empty probe: now confirmed empty and cleared.
+        lanes[0].agent_sessions.clear();
+        overlay_agents(&ctx, &mut lanes).await;
+        assert!(lanes[0].agent_sessions.is_empty());
+        assert!(ctx.last_good_windows.lock().await.is_empty());
     }
 
     #[tokio::test]
