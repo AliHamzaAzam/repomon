@@ -103,6 +103,7 @@ WantedBy=default.target
 }
 
 /// The operations `repomon daemon …` drives through `systemctl --user`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceOp {
     DaemonReload,
     EnableNow,
@@ -110,6 +111,11 @@ pub enum ServiceOp {
     Stop,
     Restart,
     IsActive,
+}
+
+/// The `systemctl` operations performed by Linux `service::install`.
+pub fn linux_install_ops() -> &'static [ServiceOp] {
+    &[ServiceOp::DaemonReload, ServiceOp::EnableNow]
 }
 
 /// The `systemctl` argv for an operation - pure, so the shapes are testable on every platform.
@@ -397,11 +403,9 @@ mod platform {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&unit, generate_unit(program, socket))?;
-        systemctl(ServiceOp::DaemonReload)?;
-        systemctl(ServiceOp::EnableNow)?;
-        // `enable --now` is a no-op if the unit is already active; restart so the running daemon
-        // picks up updated binary/limits/environment settings from the regenerated unit file.
-        systemctl(ServiceOp::Restart)?;
+        for &op in linux_install_ops() {
+            systemctl(op)?;
+        }
         Ok(())
     }
 
@@ -867,5 +871,13 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("Could not find service"));
+    }
+
+    #[test]
+    fn linux_install_enables_now_without_immediate_restart() {
+        assert_eq!(
+            linux_install_ops(),
+            [ServiceOp::DaemonReload, ServiceOp::EnableNow]
+        );
     }
 }
