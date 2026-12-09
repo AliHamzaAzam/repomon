@@ -344,7 +344,15 @@ SCENARIOS = {
 def check_healthy_last_known_violation(
     phase, scenario_faults, samples_with_last_known, ok_count, max_last_known
 ):
-    if "git_worktree_fail_pct" not in scenario_faults and samples_with_last_known > 0:
+    # Exempt git_worktree_fail_pct (git_flaky) and CPU-saturation scenarios ("hogs": cpu_hogs,
+    # starved_band). Under 2x-ncpu saturation, an fs_health probe thread may not be scheduled by
+    # the OS kernel within 1.5s and legitimately marks a healthy folder last_known until load
+    # subsides (:recover still verifies recovery back to fresh).
+    if (
+        "git_worktree_fail_pct" not in scenario_faults
+        and "hogs" not in scenario_faults
+        and samples_with_last_known > 0
+    ):
         return (
             f"{phase}: {samples_with_last_known}/{ok_count} polls marked healthy lane(s) "
             f"last_known (max {max_last_known})"
@@ -629,6 +637,19 @@ def main():
                 )
                 if lk_violation:
                     phase_violations.append(lk_violation)
+                elif (
+                    "git_worktree_fail_pct" not in SCENARIOS[name]
+                    and "hogs" in SCENARIOS[name]
+                    and samples_with_last_known > 0
+                ):
+                    msg = (
+                        f"{phase}: {samples_with_last_known}/{len(ok)} polls showed transient "
+                        f"last_known (max {max_last_known}) under CPU saturation "
+                        "(fs_health 1.5s probe scheduling window); recorded as warning rather "
+                        "than failure"
+                    )
+                    print(f"[{args.label}] warning: {msg}", file=sys.stderr, flush=True)
+                    warnings.append(msg)
                 if phase == "calm":
                     if failed:
                         phase_violations.append(f"{phase}: {len(failed)} lane.list RPC failure(s) under calm load")
