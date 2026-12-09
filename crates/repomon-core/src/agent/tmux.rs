@@ -1426,14 +1426,49 @@ fn is_secret_env(key: &str) -> bool {
     )
 }
 
+/// Runtime directory holding short-lived `0o600` secret env files for spawned panes.
+#[cfg(unix)]
+fn secret_env_dir() -> PathBuf {
+    crate::config::data_dir().join("run").join("env")
+}
+
+#[cfg(unix)]
+fn secret_env_pairs(spec: &SpawnSpec) -> Vec<(&str, &str)> {
+    spec.env
+        .iter()
+        .filter(|(k, v)| is_secret_env(k) && !v.is_empty())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
+}
+
+#[cfg(unix)]
+fn secret_env_path_in(dir: &Path, secrets: &[(&str, &str)]) -> PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for (k, v) in secrets {
+        hasher.update((k.len() as u64).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u64).to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(24);
+    for b in &digest[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    dir.join(format!("env-{hex}.sh"))
+}
+
 /// Write secret environment assignments to an owner-only (`0o600`) temporary shell snippet that
 /// the pane sources and unlinks immediately, keeping credentials out of process command lines.
 #[cfg(unix)]
 fn write_secret_env_file(secrets: &[(&str, &str)]) -> std::io::Result<std::path::PathBuf> {
-    let dir = crate::config::data_dir().join("run").join("env");
+    let dir = secret_env_dir();
     crate::private_fs::create_dir_all(&dir)?;
     let _ = crate::private_fs::restrict_dir(&dir);
-    let path = dir.join(format!("env-{}.sh", crate::private_fs::random_hex(12)));
+    let path = secret_env_path_in(&dir, secrets);
     let mut body = String::new();
     for (k, v) in secrets {
         body.push_str("export ");
@@ -1442,15 +1477,27 @@ fn write_secret_env_file(secrets: &[(&str, &str)]) -> std::io::Result<std::path:
         body.push_str(&shell_quote(v));
         body.push('\n');
     }
+    // Remove any leftover file at the deterministic path so retries do not hit AlreadyExists,
+    // while still creating exclusively with O_NOFOLLOW and mode 0o600.
+    let _ = std::fs::remove_file(&path);
     let mut file = crate::private_fs::create_new(&path)?;
     use std::io::Write;
     file.write_all(body.as_bytes())?;
     Ok(path)
 }
 
+fn remove_secret_env_file(path: Option<&Path>) {
+    #[cfg(unix)]
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Render the configured shell fragment with quoted arguments and environment assignments,
-/// unsetting ambient NO_COLOR so spawned agents retain color unless explicitly overridden.
-fn render_spawn_command(spec: &SpawnSpec) -> String {
+/// returning any secret env file created so callers can unlink it if spawn fails before launch.
+fn render_spawn_command_with_secret_file(spec: &SpawnSpec) -> (String, Option<PathBuf>) {
     let mut inline_env = Vec::new();
     let mut secret_env = Vec::new();
     for (k, v) in &spec.env {
@@ -1462,12 +1509,15 @@ fn render_spawn_command(spec: &SpawnSpec) -> String {
     }
 
     let mut cmd = String::new();
+    #[allow(unused_mut)]
+    let mut secret_file = None;
     #[cfg(unix)]
     if !secret_env.is_empty() {
         match write_secret_env_file(&secret_env) {
             Ok(env_file) => {
                 let quoted = shell_quote(&env_file.to_string_lossy());
                 cmd.push_str(&format!(". {quoted}; rm -f {quoted}; exec "));
+                secret_file = Some(env_file);
             }
             Err(_) => {
                 // Fallback if the runtime directory cannot be written (e.g., restricted tests).
@@ -1487,7 +1537,48 @@ fn render_spawn_command(spec: &SpawnSpec) -> String {
         cmd.push(' ');
         cmd.push_str(&shell_quote(a));
     }
-    cmd
+    (cmd, secret_file)
+}
+
+/// Render the configured shell fragment with quoted arguments and environment assignments,
+/// unsetting ambient NO_COLOR so spawned agents retain color unless explicitly overridden.
+#[cfg(test)]
+fn render_spawn_command(spec: &SpawnSpec) -> String {
+    render_spawn_command_with_secret_file(spec).0
+}
+
+/// Remove any deterministic secret env file created for `spec`.
+pub fn cleanup_secret_env_for_spec(spec: &SpawnSpec) {
+    #[cfg(unix)]
+    {
+        let secrets = secret_env_pairs(spec);
+        if !secrets.is_empty() {
+            let path = secret_env_path_in(&secret_env_dir(), &secrets);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = spec;
+}
+
+/// Remove stale `env-*.sh` secret files left in the runtime env directory by crashed spawns.
+pub fn sweep_secret_env_dir() {
+    #[cfg(unix)]
+    {
+        let dir = secret_env_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name.starts_with("env-") && name.ends_with(".sh") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// Monotonic identity for control clients, guarding an old reader's EOF cleanup from removing a
@@ -1811,16 +1902,24 @@ impl SessionBackend for TmuxRuntime {
     }
 
     fn spawn(&self, lane: LaneId, spec: &SpawnSpec) -> Result<String> {
-        TmuxRuntime::spawn(self, lane, &spec.cwd, &render_spawn_command(spec))
+        let (cmd, secret_file) = render_spawn_command_with_secret_file(spec);
+        let result = TmuxRuntime::spawn(self, lane, &spec.cwd, &cmd);
+        if result.is_err() {
+            remove_secret_env_file(secret_file.as_deref());
+        }
+        result
     }
 
     fn spawn_for_launch(&self, lane: LaneId, spec: &SpawnSpec) -> Result<String> {
         // Hold the pane until output retention is enabled, before the agent can exit.
         let window = TmuxRuntime::spawn(self, lane, &spec.cwd, "exec sleep 86400")?;
         let target = self.exact_target(&window);
+        let mut secret_file = None;
         let result = self
             .run(&["set-option", "-p", "-t", &target, "remain-on-exit", "on"])
             .and_then(|_| {
+                let (cmd, file) = render_spawn_command_with_secret_file(spec);
+                secret_file = file;
                 self.run(&[
                     "respawn-pane",
                     "-k",
@@ -1828,10 +1927,11 @@ impl SessionBackend for TmuxRuntime {
                     &target,
                     "-c",
                     &spec.cwd.to_string_lossy(),
-                    &render_spawn_command(spec),
+                    &cmd,
                 ])
             });
         if let Err(error) = result {
+            remove_secret_env_file(secret_file.as_deref());
             let _ = self.kill_named(&window);
             return Err(error);
         }
@@ -1868,7 +1968,12 @@ impl SessionBackend for TmuxRuntime {
     }
 
     fn spawn_named(&self, window: &str, spec: &SpawnSpec) -> Result<String> {
-        TmuxRuntime::spawn_named(self, window, &spec.cwd, &render_spawn_command(spec))
+        let (cmd, secret_file) = render_spawn_command_with_secret_file(spec);
+        let result = TmuxRuntime::spawn_named(self, window, &spec.cwd, &cmd);
+        if result.is_err() {
+            remove_secret_env_file(secret_file.as_deref());
+        }
+        result
     }
 
     fn open_named(&self, window: &str, cwd: &Path) -> Result<String> {
@@ -3753,5 +3858,91 @@ while True:
                 "non-windows platforms must pass the probe through unchanged"
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn secret_env_file_is_removed_on_spawn_failure_window_mismatch_and_startup_sweep() {
+        static DATA_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct EnvGuard(Option<std::ffi::OsString>);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(prev) => unsafe { std::env::set_var("REPOMON_DATA_DIR", prev) },
+                    None => unsafe { std::env::remove_var("REPOMON_DATA_DIR") },
+                }
+            }
+        }
+
+        let _lock = DATA_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard(std::env::var_os("REPOMON_DATA_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("REPOMON_DATA_DIR", dir.path()) };
+
+        let env_dir = dir.path().join("run").join("env");
+        let list_env_sh = || -> Vec<PathBuf> {
+            let Ok(entries) = std::fs::read_dir(&env_dir) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("env-") && n.ends_with(".sh"))
+                })
+                .collect()
+        };
+
+        // 1. Spawn failure: SessionBackend::spawn must clean up the secret env file it wrote.
+        if TmuxRuntime::available_for_test() {
+            let bad_rt = TmuxRuntime::isolated("");
+            let mut fail_spec = SpawnSpec::new("true", dir.path());
+            fail_spec.env.push((
+                "REPOMON_MCP_CONTROLLER_TOKEN".into(),
+                "spawn-fail-secret-token".into(),
+            ));
+            let err = SessionBackend::spawn(&bad_rt, 1, &fail_spec);
+            assert!(err.is_err(), "empty session name must fail spawn");
+            assert!(
+                list_env_sh().is_empty(),
+                "failed spawn left secret env file behind: {:?}",
+                list_env_sh()
+            );
+        }
+
+        // 2. Window mismatch / rpc-level cleanup: cleanup_secret_env_for_spec removes the spec's
+        // deterministic secret env file without disturbing unrelated stale files.
+        std::fs::create_dir_all(&env_dir).unwrap();
+        let stale_path = env_dir.join("env-stale00000000000000000000.sh");
+        std::fs::write(&stale_path, b"export REPOMON_MCP_IDENTITY_TOKEN='stale'\n").unwrap();
+
+        let mut mismatch_spec = SpawnSpec::new("true", dir.path());
+        mismatch_spec.env.push((
+            "REPOMON_MCP_IDENTITY_TOKEN".into(),
+            "mismatch-secret-token".into(),
+        ));
+        let rendered = render_spawn_command(&mismatch_spec);
+        assert!(
+            rendered.contains("env-"),
+            "expected secret env file indirection in {rendered}"
+        );
+        assert_eq!(list_env_sh().len(), 2);
+
+        cleanup_secret_env_for_spec(&mismatch_spec);
+        assert_eq!(
+            list_env_sh(),
+            vec![stale_path.clone()],
+            "cleanup_secret_env_for_spec must remove only the matching secret env file"
+        );
+
+        // 3. Startup sweep: sweep_secret_env_dir deletes any leftover env-*.sh files.
+        sweep_secret_env_dir();
+        assert!(
+            list_env_sh().is_empty(),
+            "sweep_secret_env_dir must remove stale env-*.sh files: {:?}",
+            list_env_sh()
+        );
     }
 }

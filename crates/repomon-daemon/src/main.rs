@@ -102,6 +102,7 @@ async fn run() {
     // A release before this one created the config file, the database and the logs with default
     // modes, readable by every account on the machine. Close them before anything is served.
     repomon_core::private_fs::tighten_existing_state(&db);
+    repomon_core::agent::tmux::sweep_secret_env_dir();
 
     let store = match Store::open(&db) {
         Ok(s) => s,

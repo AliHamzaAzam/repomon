@@ -3843,6 +3843,7 @@ pub async fn dispatch(
             let lane = p.lane_id;
             let kind_str = kind.as_str().into_owned();
             let delivery_kind = kind.clone();
+            let cleanup_spec = spec.clone();
             let spawned = tokio::task::spawn_blocking(
                 move || -> repomon_core::Result<(String, Vec<String>)> {
                     let window = tmux.spawn_for_launch(lane, &spec)?;
@@ -3892,10 +3893,14 @@ pub async fn dispatch(
                 },
             )
             .await
-            .map_err(internal)?;
+            .map_err(|e| {
+                repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                internal(e)
+            })?;
             let (window, spawn_warnings) = match spawned {
                 Ok((window, warnings)) if window == expected_window => (window, warnings),
                 Ok((window, _)) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
                     let _ = ctx
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
@@ -3914,6 +3919,7 @@ pub async fn dispatch(
                     )));
                 }
                 Err(error) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
                     tracing::error!(lane_id = p.lane_id, agent = %p.agent, window = %expected_window, %error, "agent.spawn failed");
                     let _ = ctx
                         .store
@@ -5524,12 +5530,17 @@ pub async fn dispatch(
             ]);
             let tmux = ctx.backend.clone();
             let lane_id = home.lane_id;
+            let cleanup_spec = spec.clone();
             let spawned = tokio::task::spawn_blocking(move || tmux.spawn(lane_id, &spec))
                 .await
-                .map_err(internal)?;
+                .map_err(|e| {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    internal(e)
+                })?;
             let window = match spawned {
                 Ok(window) => window,
                 Err(error) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
                     let _ = ctx
                         .store
                         .revoke_controller_credential(controller_token)
