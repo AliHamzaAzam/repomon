@@ -230,12 +230,19 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         });
     }
 
+    // Populate the PATH executable cache off the async runtime before the supervision and
+    // legacy auto-approve loops start so valid descriptions are not held cold.
+    let _ =
+        tokio::task::spawn_blocking(repomon_core::agent::approval::refresh_path_executables_cache)
+            .await;
+
     // Periodically refresh the cached PATH executable set off the async runtime so approval
     // checks never block dialog classification on directory scans.
     {
         tokio::spawn(async move {
             let mut tick = interval(Duration::from_secs(300));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
             loop {
                 tick.tick().await;
                 let _ = tokio::task::spawn_blocking(

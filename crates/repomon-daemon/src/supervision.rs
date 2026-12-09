@@ -763,6 +763,15 @@ mod tests {
     }
 
     fn make_ctx(backend: Arc<dyn SessionBackend>) -> Arc<Ctx> {
+        static SEED: std::sync::Once = std::sync::Once::new();
+        SEED.call_once(|| {
+            approval::set_path_executables_cache(
+                ["sh", "bash", "install", "test", "true", "find", "read"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        });
         let store = Store::open_in_memory().unwrap();
         let mut config = Config::default();
         config.supervision.enabled = true;

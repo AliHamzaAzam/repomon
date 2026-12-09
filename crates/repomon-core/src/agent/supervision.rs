@@ -1913,6 +1913,15 @@ mod tests {
     use crate::agent::prompt::{DialogOption, detect_dialog, dialog_select_keys};
 
     fn test_scope() -> DialogScope {
+        static SEED: std::sync::Once = std::sync::Once::new();
+        SEED.call_once(|| {
+            approval::set_path_executables_cache(
+                ["sh", "bash", "install", "test", "true", "find", "read"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        });
         static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let root = ROOT
             .get_or_init(|| tempfile::tempdir().expect("tempdir for supervision tests"))
@@ -2865,6 +2874,15 @@ mod adversarial_tests {
     use crate::agent::prompt::detect_dialog;
 
     fn scope() -> DialogScope {
+        static SEED: std::sync::Once = std::sync::Once::new();
+        SEED.call_once(|| {
+            approval::set_path_executables_cache(
+                ["sh", "bash", "install", "test", "true", "find", "read"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        });
         static ROOT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
         let dir = ROOT.get_or_init(|| {
             let td = tempfile::tempdir().expect("tempdir for adversarial tests");

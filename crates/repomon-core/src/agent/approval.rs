@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 
 use super::prompt::PendingDialog;
 
@@ -25,6 +25,22 @@ pub fn dialog_command(d: &PendingDialog) -> Option<String> {
 /// could itself run something. Taking only the first line, as this used to, let a two-line command
 /// such as `ls` followed by `sh -c '...'` be judged by its harmless first line.
 pub fn command_from_lines(lines: &[String]) -> Option<String> {
+    let execs = cached_path_executables();
+    command_from_lines_with_cache(lines, execs.as_deref())
+}
+
+/// Read a single command line using an explicit `PATH` executable set.
+pub fn command_from_lines_with_executables(
+    lines: &[String],
+    path_executables: &HashSet<String>,
+) -> Option<String> {
+    command_from_lines_with_cache(lines, Some(path_executables))
+}
+
+fn command_from_lines_with_cache(
+    lines: &[String],
+    path_executables: Option<&HashSet<String>>,
+) -> Option<String> {
     let content: Vec<&str> = lines
         .iter()
         .map(|l| l.trim())
@@ -33,7 +49,12 @@ pub fn command_from_lines(lines: &[String]) -> Option<String> {
     let (cmd, rest) = content.split_first()?;
     match rest {
         [] => {}
-        [desc] if looks_like_description(desc) => {}
+        [desc] => {
+            let execs = path_executables?;
+            if !looks_like_description_with_executables(desc, execs) {
+                return None;
+            }
+        }
         _ => return None,
     }
     if cmd.ends_with('\u{2026}') {
@@ -210,7 +231,7 @@ const LAUNCHERS: &[&str] = &[
     "halt",
 ];
 
-static PATH_EXECUTABLES: OnceLock<RwLock<Arc<HashSet<String>>>> = OnceLock::new();
+static PATH_EXECUTABLES: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
 
 fn scan_path_executables_from(dirs: impl IntoIterator<Item = PathBuf>) -> HashSet<String> {
     let mut out = HashSet::new();
@@ -259,40 +280,32 @@ fn scan_path_executables() -> HashSet<String> {
     scan_path_executables_from(std::env::split_paths(&path_var))
 }
 
-fn cached_path_executables() -> Arc<HashSet<String>> {
-    let lock = PATH_EXECUTABLES.get_or_init(|| RwLock::new(Arc::new(scan_path_executables())));
-    lock.read()
-        .map(|g| Arc::clone(&*g))
-        .unwrap_or_else(|poisoned| Arc::clone(&*poisoned.into_inner()))
+fn cached_path_executables() -> Option<Arc<HashSet<String>>> {
+    PATH_EXECUTABLES
+        .read()
+        .map(|g| g.as_ref().map(Arc::clone))
+        .unwrap_or_else(|poisoned| poisoned.into_inner().as_ref().map(Arc::clone))
+}
+
+/// Replace the cached `PATH` executable set with an explicit set of lowercase binary names.
+pub fn set_path_executables_cache(executables: HashSet<String>) {
+    let fresh = Arc::new(executables);
+    match PATH_EXECUTABLES.write() {
+        Ok(mut guard) => *guard = Some(fresh),
+        Err(poisoned) => *poisoned.into_inner() = Some(fresh),
+    }
 }
 
 /// Recompute the cached set of executable names on `PATH` and swap it in. Designed to run inside
 /// `tokio::task::spawn_blocking` off the async runtime.
 pub fn refresh_path_executables_cache() {
-    let fresh = Arc::new(scan_path_executables());
-    if let Some(lock) = PATH_EXECUTABLES.get() {
-        match lock.write() {
-            Ok(mut guard) => *guard = fresh,
-            Err(poisoned) => *poisoned.into_inner() = fresh,
-        }
-    } else if PATH_EXECUTABLES.set(RwLock::new(fresh.clone())).is_err() {
-        if let Some(lock) = PATH_EXECUTABLES.get() {
-            match lock.write() {
-                Ok(mut guard) => *guard = fresh,
-                Err(poisoned) => *poisoned.into_inner() = fresh,
-            }
-        }
-    }
+    set_path_executables_cache(scan_path_executables());
 }
 
 /// Whether a line under a Bash command reads as the agent's prose description of it rather than
 /// as a second command. Descriptions must have at least two words, begin with a capitalized prose
 /// word (not an ALL-CAPS identifier, a known launcher/tool, or an executable on `PATH`), and
 /// contain no flags, paths, assignments, shell quotes, or mid-word colons.
-fn looks_like_description(line: &str) -> bool {
-    let execs = cached_path_executables();
-    looks_like_description_with_executables(line, &execs)
-}
 
 fn looks_like_description_with_executables(line: &str, path_executables: &HashSet<String>) -> bool {
     let words: Vec<&str> = line.split_whitespace().collect();
@@ -626,6 +639,15 @@ mod tests {
     }
 
     fn lines(v: &[&str]) -> Vec<String> {
+        static SEED: std::sync::Once = std::sync::Once::new();
+        SEED.call_once(|| {
+            set_path_executables_cache(
+                ["sh", "bash", "install", "test", "true", "find", "read"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        });
         v.iter().map(|s| s.to_string()).collect()
     }
 
