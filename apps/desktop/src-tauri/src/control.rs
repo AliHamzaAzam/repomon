@@ -43,10 +43,24 @@ pub fn service_is_installed(status: &str) -> bool {
     !normalized.is_empty() && !normalized.contains("not installed")
 }
 
-pub fn is_service_managed() -> bool {
-    service::status()
-        .map(|status| service_is_installed(&status))
-        .unwrap_or(false)
+async fn run_blocking<T, F>(op: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+pub async fn is_service_managed_async() -> bool {
+    run_blocking(|| {
+        service::status()
+            .map(|status| service_is_installed(&status))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Build the service summary from one status query. The status command is a child process
@@ -64,22 +78,32 @@ fn service_info(status: Result<String, String>) -> DaemonServiceInfo {
     }
 }
 
+pub async fn service_info_async() -> DaemonServiceInfo {
+    run_blocking(|| service_info(service::status().map_err(|error| error.to_string())))
+        .await
+        .unwrap_or_else(|error| service_info(Err(error)))
+}
+
+async fn service_start_blocking() -> Result<(), String> {
+    run_blocking(|| service::start().map_err(|error| error.to_string())).await?
+}
+
+async fn service_stop_blocking() -> Result<(), String> {
+    run_blocking(|| service::stop().map_err(|error| error.to_string())).await?
+}
+
 /// Reports whether a system service manages the daemon. Async and on the blocking pool: as a
 /// synchronous command it ran the status child process, twice, on the main thread.
 #[tauri::command]
 pub async fn daemon_service_info() -> DaemonServiceInfo {
-    tauri::async_runtime::spawn_blocking(|| {
-        service_info(service::status().map_err(|error| error.to_string()))
-    })
-    .await
-    .unwrap_or_else(|error| service_info(Err(error.to_string())))
+    service_info_async().await
 }
 
 #[tauri::command]
 pub async fn daemon_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.manual_stop.store(true, Ordering::SeqCst);
     let endpoint = state.endpoint().to_string();
-    let service_managed = is_service_managed();
+    let service_managed = is_service_managed_async().await;
 
     // 1. Call daemon.shutdown RPC and wait for the listener to actually go away, not just a
     // fixed delay (see `wait_until_unreachable`).
@@ -94,7 +118,7 @@ pub async fn daemon_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(
 
     // 2. If service-managed, stop service so launchd/systemd KeepAlive doesn't revive it
     if service_managed {
-        let _ = service::stop();
+        let _ = service_stop_blocking().await;
     }
 
     publish(
@@ -109,10 +133,10 @@ pub async fn daemon_stop(app: AppHandle, state: State<'_, AppState>) -> Result<(
 pub async fn daemon_start(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.manual_stop.store(false, Ordering::SeqCst);
     let endpoint = state.endpoint().to_string();
-    let service_managed = is_service_managed();
+    let service_managed = is_service_managed_async().await;
 
     if service_managed {
-        service::start().map_err(|e| e.to_string())?;
+        service_start_blocking().await?;
     } else {
         let socket = PathBuf::from(&endpoint);
         // Observe early child exits so a loader failure is reported as a failed start.
@@ -148,7 +172,7 @@ impl Drop for ManualStopResetGuard<'_> {
     }
 }
 
-async fn run_managed_service_restart<S, W, WF, T, SL, SLF>(
+async fn run_managed_service_restart<S, SF, W, WF, T, TF, SL, SLF>(
     manual_stop: &AtomicBool,
     stop: S,
     wait_unreachable: W,
@@ -156,19 +180,21 @@ async fn run_managed_service_restart<S, W, WF, T, SL, SLF>(
     mut sleep: SL,
 ) -> Result<(), String>
 where
-    S: FnOnce(),
+    S: FnOnce() -> SF,
+    SF: std::future::Future<Output = ()>,
     W: FnOnce() -> WF,
     WF: std::future::Future<Output = ()>,
-    T: FnMut() -> Result<(), String>,
+    T: FnMut() -> TF,
+    TF: std::future::Future<Output = Result<(), String>>,
     SL: FnMut(Duration) -> SLF,
     SLF: std::future::Future<Output = ()>,
 {
     let _reset_manual_stop = ManualStopResetGuard(manual_stop);
-    stop();
+    stop().await;
     wait_unreachable().await;
-    if start().is_err() {
+    if start().await.is_err() {
         sleep(Duration::from_millis(500)).await;
-        start()?;
+        start().await?;
     }
     Ok(())
 }
@@ -178,7 +204,7 @@ pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Resul
     state.manual_stop.store(true, Ordering::SeqCst);
     let reset_manual_stop = ManualStopResetGuard(&state.manual_stop);
     let endpoint = state.endpoint().to_string();
-    let service_managed = is_service_managed();
+    let service_managed = is_service_managed_async().await;
 
     // Wait for the listener to release its endpoint before launching a replacement.
     let socket = PathBuf::from(&endpoint);
@@ -193,11 +219,11 @@ pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Resul
     let result = if service_managed {
         run_managed_service_restart(
             &state.manual_stop,
-            || {
-                let _ = service::stop();
+            || async {
+                let _ = service_stop_blocking().await;
             },
             || wait_until_unreachable(&socket, Duration::from_secs(3)),
-            || service::start().map_err(|e| e.to_string()),
+            service_start_blocking,
             tokio::time::sleep,
         )
         .await
@@ -296,15 +322,19 @@ mod tests {
         let mut sleeps_a = Vec::new();
         let res_a = run_managed_service_restart(
             &manual_stop_a,
-            || stop_calls_a += 1,
+            || {
+                stop_calls_a += 1;
+                std::future::ready(())
+            },
             || std::future::ready(()),
             || {
                 start_calls_a += 1;
-                if start_calls_a == 1 {
+                let res = if start_calls_a == 1 {
                     Err("transient bootout error".into())
                 } else {
                     Ok(())
-                }
+                };
+                std::future::ready(res)
             },
             |d| {
                 sleeps_a.push(d);
@@ -325,11 +355,14 @@ mod tests {
         let mut sleeps_b = Vec::new();
         let res_b = run_managed_service_restart(
             &manual_stop_b,
-            || stop_calls_b += 1,
+            || {
+                stop_calls_b += 1;
+                std::future::ready(())
+            },
             || std::future::ready(()),
             || {
                 start_calls_b += 1;
-                Err(format!("start attempt {start_calls_b} failed"))
+                std::future::ready(Err(format!("start attempt {start_calls_b} failed")))
             },
             |d| {
                 sleeps_b.push(d);
@@ -344,6 +377,37 @@ mod tests {
         assert!(
             !manual_stop_b.load(Ordering::SeqCst),
             "manual_stop must be cleared even when restart fails so the health loop can reconnect"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_service_calls_do_not_stall_async_worker() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hb_ticks = Arc::clone(&ticks);
+        let hb_stop = Arc::clone(&stop);
+        let heartbeat = tokio::spawn(async move {
+            while !hb_stop.load(Ordering::Acquire) {
+                hb_ticks.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+
+        tokio::task::yield_now().await;
+        let before = ticks.load(Ordering::SeqCst);
+        run_blocking(|| std::thread::sleep(Duration::from_millis(120)))
+            .await
+            .unwrap();
+        let during = ticks.load(Ordering::SeqCst).saturating_sub(before);
+
+        stop.store(true, Ordering::Release);
+        let _ = heartbeat.await;
+        assert!(
+            during >= 3,
+            "expected heartbeat to advance >= 3 ticks during blocking call, got {during}"
         );
     }
 }
