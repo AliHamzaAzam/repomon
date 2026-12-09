@@ -273,14 +273,15 @@ impl Inner {
     /// Spawn the reader + writer tasks for `stream`, install its outbound channel, and mark the
     /// connection live. Reused for the initial connect and tests.
     fn spawn_io(self: &Arc<Self>, stream: IpcStream) {
-        let out_tx = self.spawn_io_unpublished(stream);
-        self.publish_io(out_tx);
+        let io = self.spawn_io_unpublished(stream);
+        let _ = io.publish(self);
     }
 
-    /// Spawn the reader + writer tasks for `stream` without yet exposing `out_tx` or marking
-    /// `connected = true`. Callers that must complete `client.identify` before ordinary RPCs may
-    /// use the connection send their handshake on the returned sender and then call [`publish_io`].
-    fn spawn_io_unpublished(self: &Arc<Self>, stream: IpcStream) -> mpsc::Sender<Vec<u8>> {
+    /// Spawn the reader + writer tasks for `stream` without yet exposing `out_tx`, registering
+    /// their handles in `tasks`, or marking `connected = true`. Dropping the returned guard without
+    /// calling [`UnpublishedIo::publish`] aborts both tasks immediately so a failed handshake
+    /// never leaks an open socket or background tasks.
+    fn spawn_io_unpublished(self: &Arc<Self>, stream: IpcStream) -> UnpublishedIo {
         let (mut rd, mut wr) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(128);
         // Each (re)connect bumps the epoch; the reader task below captures it so it can tell
@@ -321,25 +322,17 @@ impl Inner {
             // Only run disconnect cleanup if no reconnect has since installed a newer connection;
             // otherwise a stale reader from a superseded socket would mark a healthy one dead.
             if inner.epoch.load(Ordering::SeqCst) == epoch {
+                let (closed_tx, _) = mpsc::channel(1);
+                *inner.out_tx.lock().unwrap() = closed_tx;
                 inner.connected.store(false, Ordering::SeqCst);
                 inner.pending.lock().unwrap().clear();
             }
         });
 
-        let mut tasks = self.tasks.lock().unwrap();
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(writer.abort_handle());
-        tasks.push(reader.abort_handle());
-        drop(tasks);
-        out_tx
-    }
-
-    fn publish_io(&self, out_tx: mpsc::Sender<Vec<u8>>) {
-        *self.out_tx.lock().unwrap() = out_tx;
-        self.connected.store(true, Ordering::SeqCst);
-        // `shutdown` may have run between a reconnect's check and this connection going live.
-        if self.closed.load(Ordering::SeqCst) {
-            self.shutdown();
+        UnpublishedIo {
+            out_tx,
+            handles: [writer.abort_handle(), reader.abort_handle()],
+            published: false,
         }
     }
 
@@ -385,7 +378,7 @@ impl Inner {
             }
         };
         *self.reconnect_failure.lock().unwrap() = None;
-        let out = self.spawn_io_unpublished(stream);
+        let io = self.spawn_io_unpublished(stream);
 
         // Complete `client.identify` BEFORE publishing `out_tx` and flipping `connected = true` so
         // concurrent callers cannot race ahead of identification and execute as `ConnRole::Local`.
@@ -396,7 +389,7 @@ impl Inner {
             self.pending.lock().unwrap().insert(id, tx);
             let req = Request::new(id, "client.identify", Some(params));
             let bytes = serde_json::to_vec(&req)?;
-            if out.send(bytes).await.is_err() {
+            if io.out_tx.send(bytes).await.is_err() {
                 self.pending.lock().unwrap().remove(&id);
                 return Err(CallFailure::Disconnected.into());
             }
@@ -416,7 +409,7 @@ impl Inner {
                 }
             }
         }
-        self.publish_io(out.clone());
+        let out = io.publish(self);
         if self.closed.load(Ordering::SeqCst) {
             return Err(CallFailure::Disconnected.into());
         }
@@ -447,6 +440,40 @@ impl Inner {
             }
         }
         Ok(())
+    }
+}
+
+struct UnpublishedIo {
+    out_tx: mpsc::Sender<Vec<u8>>,
+    handles: [tokio::task::AbortHandle; 2],
+    published: bool,
+}
+
+impl UnpublishedIo {
+    fn publish(mut self, inner: &Inner) -> mpsc::Sender<Vec<u8>> {
+        self.published = true;
+        let mut tasks = inner.tasks.lock().unwrap();
+        tasks.retain(|task| !task.is_finished());
+        tasks.extend(self.handles.iter().cloned());
+        drop(tasks);
+        let out_tx = self.out_tx.clone();
+        *inner.out_tx.lock().unwrap() = self.out_tx.clone();
+        inner.connected.store(true, Ordering::SeqCst);
+        // `shutdown` may have run between a reconnect's check and this connection going live.
+        if inner.closed.load(Ordering::SeqCst) {
+            inner.shutdown();
+        }
+        out_tx
+    }
+}
+
+impl Drop for UnpublishedIo {
+    fn drop(&mut self) {
+        if !self.published {
+            for h in &self.handles {
+                h.abort();
+            }
+        }
     }
 }
 
@@ -972,6 +999,107 @@ mod tests {
         assert!(
             inner.pending.lock().unwrap().contains_key(&42),
             "a stale reader must not clear in-flight calls belonging to the new connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_identify_on_reconnect_closes_unpublished_socket_and_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("d.sock");
+        let mut listener = transport::listen(&Endpoint::from_path(&sock))
+            .await
+            .unwrap();
+
+        let (eof_tx, eof_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            // First connection: accept `client.identify`, answer ok, then drop the socket.
+            let first = listener.accept().await.unwrap();
+            let (mut rd1, mut wr1) = tokio::io::split(first);
+            let frame1 = read_frame(&mut rd1).await.unwrap().unwrap();
+            let req1: Request = serde_json::from_slice(&frame1).unwrap();
+            assert_eq!(req1.method, "client.identify");
+            write_message(&mut wr1, &Response::ok(req1.id, Value::Null))
+                .await
+                .unwrap();
+            drop(rd1);
+            drop(wr1);
+
+            // Second connection (reconnect): reject `client.identify` with a JSON-RPC error, then
+            // wait for the client side to close the unpublished socket.
+            let second = listener.accept().await.unwrap();
+            let (mut rd2, mut wr2) = tokio::io::split(second);
+            let frame2 = read_frame(&mut rd2).await.unwrap().unwrap();
+            let req2: Request = serde_json::from_slice(&frame2).unwrap();
+            assert_eq!(req2.method, "client.identify");
+            let err_json = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req2.id,
+                "error": { "code": -32602, "message": "bad token" }
+            });
+            write_frame(&mut wr2, &serde_json::to_vec(&err_json).unwrap())
+                .await
+                .unwrap();
+
+            let eof = read_frame(&mut rd2).await;
+            let _ = eof_tx.send(eof.map(|f| f.is_none()).unwrap_or(false));
+        });
+
+        let client = DaemonClient::connect_inner(&sock, None).await.unwrap();
+        client
+            .identify(serde_json::json!({ "identity_token": "t" }))
+            .await
+            .unwrap();
+
+        // Wait until the first reader observes EOF and marks the client disconnected.
+        for _ in 0..100 {
+            if !client.inner.connected.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!client.inner.connected.load(Ordering::SeqCst));
+
+        // Now trigger reconnect via a normal call; identify fails and must tear down the
+        // unpublished socket and abort both reader and writer tasks.
+        let err = client.call("ping", None).await;
+        assert!(err.is_err(), "expected call to fail when identify fails");
+
+        let reached_eof = tokio::time::timeout(Duration::from_millis(500), eof_rx)
+            .await
+            .expect("server stream must reach EOF promptly rather than leaking an open socket")
+            .unwrap();
+        assert!(
+            reached_eof,
+            "expected clean EOF (Ok(None)) on server stream"
+        );
+
+        // Give aborted tasks a brief tick to settle to finished state.
+        for _ in 0..20 {
+            if client
+                .inner
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| !t.is_finished())
+                .count()
+                == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            client
+                .inner
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|t| !t.is_finished())
+                .count(),
+            0,
+            "failed identify must not leave live reader/writer tasks"
         );
     }
 }
