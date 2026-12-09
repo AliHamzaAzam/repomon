@@ -560,7 +560,7 @@ pub fn classify_dialog(d: &PendingDialog, kind: AgentKind, scope: &DialogScope) 
         let repo_scoped = extract_tool_name(&d.question).is_none()
             && file_write_target(d).is_some_and(|p| {
                 !approval::is_always_escalate(&p)
-                    && !is_protected_write_path(&p)
+                    && !is_protected_write_target(&p, scope)
                     && is_path_in_scope(&p, scope)
             });
         return Classification {
@@ -797,6 +797,58 @@ fn is_protected_write_path(token: &str) -> bool {
         }
     }
     false
+}
+
+/// Checks both the lexical token and its canonical worktree-relative path against
+/// [`is_protected_write_path`], so symlinks inside the worktree pointing at protected control
+/// files or directories cannot bypass the guard.
+fn is_protected_write_target(token: &str, scope: &DialogScope) -> bool {
+    if is_protected_write_path(token) {
+        return true;
+    }
+    let clean = token.trim_matches(|c: char| {
+        c == '\'' || c == '"' || c == '`' || c == ',' || c == ';' || c == ':'
+    });
+    if clean.is_empty() {
+        return true;
+    }
+    let root = match std::fs::canonicalize(&scope.worktree) {
+        Ok(root) => root,
+        Err(_) => {
+            // Match `resolves_inside`: synthetic non-existent test worktrees rely on lexical check.
+            return !std::fs::symlink_metadata(&scope.worktree)
+                .err()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        }
+    };
+    let candidate = if Path::new(clean).has_root() {
+        PathBuf::from(clean)
+    } else {
+        scope.worktree.join(clean)
+    };
+    let mut at = Some(candidate.as_path());
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    while let Some(p) = at {
+        if std::fs::symlink_metadata(p).is_ok() {
+            let Ok(real) = std::fs::canonicalize(p) else {
+                return true;
+            };
+            let Ok(rel_prefix) = real.strip_prefix(&root) else {
+                return true;
+            };
+            let mut resolved = rel_prefix.to_path_buf();
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return is_protected_write_path(&resolved.to_string_lossy());
+        }
+        let Some(name) = p.file_name() else {
+            return true;
+        };
+        tail.push(name);
+        at = p.parent();
+    }
+    true
 }
 
 /// Whether `candidate` (lexically under `worktree`) still lands inside it once symlinks are
@@ -2517,6 +2569,72 @@ Do you want to proceed?\n\
         ] {
             assert_eq!(def.classes.get(&other), Some(&PolicyAction::Hold));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_inside_worktree_to_protected_control_path_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path();
+        std::fs::create_dir_all(wt.join(".claude")).unwrap();
+        std::fs::write(wt.join(".mcp.json"), "{}\n").unwrap();
+        std::fs::create_dir_all(wt.join("docs")).unwrap();
+        std::fs::write(wt.join("docs/normal.md"), "# docs\n").unwrap();
+        std::os::unix::fs::symlink("../.claude", wt.join("docs/cfg")).unwrap();
+        std::os::unix::fs::symlink("../.mcp.json", wt.join("docs/mcp_link.json")).unwrap();
+
+        let scope = DialogScope {
+            worktree: wt.to_path_buf(),
+            repo_root: wt.to_path_buf(),
+        };
+        let mut cfg = SupervisionConfig::default();
+        cfg.classes
+            .insert(DialogClass::FileWrite, PolicyAction::AutoApprove);
+        let policy = resolve(&cfg, None);
+
+        let edit_dialog = |target: &str| {
+            let row = |s: &str| format!("│ {s:<60}│");
+            let pane = [
+                format!("╭{}╮", "─".repeat(61)),
+                row("Edit file"),
+                row(""),
+                row(&format!("  {target}")),
+                row(""),
+                row("Do you want to make this edit to the file?"),
+                row("❯ 1. Yes"),
+                row("  2. Yes, and don't ask again for this file"),
+                row("  3. No, and tell Claude what to do"),
+                format!("╰{}╯", "─".repeat(61)),
+            ]
+            .join("\n");
+            let d = detect_dialog(&pane).expect("edit dialog must parse");
+            let c = classify_dialog(&d, AgentKind::ClaudeCode, &scope);
+            let dec = evaluate(&policy, &c, &d, AgentKind::ClaudeCode, false);
+            (c, dec)
+        };
+
+        for protected_target in ["docs/cfg/settings.local.json", "docs/mcp_link.json"] {
+            let (c, dec) = edit_dialog(protected_target);
+            assert_eq!(c.class, DialogClass::FileWrite);
+            assert!(
+                !c.repo_scoped,
+                "{protected_target} symlink to protected control path must not be repo_scoped"
+            );
+            assert_eq!(
+                dec.action,
+                PolicyAction::Hold,
+                "{protected_target} symlink to protected control path must be held"
+            );
+        }
+
+        let (c, dec) = edit_dialog("docs/normal.md");
+        assert_eq!(c.class, DialogClass::FileWrite);
+        assert!(c.repo_scoped, "docs/normal.md should remain repo_scoped");
+        assert_eq!(
+            dec.action,
+            PolicyAction::AutoApprove,
+            "docs/normal.md should auto-approve"
+        );
     }
 }
 
