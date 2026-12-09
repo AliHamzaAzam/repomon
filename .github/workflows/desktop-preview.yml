@@ -46,13 +46,21 @@ jobs:
         shell: pwsh
         run: .github/scripts/windows-smoke.ps1 -Triple "x86_64-pc-windows-msvc"
 
-  # Build all platforms into a temporary staging draft release so the live desktop-preview
-  # release stays intact during the 30-45 minute build and is never broken by a failed matrix leg.
-  preview:
+  # Rebuild the moving release to keep versionless artifacts and updater signatures matched.
+  reset:
     needs: windows-smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete the stale desktop-preview release + tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete desktop-preview -R ${{ github.repository }} --cleanup-tag --yes || true
+
+  preview:
+    needs: [reset, windows-smoke]
     strategy:
-      fail-fast: true
-      # Serialize metadata updates because each platform read-modify-writes the staging latest.json.
+      fail-fast: false
+      # Serialize metadata updates because each platform read-modify-writes the same latest.json.
       max-parallel: 1
       matrix:
         include:
@@ -177,152 +185,60 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
-          tagName: desktop-preview-staging-${{ github.run_id }}
-          releaseName: Repomon Desktop (preview staging ${{ github.run_id }})
-          releaseBody: Temporary staging draft for desktop-preview run ${{ github.run_id }}.
-          releaseDraft: true
+
+          tagName: desktop-preview
+          releaseName: Repomon Desktop (preview)
+          releaseBody: |
+            ## Download
+
+            | Platform | Download and install |
+            |---|---|
+            | macOS | Download the DMG for your Mac. The preview channel provides a universal build for Apple silicon and Intel; a versioned release may provide separate builds. Open the DMG and drag Repomon to Applications. |
+            | Windows | Download the x64 setup EXE and run the installer. No WSL or separate Visual C++ runtime is required. |
+            | Linux | Download an AppImage, deb or rpm. Make the AppImage executable, or install the package with your distribution's package manager. |
+
+            ## Included and required tools
+
+            The app bundles the daemon (`repomond`), the CLI/TUI (`repomon`), portable tmux on macOS and Linux, and the ConPTY agent host on Windows. No existing Repomon installation or separate tmux install is required for the desktop app.
+
+            Install Git and at least one agent CLI, such as Claude Code or Codex, and sign in to that agent. The setup wizard checks these prerequisites. To use the bundled CLI from a terminal, choose Settings > System > Command-line tools > Install.
+
+            ## Preview channel and updates
+
+            [desktop-preview](https://github.com/AliHamzaAzam/repomon/releases/tag/desktop-preview) is the moving desktop release used by preview-channel installs for updates. "Preview" names that rolling testing channel, not a requirement to assemble the app yourself. The standalone CLI uses the [latest versioned release](https://github.com/AliHamzaAzam/repomon/releases/latest). Check desktop updates in Settings > General > Check for updates.
+
+            Updates are cryptographically signed. The current desktop downloads do not yet have an OS-level code signature, so macOS Gatekeeper or Windows SmartScreen may prompt on first install. Those are separate signing systems. On macOS, use the system's Open Anyway approval for the downloaded app; on Windows, use More info > Run anyway if SmartScreen prompts.
+
+            ## First launch
+
+            Open Repomon after the OS approval. The bundled daemon starts automatically. The first-run wizard checks Git, the agent runtime and installed agent CLIs, then helps you add a repository, choose an agent and configure notifications and optional Repomind. Add a lane and start your agent; its terminal appears in the workspace.
+          releaseDraft: false
           prerelease: true
           includeUpdaterJson: true
           args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --config ${{ matrix.config }}
 
-  # Promote staged assets into desktop-preview in place once all platforms succeed and latest.json
-  # validates, avoiding any multi-minute window where desktop-preview is deleted or half-updated.
-  publish:
+  cleanup:
     needs: preview
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Promote staged artifacts to desktop-preview and verify updater manifest
+      - name: Remove stale preview assets and verify updater manifest
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          STAGING_TAG: desktop-preview-staging-${{ github.run_id }}
-          REPO: ${{ github.repository }}
-          COMMIT_SHA: ${{ github.sha }}
         run: |
-          set -euo pipefail
           version="$(jq -r .version apps/desktop/src-tauri/tauri.conf.json)"
-          mkdir -p staging
-
-          release_json="$(gh api --paginate "repos/${REPO}/releases?per_page=100" \
-            --jq ".[] | select(.draft == true and .tag_name == \"${STAGING_TAG}\")" | jq -s '.[0]')"
-          if [[ -z "$release_json" || "$release_json" == "null" ]]; then
-            echo "::error::Staging draft release '${STAGING_TAG}' was not found."
-            exit 1
-          fi
-
-          jq -r '.assets[] | "\(.id)\t\(.name)"' <<<"$release_json" | while IFS=$'\t' read -r asset_id asset_name; do
-            gh api "repos/${REPO}/releases/assets/${asset_id}" \
-              -H "Accept: application/octet-stream" > "staging/${asset_name}"
+          gh release view desktop-preview --json assets --jq '.assets[].name' | while IFS= read -r asset; do
+            case "$asset" in
+              latest.json|Repomon_universal.app.tar.gz|Repomon_universal.app.tar.gz.sig|*"$version"*) ;;
+              *) gh release delete-asset desktop-preview "$asset" -y ;;
+            esac
           done
-
-          if [[ ! -f staging/latest.json ]]; then
-            echo "::error::Staging draft release '${STAGING_TAG}' is missing latest.json."
-            exit 1
-          fi
-
-          # Point updater URLs at the live desktop-preview tag (signatures sign only binary bytes).
-          jq --arg from "/releases/download/${STAGING_TAG}/" \
-             --arg to "/releases/download/desktop-preview/" '
-            .platforms |= with_entries(.value.url |= (split($from) | join($to)))
-          ' staging/latest.json > staging/latest.json.tmp
-          mv staging/latest.json.tmp staging/latest.json
-
-          jq -e --arg version "$version" '
-            .version == $version
-            and (.platforms["darwin-aarch64"].signature | length > 0)
-            and (.platforms["darwin-aarch64"].url | contains("/releases/download/desktop-preview/"))
-            and (.platforms["darwin-x86_64"].signature | length > 0)
-            and (.platforms["darwin-x86_64"].url | contains("/releases/download/desktop-preview/"))
-            and (.platforms["linux-x86_64"].signature | length > 0)
-            and (.platforms["linux-x86_64"].url | contains("/releases/download/desktop-preview/"))
-            and (.platforms["windows-x86_64"].signature | length > 0)
-            and (.platforms["windows-x86_64"].url | contains("/releases/download/desktop-preview/"))
-          ' staging/latest.json
-
-          cat <<'EOF' > release-body.md
-          ## Download
-
-          | Platform | Download and install |
-          |---|---|
-          | macOS | Download the DMG for your Mac. The preview channel provides a universal build for Apple silicon and Intel; a versioned release may provide separate builds. Open the DMG and drag Repomon to Applications. |
-          | Windows | Download the x64 setup EXE and run the installer. No WSL or separate Visual C++ runtime is required. |
-          | Linux | Download an AppImage, deb or rpm. Make the AppImage executable, or install the package with your distribution's package manager. |
-
-          ## Included and required tools
-
-          The app bundles the daemon (`repomond`), the CLI/TUI (`repomon`), portable tmux on macOS and Linux, and the ConPTY agent host on Windows. No existing Repomon installation or separate tmux install is required for the desktop app.
-
-          Install Git and at least one agent CLI, such as Claude Code or Codex, and sign in to that agent. The setup wizard checks these prerequisites. To use the bundled CLI from a terminal, choose Settings > System > Command-line tools > Install.
-
-          ## Preview channel and updates
-
-          [desktop-preview](https://github.com/AliHamzaAzam/repomon/releases/tag/desktop-preview) is the moving desktop release used by preview-channel installs for updates. "Preview" names that rolling testing channel, not a requirement to assemble the app yourself. The standalone CLI uses the [latest versioned release](https://github.com/AliHamzaAzam/repomon/releases/latest). Check desktop updates in Settings > General > Check for updates.
-
-          Updates are cryptographically signed. The current desktop downloads do not yet have an OS-level code signature, so macOS Gatekeeper or Windows SmartScreen may prompt on first install. Those are separate signing systems. On macOS, use the system's Open Anyway approval for the downloaded app; on Windows, use More info > Run anyway if SmartScreen prompts.
-
-          ## First launch
-
-          Open Repomon after the OS approval. The bundled daemon starts automatically. The first-run wizard checks Git, the agent runtime and installed agent CLIs, then helps you add a repository, choose an agent and configure notifications and optional Repomind. Add a lane and start your agent; its terminal appears in the workspace.
-          EOF
-
-          if gh release view desktop-preview -R "${REPO}" >/dev/null 2>&1; then
-            # Update the moving tag without deleting the live release.
-            gh api --method PATCH "repos/${REPO}/git/refs/tags/desktop-preview" \
-              -f sha="${COMMIT_SHA}" -F force=true
-            # Upload binaries and signatures before latest.json so updaters never see dangling URLs.
-            non_manifest=()
-            for f in staging/*; do
-              [[ "$(basename "$f")" == "latest.json" ]] && continue
-              non_manifest+=("$f")
-            done
-            gh release upload desktop-preview "${non_manifest[@]}" -R "${REPO}" --clobber
-            gh release upload desktop-preview staging/latest.json -R "${REPO}" --clobber
-            gh release edit desktop-preview -R "${REPO}" \
-              --title "Repomon Desktop (preview)" \
-              --notes-file release-body.md \
-              --prerelease
-            # Remove stale assets from earlier preview versions now that new assets are live.
-            gh release view desktop-preview -R "${REPO}" --json assets --jq '.assets[].name' | while IFS= read -r asset; do
-              if [[ ! -f "staging/${asset}" ]]; then
-                gh release delete-asset desktop-preview "$asset" -R "${REPO}" -y
-              fi
-            done
-          else
-            gh release create desktop-preview staging/* \
-              -R "${REPO}" \
-              --target "${COMMIT_SHA}" \
-              --title "Repomon Desktop (preview)" \
-              --notes-file release-body.md \
-              --prerelease
-          fi
-
-          # Final verification against the live desktop-preview latest.json.
-          asset_id="$(gh api "repos/${REPO}/releases/tags/desktop-preview" --jq '.assets[] | select(.name == "latest.json") | .id')"
-          gh api "repos/${REPO}/releases/assets/${asset_id}" -H "Accept: application/octet-stream" > live-latest.json
+          asset_id="$(gh api repos/${{ github.repository }}/releases/tags/desktop-preview --jq '.assets[] | select(.name == "latest.json") | .id')"
+          gh api "repos/${{ github.repository }}/releases/assets/$asset_id" -H "Accept: application/octet-stream" > latest.json
           jq -e --arg version "$version" '
             .version == $version
             and (.platforms["darwin-aarch64"].signature | length > 0)
             and (.platforms["linux-x86_64"].signature | length > 0)
             and (.platforms["windows-x86_64"].signature | length > 0)
-          ' live-latest.json
-
-  # Always remove the temporary staging draft release so failed or cancelled runs leave no clutter.
-  cleanup-staging:
-    needs: [preview, publish]
-    if: always() && (needs.preview.result == 'success' || needs.preview.result == 'failure' || needs.preview.result == 'cancelled')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Delete temporary staging draft release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          STAGING_TAG: desktop-preview-staging-${{ github.run_id }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh api --paginate "repos/${REPO}/releases?per_page=100" \
-            --jq ".[] | select(.draft == true and .tag_name == \"${STAGING_TAG}\") | .id" | while IFS= read -r release_id; do
-            [[ -n "$release_id" ]] || continue
-            gh api --method DELETE "repos/${REPO}/releases/${release_id}"
-          done
+          ' latest.json
