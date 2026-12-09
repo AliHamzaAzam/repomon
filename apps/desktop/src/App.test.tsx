@@ -95,7 +95,7 @@ describe("Repomon desktop shell", () => {
     // The pill alone is a dead end; the retrying state has to carry the fix and a way to report it.
     const trouble = within(container).getByTestId("connection-trouble");
     expect(within(trouble).getByText(/Visual C\+\+ runtime is missing/)).toBeInTheDocument();
-    expect(within(trouble).getByRole("button", { name: "Start daemon" })).toBeInTheDocument();
+    expect(within(trouble).queryByRole("button", { name: "Start daemon" })).not.toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Show log" })).toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Copy diagnostics" })).toBeInTheDocument();
     // The report is a row of the layout, not an overlay on top of the workspace, and it is
@@ -107,6 +107,32 @@ describe("Repomon desktop shell", () => {
     // An unreachable daemon reports no counts, so the rail prints none.
     expect(within(container).queryByText(/repos? ·/)).toBeNull();
     expect(within(container).queryByText(/Uptime/)).toBeNull();
+  });
+
+  it("does not render the trouble strip while starting or connecting", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const phase of ["starting", "connecting"] as const) {
+        const { container, unmount } = render(() => (
+          <App
+            connectionSource={sourceFor({
+              phase,
+              endpoint: "/tmp/repomon.sock",
+              message: "waiting",
+              hint: "still booting",
+              log_path: "/tmp/repomond.out.log",
+              daemon: null,
+            })}
+          />
+        ));
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(within(container).getByTestId("connection-strip")).toBeInTheDocument();
+        expect(container.querySelector("[data-testid='connection-trouble']")).toBeNull();
+        unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the trouble row out of the rail while the daemon is healthy", async () => {

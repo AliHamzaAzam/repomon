@@ -975,7 +975,7 @@ function App(props: AppProps) {
                   </div>
                 )}
               </Show>
-              <Show when={connection().phase !== "connected"}>
+              <Show when={connection().phase === "retrying" || connection().phase === "stopped"}>
                 <div class="connection-strip__trouble">
                   <Show when={connection().message}>
                     {(msg) => <span class="connection-strip__message" title={msg()}>{msg()}</span>}

@@ -104,7 +104,7 @@ describe("the connection rail's trouble row", () => {
     expect(await screen.findByText("no application is registered for .log")).toBeInTheDocument();
   });
 
-  it("offers Start daemon when the daemon is stopped or retrying, and not while starting", async () => {
+  it("offers Start daemon when the daemon was stopped by hand, and nowhere else", async () => {
     const start = vi.fn(async () => undefined);
     const stoppedView = render(() => (
       <ConnectionTrouble
@@ -126,8 +126,7 @@ describe("the connection rail's trouble row", () => {
         onStart={start}
       />
     ));
-    fireEvent.click(screen.getByRole("button", { name: "Start daemon" }));
-    await waitFor(() => expect(start).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("button", { name: "Start daemon" })).not.toBeInTheDocument();
     retryingView.unmount();
 
     render(() => (
