@@ -834,7 +834,7 @@ mod legacy_auto_approve_tests {
         │ Bash command                                 │\n\
         │                                              │\n\
         │   cargo install --path crates/repomon-tui    │\n\
-        │   Install the repomon TUI                    │\n\
+        │   Build the repomon TUI                      │\n\
         │                                              │\n\
         │ Do you want to proceed?                      │\n\
         │ ❯ 1. Yes                                     │\n\
@@ -971,7 +971,7 @@ mod legacy_auto_approve_tests {
                 "cargo install --path crates/repomon-tui    ",
                 "cargo install --path x;sh -c id            ",
             ),
-            DIALOG_A.replace("Install the repomon TUI", "sh -c id               "),
+            DIALOG_A.replace("Build the repomon TUI  ", "sh -c id               "),
         ] {
             let backend = Arc::new(ScriptedBackend::new(vec![pane.clone()]));
             let ctx = make_ctx(backend.clone());

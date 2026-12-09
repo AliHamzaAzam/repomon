@@ -230,6 +230,22 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         });
     }
 
+    // Periodically refresh the cached PATH executable set off the async runtime so approval
+    // checks never block dialog classification on directory scans.
+    {
+        tokio::spawn(async move {
+            let mut tick = interval(Duration::from_secs(300));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let _ = tokio::task::spawn_blocking(
+                    repomon_core::agent::approval::refresh_path_executables_cache,
+                )
+                .await;
+            }
+        });
+    }
+
     tokio::spawn(repomon_daemon::stream_output(ctx.clone()));
 
     // Clear unread pipe-panes so tmux cannot buffer their output indefinitely.

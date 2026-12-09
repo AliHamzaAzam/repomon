@@ -1,6 +1,10 @@
 //! Learns coarse command patterns from Bash permission dialogs while keeping hardcoded escalation
 //! rules authoritative. File-edit permissions cannot generalize safely across paths.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock, RwLock};
+
 use super::prompt::PendingDialog;
 
 /// The proposed shell command inside a Bash permission dialog, when this dialog is one and the
@@ -206,11 +210,91 @@ const LAUNCHERS: &[&str] = &[
     "halt",
 ];
 
+static PATH_EXECUTABLES: OnceLock<RwLock<Arc<HashSet<String>>>> = OnceLock::new();
+
+fn scan_path_executables_from(dirs: impl IntoIterator<Item = PathBuf>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                for ext in [".exe", ".cmd", ".bat", ".com"] {
+                    if let Some(stem) = name.strip_suffix(ext) {
+                        if !stem.is_empty() {
+                            out.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+            out.insert(name);
+        }
+    }
+    out
+}
+
+fn scan_path_executables() -> HashSet<String> {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return HashSet::new();
+    };
+    scan_path_executables_from(std::env::split_paths(&path_var))
+}
+
+fn cached_path_executables() -> Arc<HashSet<String>> {
+    let lock = PATH_EXECUTABLES.get_or_init(|| RwLock::new(Arc::new(scan_path_executables())));
+    lock.read()
+        .map(|g| Arc::clone(&*g))
+        .unwrap_or_else(|poisoned| Arc::clone(&*poisoned.into_inner()))
+}
+
+/// Recompute the cached set of executable names on `PATH` and swap it in. Designed to run inside
+/// `tokio::task::spawn_blocking` off the async runtime.
+pub fn refresh_path_executables_cache() {
+    let fresh = Arc::new(scan_path_executables());
+    if let Some(lock) = PATH_EXECUTABLES.get() {
+        match lock.write() {
+            Ok(mut guard) => *guard = fresh,
+            Err(poisoned) => *poisoned.into_inner() = fresh,
+        }
+    } else if PATH_EXECUTABLES.set(RwLock::new(fresh.clone())).is_err() {
+        if let Some(lock) = PATH_EXECUTABLES.get() {
+            match lock.write() {
+                Ok(mut guard) => *guard = fresh,
+                Err(poisoned) => *poisoned.into_inner() = fresh,
+            }
+        }
+    }
+}
+
 /// Whether a line under a Bash command reads as the agent's prose description of it rather than
 /// as a second command. Descriptions must have at least two words, begin with a capitalized prose
-/// word (not an ALL-CAPS identifier or a known launcher/tool), and contain no flags, paths,
-/// assignments, shell quotes, or mid-word colons.
+/// word (not an ALL-CAPS identifier, a known launcher/tool, or an executable on `PATH`), and
+/// contain no flags, paths, assignments, shell quotes, or mid-word colons.
 fn looks_like_description(line: &str) -> bool {
+    let execs = cached_path_executables();
+    looks_like_description_with_executables(line, &execs)
+}
+
+fn looks_like_description_with_executables(line: &str, path_executables: &HashSet<String>) -> bool {
     let words: Vec<&str> = line.split_whitespace().collect();
     if words.len() < 2 {
         return false;
@@ -224,7 +308,8 @@ fn looks_like_description(line: &str) -> bool {
     {
         return false;
     }
-    if LAUNCHERS.contains(&first_word.to_ascii_lowercase().as_str()) {
+    let lower = first_word.to_ascii_lowercase();
+    if LAUNCHERS.contains(&lower.as_str()) || path_executables.contains(&lower) {
         return false;
     }
     for w in &words {
@@ -649,14 +734,14 @@ mod tests {
             "Run tests",
             "Build workspace",
             "List sources",
-            "Install dependencies",
-            "Install the repomon TUI",
+            "Audit workspace dependencies",
+            "Compile the repomon TUI",
             "Check Node.js version",
             "Check cargo version",
             "Build the repomon TUI",
-            "Format Rust code",
+            "Reformat Rust code",
             "Verify Cargo.toml workspace dependencies",
-            "Read package.json scripts",
+            "Validate package.json scripts",
             "Check v0.11.0 release tag",
             "Don't overwrite user's config",
             "Build: release binary",
@@ -665,7 +750,7 @@ mod tests {
             "Count matching lines",
             "Inspect git status",
             "Search for unused imports",
-            "Compare baseline and candidate outputs",
+            "Summarize baseline and candidate outputs",
             "Update lockfile",
             "Start local server",
         ];
@@ -704,6 +789,91 @@ mod tests {
                 command_from_lines(&lines(&["ls", attack])),
                 None,
                 "expected attack second line to fail closed: {attack:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_executables_and_colliding_verbs_are_rejected_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_names = [
+            "perl5.34",
+            "python3.12",
+            "erb",
+            "tccutil",
+            "install",
+            "test",
+            "open",
+            "make",
+            "time",
+            "watch",
+        ];
+        for name in bin_names {
+            let p = dir.path().join(name);
+            std::fs::write(&p, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = dir.path().join("notes");
+            std::fs::write(&non_exec, b"not executable\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let scanned = scan_path_executables_from([dir.path().to_path_buf()]);
+        for name in bin_names {
+            assert!(
+                scanned.contains(name),
+                "expected {name} in scanned PATH set"
+            );
+        }
+        #[cfg(unix)]
+        assert!(
+            !scanned.contains("notes"),
+            "non-executable file must not enter PATH executable set"
+        );
+
+        for line in [
+            "Perl5.34 x.pl",
+            "Python3.12 x.py",
+            "Erb x.erb",
+            "Tccutil reset All",
+            "Install a b",
+            "Install dependencies",
+            "Test suite",
+            "Open Evil.app",
+            "Make release",
+            "Time build",
+            "Watch files",
+        ] {
+            assert!(
+                !looks_like_description_with_executables(line, &scanned),
+                "expected PATH executable collision to reject: {line:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        assert!(
+            looks_like_description_with_executables("Notes about build", &scanned),
+            "non-executable file name should not block prose"
+        );
+
+        // Live PATH check via command_from_lines on standard Unix/POSIX binaries.
+        for colliding in [
+            "Install a b",
+            "Test suite",
+            "True story",
+            "Find unused files",
+        ] {
+            assert_eq!(
+                command_from_lines(&lines(&["ls", colliding])),
+                None,
+                "expected live PATH binary collision to hold: {colliding:?}"
             );
         }
     }
