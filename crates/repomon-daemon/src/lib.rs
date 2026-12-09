@@ -315,9 +315,6 @@ pub struct Ctx {
     pub known_managed_sessions: Mutex<HashSet<String>>,
     /// Retains the last successful window metadata through transient probe failure.
     pub last_good_windows: Mutex<Vec<repomon_core::agent::WindowMeta>>,
-    /// When `last_good_windows` was last refreshed by a successful probe, so a permanently
-    /// failing backend cannot mask dead agents indefinitely.
-    pub last_good_windows_at: Mutex<Option<Instant>>,
     /// Consecutive empty `list_windows` results. A sudden total-empty is usually a tmux server
     /// bounce, not every agent exiting at once - `resolve_windows` reuses last-good until this
     /// reaches the confirm threshold, so a server restart doesn't mass-fire Idle.
@@ -518,7 +515,6 @@ impl Ctx {
             last_managed_windows: Mutex::new(HashSet::new()),
             known_managed_sessions: Mutex::new(HashSet::new()),
             last_good_windows: Mutex::new(Vec::new()),
-            last_good_windows_at: Mutex::new(None),
             window_empty_misses: Mutex::new(0),
             orphan_confirm: Mutex::new(HashMap::new()),
             session_loss_confirm: Mutex::new(0),
