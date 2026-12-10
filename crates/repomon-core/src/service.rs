@@ -110,6 +110,8 @@ pub enum ServiceOp {
     DisableNow,
     Stop,
     Restart,
+    /// Start only: a no-op for a unit that is already active, so it never kills a daemon.
+    Start,
     IsActive,
 }
 
@@ -121,6 +123,7 @@ pub fn systemctl_user_args(op: ServiceOp) -> Vec<&'static str> {
         ServiceOp::DisableNow => vec!["--user", "disable", "--now", UNIT_NAME],
         ServiceOp::Stop => vec!["--user", "stop", UNIT_NAME],
         ServiceOp::Restart => vec!["--user", "restart", UNIT_NAME],
+        ServiceOp::Start => vec!["--user", "start", UNIT_NAME],
         ServiceOp::IsActive => vec!["--user", "is-active", UNIT_NAME],
     }
 }
@@ -205,6 +208,50 @@ pub fn launchd_status_from_probe(list_output: Option<String>, plist_exists: bool
     }
 }
 
+/// What `launchctl list <label>` said about the job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchdListProbe {
+    /// The job is loaded; the output carries its properties (and `PID` while it has a process).
+    Listed(String),
+    /// launchd does not know the job: it was booted out, or never loaded.
+    NotLoaded,
+    /// The query itself failed (could not run, or an error other than "not found"). Says nothing
+    /// about the daemon, which may well be running.
+    Failed,
+}
+
+/// `launchctl list <label>` exits 113 with "Could not find service" for a job that is not loaded.
+const LAUNCHCTL_NOT_FOUND_EXIT: i32 = 113;
+
+/// Classifies one run of `launchctl list <label>`: `None` when it could not be run at all.
+pub fn launchd_list_probe(output: Option<(Option<i32>, &str, &str)>) -> LaunchdListProbe {
+    match output {
+        None => LaunchdListProbe::Failed,
+        Some((Some(0), stdout, _)) => LaunchdListProbe::Listed(stdout.to_string()),
+        Some((code, _, stderr)) => {
+            if code == Some(LAUNCHCTL_NOT_FOUND_EXIT)
+                || stderr.to_lowercase().contains("could not find service")
+            {
+                LaunchdListProbe::NotLoaded
+            } else {
+                LaunchdListProbe::Failed
+            }
+        }
+    }
+}
+
+/// The status string for a launchd probe. Only a job launchd reports as not loaded is "stopped";
+/// a query that failed is "unknown", because a daemon short of CPU can sit behind it and a caller
+/// that read "stopped" might start or restart over it.
+pub fn launchd_status_from_list(probe: LaunchdListProbe, plist_exists: bool) -> String {
+    match probe {
+        LaunchdListProbe::Listed(out) => out,
+        _ if !plist_exists => "not installed".to_string(),
+        LaunchdListProbe::NotLoaded => "stopped".to_string(),
+        LaunchdListProbe::Failed => "unknown".to_string(),
+    }
+}
+
 pub fn drive_launchd_start(
     domain: &str,
     plist: &Path,
@@ -254,6 +301,56 @@ pub fn drive_launchd_start_with_retry(
             }
         }
     }
+}
+
+/// Starts the launchd job only if it has no process: `kickstart` without `-k`, which leaves a
+/// running daemon alone, and a `bootstrap` (then the same plain `kickstart`) when the job is not
+/// loaded. Nothing here can stop a daemon: there is no `-k` and no `bootout`, and a `bootstrap`
+/// of a job that is already loaded only fails.
+pub fn drive_launchd_ensure_running(
+    domain: &str,
+    plist: &Path,
+    plist_exists: bool,
+    mut run: impl FnMut(&[&str]) -> Result<String>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<()> {
+    const BOOTSTRAP_RETRY_DELAYS_MS: [u64; 5] = [250, 500, 500, 750, 1000];
+    let target = format!("{domain}/{LABEL}");
+    let err = match run(&["kickstart", &target]) {
+        Ok(_) => return Ok(()),
+        Err(err) => err,
+    };
+    if !plist_exists {
+        return Err(err);
+    }
+    let plist_str = plist.to_string_lossy();
+    let mut attempt = 0usize;
+    loop {
+        match run(&["bootstrap", domain, plist_str.as_ref()]) {
+            Ok(_) => {
+                let _ = run(&["kickstart", &target]);
+                return Ok(());
+            }
+            Err(err) => match BOOTSTRAP_RETRY_DELAYS_MS.get(attempt) {
+                Some(&delay_ms) => {
+                    attempt += 1;
+                    sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                None => return Err(err),
+            },
+        }
+    }
+}
+
+/// Starts the systemd unit only if it is not active: `start`, never `restart`.
+pub fn drive_systemd_ensure_running(mut run: impl FnMut(&[&str]) -> Result<String>) -> Result<()> {
+    run(&systemctl_user_args(ServiceOp::Start)).map(|_| ())
+}
+
+/// Starts the logon task only if it is not running: `/Run` alone, never `/End` first. The task
+/// is created by `schtasks /Create`, whose default for a second start is to ignore it.
+pub fn drive_schtasks_ensure_running(mut run: impl FnMut(&[&str]) -> Result<String>) -> Result<()> {
+    run(&schtasks_args(TaskOp::Run)).map(|_| ())
 }
 
 #[cfg(target_os = "macos")]
@@ -323,6 +420,19 @@ mod platform {
         drive_launchd_start(&domain, &plist, plist.exists(), launchctl)
     }
 
+    /// Starts the job only if it has no process; see [`drive_launchd_ensure_running`].
+    pub fn ensure_running() -> Result<()> {
+        let plist = service_file_path();
+        let domain = format!("gui/{}", uid()?);
+        drive_launchd_ensure_running(
+            &domain,
+            &plist,
+            plist.exists(),
+            launchctl,
+            std::thread::sleep,
+        )
+    }
+
     pub fn stop() -> Result<()> {
         // The plist sets `KeepAlive = true`, so `launchctl kill TERM` causes launchd to respawn
         // `repomond` immediately. `bootout` cleanly stops the job without removing the plist.
@@ -336,8 +446,19 @@ mod platform {
     }
 
     pub fn status() -> Result<String> {
-        Ok(launchd_status_from_probe(
-            launchctl(&["list", LABEL]).ok(),
+        let output = Command::new("launchctl")
+            .args(["list", LABEL])
+            .output()
+            .ok();
+        let probe = launchd_list_probe(output.as_ref().map(|out| {
+            (
+                out.status.code(),
+                std::str::from_utf8(&out.stdout).unwrap_or_default(),
+                std::str::from_utf8(&out.stderr).unwrap_or_default(),
+            )
+        }));
+        Ok(launchd_status_from_list(
+            probe,
             service_file_path().exists(),
         ))
     }
@@ -403,9 +524,12 @@ mod platform {
     }
 
     fn systemctl(op: ServiceOp) -> Result<String> {
-        let args = systemctl_user_args(op);
+        systemctl_argv(&systemctl_user_args(op))
+    }
+
+    fn systemctl_argv(args: &[&str]) -> Result<String> {
         let out = Command::new("systemctl")
-            .args(&args)
+            .args(args)
             .output()
             .map_err(Error::Io)?;
         if !out.status.success() {
@@ -447,6 +571,11 @@ mod platform {
         systemctl(ServiceOp::Restart).map(|_| ())
     }
 
+    /// Starts the unit only if it is not active; see [`drive_systemd_ensure_running`].
+    pub fn ensure_running() -> Result<()> {
+        drive_systemd_ensure_running(systemctl_argv)
+    }
+
     pub fn stop() -> Result<()> {
         systemctl(ServiceOp::Stop).map(|_| ())
     }
@@ -456,10 +585,14 @@ mod platform {
             return Ok("not installed".to_string());
         }
         // `is-active` exits non-zero for inactive/failed, but stdout still carries the state.
-        let out = Command::new("systemctl")
+        // A query that cannot run says nothing about the daemon: "unknown", not an error that a
+        // caller could read as "no service".
+        let Ok(out) = Command::new("systemctl")
             .args(systemctl_user_args(ServiceOp::IsActive))
             .output()
-            .map_err(Error::Io)?;
+        else {
+            return Ok("unknown".to_string());
+        };
         let state = String::from_utf8_lossy(&out.stdout).trim().to_string();
         Ok(if state.is_empty() {
             "unknown".to_string()
@@ -545,12 +678,21 @@ mod platform {
         schtasks_op(TaskOp::Run).map(|_| ())
     }
 
+    /// Starts the task only if it is not running; see [`drive_schtasks_ensure_running`].
+    pub fn ensure_running() -> Result<()> {
+        drive_schtasks_ensure_running(schtasks)
+    }
+
     pub fn stop() -> Result<()> {
         schtasks_op(TaskOp::End).map(|_| ())
     }
 
     pub fn status() -> Result<String> {
         match schtasks_op(TaskOp::Query) {
+            // `schtasks` could not be run at all: that says nothing about the task.
+            Err(Error::Io(_)) => Ok("unknown".to_string()),
+            // A query that ran and failed is how a missing task answers; there is no file to
+            // check instead, and the message is localized.
             Err(_) => Ok("not installed".to_string()),
             Ok(out) => Ok(parse_query_status(&out).unwrap_or_else(|| "unknown".to_string())),
         }
@@ -580,6 +722,9 @@ mod platform {
     pub fn start() -> Result<()> {
         Err(unsupported())
     }
+    pub fn ensure_running() -> Result<()> {
+        Err(unsupported())
+    }
     pub fn stop() -> Result<()> {
         Err(unsupported())
     }
@@ -588,7 +733,7 @@ mod platform {
     }
 }
 
-pub use platform::{install, service_file_path, start, status, stop, uninstall};
+pub use platform::{ensure_running, install, service_file_path, start, status, stop, uninstall};
 
 /// Path to the daemon log file (stdout).
 pub fn log_file() -> PathBuf {
@@ -986,6 +1131,179 @@ mod tests {
                 std::time::Duration::from_millis(750),
                 std::time::Duration::from_millis(1000),
             ]
+        );
+    }
+
+    fn record(calls: &mut Vec<Vec<String>>, args: &[&str]) {
+        calls.push(args.iter().map(|s| (*s).to_string()).collect());
+    }
+
+    /// No argv a start-if-not-running sends can stop or restart a daemon.
+    fn assert_never_kills(calls: &[Vec<String>]) {
+        for call in calls {
+            assert!(!call.iter().any(|a| a == "-k"), "{call:?}");
+            assert!(!call.iter().any(|a| a == "bootout"), "{call:?}");
+            assert!(!call.iter().any(|a| a == "restart"), "{call:?}");
+            assert!(!call.iter().any(|a| a == "/End"), "{call:?}");
+            assert!(!call.iter().any(|a| a == "stop" || a == "kill"), "{call:?}");
+        }
+    }
+
+    #[test]
+    fn launchd_ensure_running_kickstarts_without_k_and_leaves_a_loaded_job_alone() {
+        let plist = Path::new("/Users/u/Library/LaunchAgents/com.repomon.daemon.plist");
+
+        // Loaded (running or not): one plain kickstart, which is a no-op for a running job.
+        let mut calls = Vec::new();
+        drive_launchd_ensure_running(
+            "gui/501",
+            plist,
+            true,
+            |args| {
+                record(&mut calls, args);
+                Ok(String::new())
+            },
+            |_| panic!("no retry needed"),
+        )
+        .unwrap();
+        assert_eq!(calls, vec![vec!["kickstart", "gui/501/com.repomon.daemon"]]);
+
+        // Not loaded: bootstrap, then the same plain kickstart.
+        let mut calls = Vec::new();
+        drive_launchd_ensure_running(
+            "gui/501",
+            plist,
+            true,
+            |args| {
+                record(&mut calls, args);
+                if calls.len() == 1 {
+                    Err(Error::Other("Could not find service".into()))
+                } else {
+                    Ok(String::new())
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                vec!["kickstart", "gui/501/com.repomon.daemon"],
+                vec![
+                    "bootstrap",
+                    "gui/501",
+                    "/Users/u/Library/LaunchAgents/com.repomon.daemon.plist"
+                ],
+                vec!["kickstart", "gui/501/com.repomon.daemon"],
+            ]
+        );
+        assert_never_kills(&calls);
+
+        // A kickstart that failed on a job that is in fact loaded: every bootstrap is refused,
+        // the error comes back, and nothing in between could have stopped the daemon.
+        let mut calls = Vec::new();
+        let err = drive_launchd_ensure_running(
+            "gui/501",
+            plist,
+            true,
+            |args| {
+                record(&mut calls, args);
+                Err(Error::Other(format!("{} failed", args[0])))
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("bootstrap failed"), "{err}");
+        assert_eq!(calls.len(), 1 + 6);
+        assert_never_kills(&calls);
+
+        // No plist: nothing to bootstrap.
+        let mut calls = Vec::new();
+        assert!(
+            drive_launchd_ensure_running(
+                "gui/501",
+                plist,
+                false,
+                |args| {
+                    record(&mut calls, args);
+                    Err(Error::Other("Could not find service".into()))
+                },
+                |_| {},
+            )
+            .is_err()
+        );
+        assert_eq!(calls, vec![vec!["kickstart", "gui/501/com.repomon.daemon"]]);
+    }
+
+    #[test]
+    fn systemd_and_task_scheduler_ensure_running_send_start_only() {
+        let mut calls = Vec::new();
+        drive_systemd_ensure_running(|args| {
+            record(&mut calls, args);
+            Ok(String::new())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![vec!["--user", "start", "repomon.service"]]);
+        assert_never_kills(&calls);
+
+        let mut calls = Vec::new();
+        drive_schtasks_ensure_running(|args| {
+            record(&mut calls, args);
+            Ok(String::new())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![vec!["/Run", "/TN", "RepomonDaemon"]]);
+        assert_never_kills(&calls);
+
+        // The restart the CLI and the explicit actions use is unchanged.
+        assert_eq!(
+            systemctl_user_args(ServiceOp::Restart),
+            ["--user", "restart", "repomon.service"]
+        );
+    }
+
+    #[test]
+    fn a_failed_launchctl_query_is_unknown_and_only_a_missing_job_is_stopped() {
+        let listed = "{\n\t\"PID\" = 4321;\n};";
+        assert_eq!(
+            launchd_list_probe(Some((Some(0), listed, ""))),
+            LaunchdListProbe::Listed(listed.into())
+        );
+        let not_found = "Could not find service \"com.repomon.daemon\" in domain for port";
+        assert_eq!(
+            launchd_list_probe(Some((Some(113), "", not_found))),
+            LaunchdListProbe::NotLoaded
+        );
+        assert_eq!(
+            launchd_list_probe(Some((Some(1), "", not_found))),
+            LaunchdListProbe::NotLoaded
+        );
+        // Could not run, killed by a signal, or any other error: the daemon may be running.
+        assert_eq!(launchd_list_probe(None), LaunchdListProbe::Failed);
+        assert_eq!(
+            launchd_list_probe(Some((None, "", ""))),
+            LaunchdListProbe::Failed
+        );
+        assert_eq!(
+            launchd_list_probe(Some((Some(5), "", "Input/output error"))),
+            LaunchdListProbe::Failed
+        );
+
+        assert_eq!(
+            launchd_status_from_list(LaunchdListProbe::Failed, true),
+            "unknown"
+        );
+        assert_eq!(
+            launchd_status_from_list(LaunchdListProbe::NotLoaded, true),
+            "stopped"
+        );
+        assert_eq!(
+            launchd_status_from_list(LaunchdListProbe::NotLoaded, false),
+            "not installed"
+        );
+        assert_eq!(
+            launchd_status_from_list(LaunchdListProbe::Listed(listed.into()), true),
+            listed
         );
     }
 }

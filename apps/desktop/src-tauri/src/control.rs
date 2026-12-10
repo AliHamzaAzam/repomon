@@ -65,7 +65,7 @@ pub async fn is_service_managed_async() -> bool {
 
 /// Build the service summary from one status query. The status command is a child process
 /// (`launchctl`, `systemctl`, `sc`), so it is run once and both fields are read from its output.
-fn service_info(status: Result<String, String>) -> DaemonServiceInfo {
+pub(crate) fn service_info(status: Result<String, String>) -> DaemonServiceInfo {
     match status {
         Ok(status) => DaemonServiceInfo {
             service_managed: service_is_installed(&status),
@@ -84,13 +84,38 @@ pub async fn service_info_async() -> DaemonServiceInfo {
         .unwrap_or_else(|error| service_info(Err(error)))
 }
 
-/// Asks the service manager to start the daemon, off the async workers: the start command is a
-/// child process (`launchctl`, `systemctl`, `schtasks`) and launchd's may retry with sleeps.
-pub(crate) async fn service_start_blocking() -> Result<(), String> {
-    run_blocking(|| service::start().map_err(|error| error.to_string())).await?
+/// How a start request treats a daemon that is already running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceStart {
+    /// Start the job only if it has no process (`launchctl kickstart` without `-k`, `systemctl
+    /// start`, `schtasks /Run`). A running daemon, however slow, is left alone. The only kind
+    /// automatic recovery may send: a daemon short of CPU can look down from outside.
+    IfNotRunning,
+    /// Start or restart (`kickstart -k`, `systemctl restart`, `/End` then `/Run`): kills a
+    /// running daemon. Only for an explicit user action.
+    Restart,
 }
 
-async fn service_stop_blocking() -> Result<(), String> {
+/// Asks the service manager to start the daemon, off the async workers: the start command is a
+/// child process (`launchctl`, `systemctl`, `schtasks`) and launchd's may retry with sleeps.
+pub(crate) async fn service_start_kind_blocking(kind: ServiceStart) -> Result<(), String> {
+    run_blocking(move || {
+        match kind {
+            ServiceStart::IfNotRunning => service::ensure_running(),
+            ServiceStart::Restart => service::start(),
+        }
+        .map_err(|error| error.to_string())
+    })
+    .await?
+}
+
+/// [`service_start_kind_blocking`] with restart semantics, for the Restart button and for Start
+/// after a manual Stop.
+pub(crate) async fn service_start_blocking() -> Result<(), String> {
+    service_start_kind_blocking(ServiceStart::Restart).await
+}
+
+pub(crate) async fn service_stop_blocking() -> Result<(), String> {
     run_blocking(|| service::stop().map_err(|error| error.to_string())).await?
 }
 
@@ -137,7 +162,15 @@ pub async fn daemon_start(app: AppHandle, state: State<'_, AppState>) -> Result<
     let service_managed = is_service_managed_async().await;
 
     if service_managed {
-        service_start_blocking().await?;
+        // After a manual Stop the job was booted out and a restart is what the button always
+        // did. Otherwise (the app gave up on automatic starts) the daemon may be running and
+        // only slow, so ask for a start that cannot kill it.
+        let kind = if state.manual_stop.load(Ordering::SeqCst) {
+            ServiceStart::Restart
+        } else {
+            ServiceStart::IfNotRunning
+        };
+        service_start_kind_blocking(kind).await?;
         state.manual_stop.store(false, Ordering::SeqCst);
     } else {
         state.manual_stop.store(false, Ordering::SeqCst);
@@ -155,6 +188,7 @@ pub async fn daemon_start(app: AppHandle, state: State<'_, AppState>) -> Result<
         }
     }
 
+    crate::connection::note_user_start();
     publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
     Ok(())
 }
@@ -265,6 +299,7 @@ pub async fn daemon_restart(app: AppHandle, state: State<'_, AppState>) -> Resul
     }
 
     drop(reset_manual_stop);
+    crate::connection::note_user_start();
     publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
     Ok(())
 }
@@ -333,7 +368,10 @@ mod tests {
 
     #[test]
     fn launchd_stopped_plist_still_reports_service_managed() {
-        let status = repomon_core::service::launchd_status_from_probe(None, true);
+        let status = repomon_core::service::launchd_status_from_list(
+            repomon_core::service::LaunchdListProbe::NotLoaded,
+            true,
+        );
         assert_eq!(status, "stopped");
         assert!(service_is_installed(&status));
         assert_eq!(
