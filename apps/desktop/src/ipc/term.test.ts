@@ -1,6 +1,7 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CHANNEL_GAP_WAIT_MS } from "./orderedChannel";
 import { DaemonRpcError, RPC_NOT_CONNECTED, RPC_TIMED_OUT } from "./rpc";
 import {
   TERMINAL_TRACE_KEY,
@@ -196,6 +197,31 @@ describe("watchTerminal", () => {
     // Nothing reaches the pane after it stopped watching.
     channel?.onmessage(Uint8Array.of(0, 66).buffer);
     expect(seen[seen.length - 1]).toBe("state:closed");
+  });
+});
+
+describe("watchTerminal when host output goes missing", () => {
+  it("skips the lost frame, keeps the screen moving and asks for a fresh watch", async () => {
+    vi.useFakeTimers();
+    let channelId = -1;
+    mockIPC((command, args) => {
+      if (command === "term_watch") {
+        channelId = Number(String((args as { onBytes: { toJSON(): string } }).onBytes.toJSON()).split(":")[1]);
+        return { cols: 80, rows: 24, generation: 1, sequence: 1 };
+      }
+      return null;
+    });
+    const seen: number[] = [];
+    const onGap = vi.fn();
+    await watchTerminal({ laneId: 7, window: "lane-7" }, (bytes) => seen.push(bytes[0]), undefined, undefined, undefined, onGap);
+    const run = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } }).__TAURI_INTERNALS__.runCallback;
+    // Frame 0 was lost on the host (a failed fetch); frames 1 and 2 arrive.
+    run(channelId, { index: 1, message: Uint8Array.of(0, 66).buffer });
+    run(channelId, { index: 2, message: Uint8Array.of(0, 67).buffer });
+    expect(seen).toEqual([]);
+    vi.advanceTimersByTime(CHANNEL_GAP_WAIT_MS);
+    expect(seen).toEqual([66, 67]);
+    expect(onGap).toHaveBeenCalledTimes(1);
   });
 });
 

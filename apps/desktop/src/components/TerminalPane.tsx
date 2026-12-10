@@ -1116,6 +1116,13 @@ export default function TerminalPane(props: TerminalPaneProps) {
                 closedRun = run;
                 if (stopWatch) void openWatch(true);
               },
+              () => {
+                // Some output was lost on the way in, so the screen may be wrong. A fresh watch
+                // starts from the host's authoritative repaint.
+                if (disposed || run !== watchRun) return;
+                setStreamState("stalled");
+                void openWatch();
+              },
             );
             if (disposed || run !== watchRun) {
               await watch.stop();
