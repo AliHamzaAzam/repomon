@@ -24,18 +24,17 @@ pub struct LaneRootCache {
 /// The canonical worktree roots in a `lane.list` result. Read loosely on purpose: only
 /// `worktree.path` matters here, so a lane that gains or loses other fields still counts.
 /// Roots that do not exist, the filesystem root and the home directory are left out; none of
-/// them may ever be granted or opened wholesale.
+/// them may ever be granted or opened wholesale. A folder whose drive has not answered is taken
+/// as it was last resolved, and left out if it never was, so it is never read here.
 pub(crate) fn roots_from_lane_list(lanes: &Value, home: Option<&Path>) -> Vec<PathBuf> {
-    let home = home
-        .filter(|h| repomon_core::fs_health::responsive(h))
-        .and_then(|home| home.canonicalize().ok());
+    let home =
+        home.map(|h| repomon_core::fs_health::canonical(h).unwrap_or_else(|| h.to_path_buf()));
     let mut roots: Vec<PathBuf> = lanes
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|lane| lane.get("worktree")?.get("path")?.as_str())
-        .filter(|path| repomon_core::fs_health::responsive(Path::new(path)))
-        .filter_map(|path| Path::new(path).canonicalize().ok())
+        .filter_map(|path| repomon_core::fs_health::canonical(Path::new(path)))
         .filter(|root| is_grantable_root(root, home.as_deref()))
         .collect();
     roots.sort();

@@ -74,6 +74,17 @@ fn comparable(path: &Path) -> Option<PathBuf> {
     path.canonicalize().ok()
 }
 
+/// [`comparable`], but only for a folder a probe has just found answering. One that has not
+/// answered yet, on a busy machine, or that has stopped answering, is not read: `None`, which
+/// spares every window it could concern.
+fn comparable_if_answering(path: &Path) -> Option<PathBuf> {
+    if repomon_core::fs_health::responsive(path) {
+        comparable(path)
+    } else {
+        None
+    }
+}
+
 /// Sort every lane a window might name into what this sweep knows about it.
 ///
 /// `listed` is the fleet listing: the lanes of every repository whose worktrees were enumerated.
@@ -255,31 +266,20 @@ pub async fn reap_orphan_windows(ctx: &Ctx) {
 
     let tmux = ctx.backend.clone();
     // Path resolution touches the disk for every lane and every window, so it shares the
-    // blocking task with the window probe instead of running on a runtime worker. Paths on a
-    // hung drive are skipped via `fs_health::responsive` so one bad mount cannot wedge reaping.
+    // blocking task with the window probe instead of running on a runtime worker. Paths whose
+    // folder has not answered are not resolved, so one bad mount cannot wedge reaping.
     let probed = tokio::task::spawn_blocking(move || {
         let raw = tmux.list_windows_with_activity().ok()?;
         let listed: Vec<(LaneId, RepoId, Option<PathBuf>)> = lanes
             .iter()
-            .map(|l| {
-                let path = if repomon_core::fs_health::responsive(&l.worktree.path) {
-                    comparable(&l.worktree.path)
-                } else {
-                    None
-                };
-                (l.id, l.repo.id, path)
-            })
+            .map(|l| (l.id, l.repo.id, comparable_if_answering(&l.worktree.path)))
             .collect();
         let now = chrono::Utc::now().timestamp();
         let windows: Vec<Win> = raw
             .into_iter()
             .map(|w| Win {
                 name: w.name,
-                cwd: if repomon_core::fs_health::responsive(&w.cwd) {
-                    comparable(&w.cwd)
-                } else {
-                    None
-                },
+                cwd: comparable_if_answering(&w.cwd),
                 active: now.saturating_sub(w.last_activity) < RUNNING_GRACE.as_secs() as i64,
             })
             .collect();
@@ -519,6 +519,57 @@ mod tests {
             orphan_lane_windows(&windows, &facts),
             vec!["lane-12", "lane-30", "lane-99"]
         );
+    }
+
+    /// A lane folder and a window folder in different places, both idle: answering, that window
+    /// is an orphan. Not answered yet (a busy machine) or stopped answering, neither is read and
+    /// the window is spared, on every sweep, so it is never confirmed and never killed.
+    #[test]
+    fn a_folder_that_has_not_answered_never_leads_to_a_reap() {
+        use repomon_core::fs_health::{Health, force_health};
+        let dir = tempfile::tempdir().unwrap();
+        let lane_dir = dir.path().join("lane");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&lane_dir).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let sweep = || {
+            let listed = vec![(7, 1, comparable_if_answering(&lane_dir))];
+            let facts = lane_facts(&listed, &[(7, 1)], &[1].into_iter().collect());
+            let window = Win {
+                name: "lane-7".to_string(),
+                cwd: comparable_if_answering(&elsewhere),
+                active: false,
+            };
+            orphan_lane_windows(&[window], &facts)
+        };
+
+        force_health(&lane_dir, Some(Health::Answered));
+        force_health(&elsewhere, Some(Health::Answered));
+        assert_eq!(sweep(), vec!["lane-7"], "the control case is an orphan");
+
+        for (lane, window) in [
+            (Health::NotYet, Health::Answered),
+            (Health::Answered, Health::NotYet),
+            (Health::NotYet, Health::NotYet),
+            (Health::Hung, Health::Answered),
+            (Health::Answered, Health::Hung),
+        ] {
+            force_health(&lane_dir, Some(lane));
+            force_health(&elsewhere, Some(window));
+            let mut confirm = HashMap::new();
+            for _ in 0..(ORPHAN_CONFIRM * 3) {
+                let orphans = sweep();
+                assert!(
+                    orphans.is_empty(),
+                    "{lane:?}/{window:?} flagged {orphans:?}"
+                );
+                let (next, to_kill) = confirm_orphans(confirm, &orphans);
+                assert!(to_kill.is_empty());
+                confirm = next;
+            }
+        }
+        force_health(&lane_dir, None);
+        force_health(&elsewhere, None);
     }
 
     #[test]

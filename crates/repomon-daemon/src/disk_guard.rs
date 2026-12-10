@@ -11,12 +11,18 @@
 //! is spent on it. And a request that does start is given a deadline: past it the caller gets an
 //! explicit error, while the read itself is left to finish, with at most
 //! [`MAX_PARKED_PER_FOLDER`] of them parked on one folder at a time.
+//!
+//! A folder whose health probe has not answered yet, as on a machine whose CPU is saturated, is
+//! not refused: that is no evidence against it. A file request goes ahead under its deadline,
+//! which is what bounds it if the folder does turn out to be stuck. A request that starts a
+//! process, which has no deadline of its own, first waits up to [`DEADLINE`] for the verdict.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use repomon_core::fs_health::Health;
 use repomon_core::protocol::RpcError;
 use serde_json::Value;
 
@@ -202,6 +208,12 @@ pub async fn run_blocking_in_folder<T: Send + 'static>(
     res
 }
 
+/// Whether a request is refused at once for what the folder's probe says. Only a folder found
+/// hung is: one not answered yet is no evidence against it.
+fn refuses(health: Health) -> bool {
+    health == Health::Hung
+}
+
 /// [`crate::rpc::dispatch`], with worktree requests bounded as the module describes. Every other
 /// request passes straight through.
 pub async fn dispatch(
@@ -218,12 +230,17 @@ pub async fn dispatch(
     let folder = folder_of(ctx, &params).await;
     if let Some(folder) = &folder {
         let probe = folder.clone();
-        let answers =
-            tokio::task::spawn_blocking(move || repomon_core::fs_health::responsive(&probe))
-                .await
-                .unwrap_or(true);
-        if !answers || still_parked(folder) >= MAX_PARKED_PER_FOLDER {
-            if !answers {
+        let health = tokio::task::spawn_blocking(move || {
+            if tree {
+                repomon_core::fs_health::health(&probe)
+            } else {
+                repomon_core::fs_health::settle(&probe, DEADLINE)
+            }
+        })
+        .await
+        .unwrap_or(Health::NotYet);
+        if refuses(health) || still_parked(folder) >= MAX_PARKED_PER_FOLDER {
+            if refuses(health) {
                 fleet_should_know(ctx, lane).await;
             }
             return Err(unavailable(folder));
@@ -327,6 +344,42 @@ mod tests {
         for method in ["lane.create", "config.set", "terminal.open", "agent.spawn"] {
             assert_eq!(scope(method, &Some(json!({ "lane_id": 7 }))), None);
         }
+    }
+
+    /// A folder whose probe has not answered yet is served; one found hung is refused with
+    /// [`FOLDER_UNAVAILABLE`].
+    #[tokio::test]
+    async fn only_a_hung_folder_is_refused() {
+        use repomon_core::fs_health::force_health;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("lane");
+        std::fs::create_dir(&folder).unwrap();
+        let ctx = Ctx::new_with_paths(
+            repomon_core::Store::open_in_memory().unwrap(),
+            repomon_core::Config::default(),
+            None,
+            dir.path().join("config"),
+            dir.path().join("notes"),
+        );
+        let sess = ctx.open_session(crate::ConnKind::Local).await;
+        let browse = || Some(json!({ "path": folder.to_string_lossy() }));
+
+        assert!(!refuses(Health::Answered));
+        assert!(!refuses(Health::NotYet));
+        assert!(refuses(Health::Hung));
+
+        for health in [Health::Answered, Health::NotYet] {
+            force_health(&folder, Some(health));
+            let answer = dispatch(&ctx, &sess, "fs.browse", browse()).await;
+            assert!(answer.is_ok(), "{health:?} was refused: {answer:?}");
+        }
+
+        force_health(&folder, Some(Health::Hung));
+        let refused = dispatch(&ctx, &sess, "fs.browse", browse())
+            .await
+            .expect_err("a hung folder was served");
+        assert_eq!(refused.code, FOLDER_UNAVAILABLE);
+        force_health(&folder, None);
     }
 
     #[tokio::test]

@@ -6599,27 +6599,22 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // transcript behind.
     let live = live_cwds_cached(ctx).await;
 
-    // Resolve worktree canonical paths off the async runtime and guarded by `fs_health::responsive`
-    // so a single hung drive can never wedge `overlay_flight` and stall every watcher.
+    // Resolve worktree canonical paths off the async runtime and guarded by `fs_health` so a
+    // single hung drive can never wedge `overlay_flight` and stall every watcher.
     let canonical_paths: Vec<Option<std::path::PathBuf>> = if live.is_some() {
         let to_resolve: Vec<(std::path::PathBuf, bool)> = lanes
             .iter()
             .map(|l| (l.worktree.path.clone(), l.state.last_known))
             .collect();
-        tokio::task::spawn_blocking(move || {
-            to_resolve
-                .into_iter()
-                .map(|(p, last_known)| {
-                    if last_known || !repomon_core::fs_health::responsive(&p) {
-                        None
-                    } else {
-                        p.canonicalize().ok()
-                    }
-                })
-                .collect()
-        })
-        .await
-        .unwrap_or_else(|_| vec![None; lanes.len()])
+        let resolved = tokio::task::spawn_blocking(move || lane_canonical_paths(&to_resolve)).await;
+        match resolved {
+            Ok(resolved) => resolved,
+            // No read was made: the last resolutions are still good.
+            Err(_) => lanes
+                .iter()
+                .map(|l| repomon_core::fs_health::last_canonical(&l.worktree.path))
+                .collect(),
+        }
     } else {
         vec![None; lanes.len()]
     };
@@ -7334,6 +7329,26 @@ pub(crate) fn transcript_status_reason(
 
 /// Keep live and fresh sessions, using managed windows as a backstop and treating a failed process
 /// probe as unknown rather than zero.
+/// Each lane folder in the form the live-process map is keyed by, given each folder and whether
+/// its lane is shown as last known. Blocking.
+///
+/// A folder that has not answered yet, as on a busy machine, is not read: it keeps the form it
+/// was last resolved to, so its live agents are still counted and none drops off the list. Only
+/// a folder never resolved gets `None`, which skips the count for that lane this round. A lane
+/// already shown as last known is not read at all.
+fn lane_canonical_paths(lanes: &[(PathBuf, bool)]) -> Vec<Option<PathBuf>> {
+    lanes
+        .iter()
+        .map(|(path, last_known)| {
+            if *last_known {
+                repomon_core::fs_health::last_canonical(path)
+            } else {
+                repomon_core::fs_health::canonical(path)
+            }
+        })
+        .collect()
+}
+
 fn sessions_to_keep(total: usize, alive: Option<usize>, managed_n: usize, fresh: usize) -> usize {
     match alive {
         Some(0) if managed_n == 0 => 0,
@@ -14584,6 +14599,60 @@ mod tests {
         let mut lanes_b = vec![lane];
         overlay_agents(&ctx_b, &mut lanes_b).await;
         assert!(!lanes_b[0].state.last_known);
+    }
+
+    /// A lane folder whose probe has not answered yet, as on a saturated machine, is not shown as
+    /// last known and keeps the resolved form it had, so the live agents counted against that form
+    /// stay listed. Only a folder found hung marks its lane last known.
+    #[test]
+    fn a_folder_not_answered_yet_keeps_its_lane_current_and_its_agents_listed() {
+        use repomon_core::fs_health::{Health, force_health};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("lane");
+        std::fs::create_dir(&folder).unwrap();
+        let resolved = folder.canonicalize().unwrap();
+        let mut lane = mail_lane(1, &[]);
+        lane.worktree.path = folder.clone();
+        // One external agent runs in the folder, idle for longer than counts as fresh.
+        let live: HashMap<PathBuf, usize> = [(resolved.clone(), 1)].into_iter().collect();
+        let listed = |lanes: &[Lane]| -> usize {
+            let to_resolve: Vec<(PathBuf, bool)> = lanes
+                .iter()
+                .map(|l| (l.worktree.path.clone(), l.state.last_known))
+                .collect();
+            let canonical = lane_canonical_paths(&to_resolve).remove(0);
+            let alive = canonical.and_then(|key| live.get(&key).copied());
+            sessions_to_keep(1, alive, 0, 0)
+        };
+
+        // An earlier round, folder answering.
+        force_health(&folder, Some(Health::Answered));
+        let mut lanes = vec![lane.clone()];
+        mark_folders_not_answering(&mut lanes);
+        assert!(!lanes[0].state.last_known);
+        assert_eq!(listed(&lanes), 1);
+
+        // This round the probe has not answered: current, and the agent is still listed.
+        force_health(&folder, Some(Health::NotYet));
+        let mut lanes = vec![lane.clone()];
+        mark_folders_not_answering(&mut lanes);
+        assert!(
+            !lanes[0].state.last_known,
+            "a probe not yet answered is not a hung folder"
+        );
+        assert_eq!(listed(&lanes), 1, "the idle agent must stay listed");
+        // What keeping the earlier resolution saves: with no count at all, an agent that is
+        // neither fresh nor in a managed window would not be kept.
+        assert_eq!(sessions_to_keep(1, None, 0, 0), 0);
+
+        // Hung: last known, and still listed from the last resolution.
+        force_health(&folder, Some(Health::Hung));
+        let mut lanes = vec![lane.clone()];
+        mark_folders_not_answering(&mut lanes);
+        assert!(lanes[0].state.last_known);
+        assert_eq!(listed(&lanes), 1);
+
+        force_health(&folder, None);
     }
 
     #[tokio::test]

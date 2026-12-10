@@ -23,17 +23,28 @@ fn null_oid() -> gix::ObjectId {
     gix::ObjectId::null(gix::hash::Kind::Sha1)
 }
 
+/// Whether two paths name the same folder. Blocking: never call it on an async worker.
 fn same_path(a: &Path, b: &Path) -> bool {
-    // Resolving a path on a drive that has stopped answering never returns.
-    if a == b || !crate::fs_health::responsive(a) || !crate::fs_health::responsive(b) {
-        return a == b;
+    if a == b {
+        return true;
     }
-    let ca = a.canonicalize();
-    let cb = b.canonicalize();
-    match (ca, cb) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
+    // Resolving a path on a drive that has stopped answering never returns, so a path whose
+    // folder has not answered yet is compared as it was last resolved.
+    match (
+        crate::fs_health::canonical(a),
+        crate::fs_health::canonical(b),
+    ) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
     }
+}
+
+/// [`same_path`] on the blocking pool, for async callers.
+async fn same_path_off_runtime(a: &Path, b: &Path) -> Result<bool> {
+    let (a, b) = (a.to_path_buf(), b.to_path_buf());
+    tokio::task::spawn_blocking(move || same_path(&a, &b))
+        .await
+        .map_err(join_err)
 }
 
 /// Refresh clean cached state eventually for changes outside watcher coverage, with per-list caps
@@ -312,6 +323,8 @@ impl Lanes {
             std::collections::HashSet::new()
         } else {
             tokio::task::spawn_blocking(move || {
+                // Only a path that answered may be looked at; one that has not answered yet, or
+                // has stopped answering, is not known to be gone.
                 probe_paths
                     .into_iter()
                     .filter(|p| !crate::fs_health::responsive(p) || p.exists())
@@ -616,11 +629,9 @@ impl Lanes {
     /// Invalidates the single worktree whose canonical path is the longest prefix of the changed
     /// path.
     pub fn invalidate_state(&self, root: &Path) {
-        // Resolving a path on a drive that has stopped answering never returns.
-        let resolve = |p: &Path| match crate::fs_health::responsive(p) {
-            true => p.canonicalize().unwrap_or_else(|_| p.to_path_buf()),
-            false => p.to_path_buf(),
-        };
+        // Resolving a path on a drive that has stopped answering never returns, so a path that
+        // has not answered yet is taken as it was last resolved, or as given.
+        let resolve = |p: &Path| crate::fs_health::canonical(p).unwrap_or_else(|| p.to_path_buf());
         let root = resolve(root);
         let mut cache = self.state_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = cache
@@ -711,10 +722,18 @@ impl Lanes {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
 
-        self.list()
-            .await?
-            .into_iter()
-            .find(|l| same_path(&l.worktree.path, &path))
+        let lanes = self.list().await?;
+        let candidates: Vec<PathBuf> = lanes.iter().map(|l| l.worktree.path.clone()).collect();
+        let found = tokio::task::spawn_blocking(move || {
+            // A folder just written to answers at once on a machine with CPU to spare; on a busy
+            // one, give its probe the time to run rather than miss the lane just made.
+            crate::fs_health::settle(&path, WALK_WAIT);
+            candidates.iter().position(|p| same_path(p, &path))
+        })
+        .await
+        .map_err(join_err)?;
+        found
+            .and_then(|i| lanes.into_iter().nth(i))
             .ok_or_else(|| Error::Other("created lane not found after worktree add".into()))
     }
 
@@ -730,7 +749,7 @@ impl Lanes {
         let repo = self.store.get_repo(meta.repo_id).await?;
         let wt_path = meta.worktree_path.clone();
 
-        if same_path(&wt_path, &repo.path) {
+        if same_path_off_runtime(&wt_path, &repo.path).await? {
             return Err(Error::Other("cannot delete the main worktree".into()));
         }
 
@@ -786,7 +805,7 @@ impl Lanes {
         let repo = self.store.get_repo(meta.repo_id).await?;
         let wt_path = meta.worktree_path.clone();
 
-        if same_path(&wt_path, &repo.path) {
+        if same_path_off_runtime(&wt_path, &repo.path).await? {
             return Err(Error::Other("this lane is the main worktree".into()));
         }
         let branch = {

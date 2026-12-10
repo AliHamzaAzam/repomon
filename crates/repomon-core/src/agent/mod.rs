@@ -78,13 +78,8 @@ pub(crate) fn same_folder(recorded: &Path, lane: &Path) -> bool {
     if recorded == lane {
         return true;
     }
-    let resolve = |p: &Path| {
-        if crate::fs_health::responsive(p) {
-            p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
-        } else {
-            p.to_path_buf()
-        }
-    };
+    // A folder that has not answered is taken as it was last resolved, or as written.
+    let resolve = |p: &Path| crate::fs_health::canonical(p).unwrap_or_else(|| p.to_path_buf());
     let wanted = resolve(lane);
     if recorded == wanted {
         return true;

@@ -1081,11 +1081,9 @@ fn valid_session_id(session_id: &str) -> bool {
 
 fn canonical(p: &Path) -> PathBuf {
     // Resolving a path on a drive that has stopped answering never returns, and this runs for
-    // every lane on every fleet read.
-    if !crate::fs_health::responsive(p) {
-        return p.to_path_buf();
-    }
-    p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+    // every lane on every fleet read. A folder that has not answered is taken as it was last
+    // resolved, so its transcripts are still found while the machine is busy.
+    crate::fs_health::canonical(p).unwrap_or_else(|| p.to_path_buf())
 }
 
 /// Whether a user message is Claude Code's injected scaffolding rather than a real prompt - the
