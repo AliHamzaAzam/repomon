@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -189,44 +190,163 @@ fn should_emit(changed: bool, last_emit: &mut Option<Instant>, now: Instant) -> 
     changed || due
 }
 
-/// Is anything accepting connections at the daemon's endpoint? The stream is dropped at once,
-/// which closes it; unlike a `DaemonClient`, a bare stream leaves nothing running behind it.
+/// Is a daemon holding the endpoint? A listener that accepts counts, and so does one whose
+/// accept queue is full: that daemon is alive and busy, and starting another beside it cannot
+/// help. The stream is dropped at once, which closes it; unlike a `DaemonClient`, a bare stream
+/// leaves nothing running behind it.
 async fn endpoint_is_listening(socket: &Path) -> bool {
-    repomon_core::transport::connect(&Endpoint::from_path(socket))
-        .await
-        .is_ok()
+    match repomon_core::transport::connect(&Endpoint::from_path(socket)).await {
+        Ok(_) => true,
+        Err(error) => repomon_core::transport::endpoint_is_busy(&error),
+    }
 }
 
 pub async fn fetch_daemon_status(client: &DaemonClient) -> Result<DaemonStatus> {
     client.call_typed("daemon.status", None).await
 }
 
-#[derive(Debug)]
-enum InitialConnectWait {
-    ServiceStopped,
-    ServiceRetrying(String),
-    LaunchFailed(DaemonLaunchError),
+/// Shown in the stopped state when the user pressed Stop.
+const STOPPED_MESSAGE: &str = "Daemon is stopped";
+
+/// Delay between looks at a service-managed daemon that is down: doubles to its ceiling, so
+/// neither the status command nor the start request runs more than every few seconds.
+const SERVICE_RETRY_MIN: Duration = Duration::from_millis(500);
+const SERVICE_RETRY_MAX: Duration = Duration::from_secs(8);
+
+/// Start requests sent to the service manager before the app gives up and shows the stopped
+/// state with the reason. Reset by a connection or by the user pressing Start.
+const SERVICE_START_LIMIT: u32 = 3;
+
+/// Whether this build has a service manager at all. Elsewhere a failed status query only means
+/// "no service", as it did before the app learned about services.
+const SERVICE_PLATFORM: bool = cfg!(any(target_os = "macos", target_os = "linux", windows));
+
+fn next_service_delay(current: Duration) -> Duration {
+    (current * 2).clamp(SERVICE_RETRY_MIN, SERVICE_RETRY_MAX)
 }
 
-async fn initial_connect_step<T, C, CF, S, SF, E, EF>(
+/// What the service manager says about the daemon's job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceHealth {
+    /// No service: the app starts and owns the daemon itself.
+    NotInstalled,
+    /// The manager reports a live process (booting, busy or about to stop). Never restarted
+    /// from here: a daemon short of CPU looks exactly like this.
+    Running,
+    /// Installed and not running: stopped, inactive, failed, a Windows task that is only Ready,
+    /// a launchd job that is loaded without a process.
+    Down,
+    /// Installed, but the status could not be read.
+    Unknown,
+}
+
+fn classify_service(info: &crate::control::DaemonServiceInfo) -> ServiceHealth {
+    let status = info.status.trim();
+    let lower = status.to_lowercase();
+    if !info.service_managed {
+        // `service_info` reports a status command that could not run as unmanaged. Where a
+        // service manager exists that is not proof there is no service (a systemd unit file
+        // is present whenever the query runs at all), so it is never read as "start your own".
+        return if SERVICE_PLATFORM && lower.starts_with("error:") {
+            ServiceHealth::Unknown
+        } else {
+            ServiceHealth::NotInstalled
+        };
+    }
+    // `launchctl list <label>` prints the job's properties; a process shows as its PID.
+    if lower.contains("\"label\"") || lower.contains("lastexitstatus") {
+        return if lower.contains("\"pid\"") {
+            ServiceHealth::Running
+        } else {
+            ServiceHealth::Down
+        };
+    }
+    match lower.as_str() {
+        // systemd `is-active`, and Task Scheduler.
+        "active" | "activating" | "reloading" | "deactivating" | "refreshing" | "running"
+        | "queued" => ServiceHealth::Running,
+        "stopped" | "inactive" | "failed" | "dead" | "ready" | "disabled" | "could not start" => {
+            ServiceHealth::Down
+        }
+        _ => ServiceHealth::Unknown,
+    }
+}
+
+/// Backoff and attempt count for bringing a service-managed daemon back.
+#[derive(Debug)]
+struct ManagedRecovery {
+    delay: Duration,
+    starts: u32,
+}
+
+impl ManagedRecovery {
+    fn new() -> Self {
+        Self {
+            delay: SERVICE_RETRY_MIN,
+            starts: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// How long to wait before the next look, growing the wait after this one.
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.delay;
+        self.delay = next_service_delay(delay);
+        delay
+    }
+}
+
+/// What a look at an unreachable daemon came to.
+#[derive(Debug)]
+enum Recovery<T> {
+    /// A client: connected at once, or to the daemon the app started itself.
+    Ready(T),
+    /// A service-managed daemon is not answering yet; say why and look again later.
+    Waiting(String),
+    /// The service manager could not bring the daemon up. Stop asking and show why.
+    GaveUp(String),
+    /// Starting an unmanaged daemon failed.
+    LaunchFailed(DaemonLaunchError),
+    /// The user pressed Stop: nothing was started.
+    Stopped,
+}
+
+/// Decides what to do about a daemon that did not answer, and does it. An unmanaged install
+/// gets `ensure_unmanaged`, as it always has. A managed one is never given a daemon of the app's
+/// own: two would fight over the endpoint and leave the service manager restarting its job on
+/// AddrInUse. Instead, while nothing holds the endpoint and the manager reports the job down or
+/// unreadable, the manager is asked to start it, at most [`SERVICE_START_LIMIT`] times.
+/// Nothing is started while `manual_stop` is set; it is read again after the status query, which
+/// can take a while, so a Stop pressed meanwhile is not undone.
+#[allow(clippy::too_many_arguments)]
+async fn recover<T, S, SF, L, LF, ST, STF, E, EF>(
     socket_override_is_none: bool,
-    connect: C,
+    manual_stop: &AtomicBool,
+    connect_error: &str,
+    recovery: &mut ManagedRecovery,
     service_info: S,
+    endpoint_occupied: L,
+    start_service: ST,
     ensure_unmanaged: E,
-) -> std::result::Result<T, InitialConnectWait>
+) -> Recovery<T>
 where
-    C: FnOnce() -> CF,
-    CF: std::future::Future<Output = anyhow::Result<T>>,
     S: FnOnce() -> SF,
     SF: std::future::Future<Output = crate::control::DaemonServiceInfo>,
+    L: FnOnce() -> LF,
+    LF: std::future::Future<Output = bool>,
+    ST: FnOnce() -> STF,
+    STF: std::future::Future<Output = std::result::Result<(), String>>,
     E: FnOnce() -> EF,
     EF: std::future::Future<Output = std::result::Result<T, DaemonLaunchError>>,
 {
-    let connect_error = match connect().await {
-        Ok(client) => return Ok(client),
-        Err(error) => error,
-    };
-
+    let stopped = || manual_stop.load(Ordering::SeqCst);
+    if stopped() {
+        return Recovery::Stopped;
+    }
+    // A socket given on the command line is never the service's.
     let info = if socket_override_is_none {
         service_info().await
     } else {
@@ -235,42 +355,103 @@ where
             status: String::new(),
         }
     };
-
-    if info.service_managed {
-        let normalized = info.status.trim();
-        if normalized.eq_ignore_ascii_case("stopped") || normalized.eq_ignore_ascii_case("inactive")
-        {
-            return Err(InitialConnectWait::ServiceStopped);
-        }
-        let detail = if normalized.is_empty() {
-            connect_error.to_string()
-        } else {
-            format!("{connect_error} (service status: {normalized})")
+    let health = classify_service(&info);
+    if stopped() {
+        return Recovery::Stopped;
+    }
+    if health == ServiceHealth::NotInstalled {
+        return match ensure_unmanaged().await {
+            Ok(client) => Recovery::Ready(client),
+            Err(error) => Recovery::LaunchFailed(error),
         };
-        return Err(InitialConnectWait::ServiceRetrying(detail));
     }
 
-    ensure_unmanaged()
-        .await
-        .map_err(InitialConnectWait::LaunchFailed)
+    let status = info.status.trim();
+    let shown_status = if status.is_empty() { "unknown" } else { status };
+    if health == ServiceHealth::Running {
+        return Recovery::Waiting(format!(
+            "{connect_error} (service status: {shown_status}); waiting for the service"
+        ));
+    }
+    if endpoint_occupied().await {
+        return Recovery::Waiting(format!(
+            "{connect_error}; a daemon holds the endpoint and has not answered yet"
+        ));
+    }
+    if stopped() {
+        return Recovery::Stopped;
+    }
+    if recovery.starts >= SERVICE_START_LIMIT {
+        return Recovery::GaveUp(format!(
+            "The daemon service was started {SERVICE_START_LIMIT} times and the daemon never answered ({connect_error}). Press Start to try again, or check the daemon log."
+        ));
+    }
+
+    recovery.starts += 1;
+    match start_service().await {
+        Ok(()) => Recovery::Waiting(format!(
+            "Starting the daemon service (service status was: {shown_status})"
+        )),
+        Err(error) if recovery.starts >= SERVICE_START_LIMIT => {
+            Recovery::GaveUp(format!("Could not start the daemon service: {error}"))
+        }
+        Err(error) => Recovery::Waiting(format!(
+            "Could not start the daemon service: {error}; trying again"
+        )),
+    }
 }
 
-async fn relaunch_if_unmanaged<T, S, SF, E, EF>(
+/// One attempt of the first connection: connect, and recover when that fails.
+#[allow(clippy::too_many_arguments)]
+async fn initial_connect_step<T, C, CF, S, SF, L, LF, ST, STF, E, EF>(
     socket_override_is_none: bool,
-    is_service_managed: S,
+    manual_stop: &AtomicBool,
+    recovery: &mut ManagedRecovery,
+    connect: C,
+    service_info: S,
+    endpoint_occupied: L,
+    start_service: ST,
     ensure_unmanaged: E,
-) -> std::result::Result<Option<T>, DaemonLaunchError>
+) -> Recovery<T>
 where
+    C: FnOnce() -> CF,
+    CF: std::future::Future<Output = anyhow::Result<T>>,
     S: FnOnce() -> SF,
-    SF: std::future::Future<Output = bool>,
+    SF: std::future::Future<Output = crate::control::DaemonServiceInfo>,
+    L: FnOnce() -> LF,
+    LF: std::future::Future<Output = bool>,
+    ST: FnOnce() -> STF,
+    STF: std::future::Future<Output = std::result::Result<(), String>>,
     E: FnOnce() -> EF,
     EF: std::future::Future<Output = std::result::Result<T, DaemonLaunchError>>,
 {
-    let service_managed = socket_override_is_none && is_service_managed().await;
-    if service_managed {
-        return Ok(None);
-    }
-    ensure_unmanaged().await.map(Some)
+    let connect_error = match connect().await {
+        Ok(client) => return Recovery::Ready(client),
+        Err(error) => error.to_string(),
+    };
+    recover(
+        socket_override_is_none,
+        manual_stop,
+        &connect_error,
+        recovery,
+        service_info,
+        endpoint_occupied,
+        start_service,
+        ensure_unmanaged,
+    )
+    .await
+}
+
+fn manually_stopped(app: &AppHandle) -> bool {
+    app.state::<AppState>().manual_stop.load(Ordering::SeqCst)
+}
+
+/// The service manager could not bring the daemon up: no more automatic starts until the user
+/// presses Start, which clears `manual_stop` once its own start succeeds.
+fn give_up(app: &AppHandle) {
+    app.state::<AppState>()
+        .manual_stop
+        .store(true, Ordering::SeqCst);
 }
 
 pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<PathBuf>) {
@@ -280,69 +461,58 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
         .unwrap_or_else(|| repomon_core::config::socket_path(&config));
     publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
 
+    let manual_stop = app.state::<AppState>().manual_stop.clone();
+    let mut recovery = ManagedRecovery::new();
+    // Why automatic starts stopped, shown in place of the plain stopped message.
+    let mut stopped_reason: Option<String> = None;
+
     let client = loop {
-        if app
-            .state::<AppState>()
-            .manual_stop
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            publish(
-                &app,
-                ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
-            )
-            .await;
+        if manually_stopped(&app) {
+            recovery.reset();
+            let message = stopped_reason.as_deref().unwrap_or(STOPPED_MESSAGE);
+            publish(&app, ConnectionSnapshot::stopped(&endpoint, message)).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
+        stopped_reason = None;
 
-        match initial_connect_step(
+        let step = initial_connect_step(
             socket_override.is_none(),
+            &manual_stop,
+            &mut recovery,
             || DaemonClient::connect(&socket),
             crate::control::service_info_async,
+            || endpoint_is_listening(&socket),
+            crate::control::service_start_blocking,
             || repomon_core::launch::ensure_daemon(&config, socket_override.clone()),
         )
-        .await
-        {
-            Ok(client) => break client,
-            Err(wait_reason) => {
-                if app
-                    .state::<AppState>()
-                    .manual_stop
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    publish(
-                        &app,
-                        ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
-                    )
-                    .await;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    continue;
-                }
-
-                match wait_reason {
-                    InitialConnectWait::ServiceStopped => {
-                        publish(
-                            &app,
-                            ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
-                        )
-                        .await;
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                    }
-                    InitialConnectWait::ServiceRetrying(detail) => {
-                        publish(&app, ConnectionSnapshot::retrying(&endpoint, detail)).await;
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
-                    }
-                    InitialConnectWait::LaunchFailed(error) => {
-                        publish(
-                            &app,
-                            ConnectionSnapshot::retrying_from_launch(&endpoint, &error),
-                        )
-                        .await;
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                        publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
-                    }
-                }
+        .await;
+        let step = match step {
+            Recovery::Ready(client) => break client,
+            other => other,
+        };
+        if manually_stopped(&app) {
+            continue;
+        }
+        match step {
+            Recovery::Ready(_) | Recovery::Stopped => {}
+            Recovery::Waiting(detail) => {
+                publish(&app, ConnectionSnapshot::retrying(&endpoint, detail)).await;
+                tokio::time::sleep(recovery.next_delay()).await;
+                publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
+            }
+            Recovery::GaveUp(reason) => {
+                give_up(&app);
+                stopped_reason = Some(reason);
+            }
+            Recovery::LaunchFailed(error) => {
+                publish(
+                    &app,
+                    ConnectionSnapshot::retrying_from_launch(&endpoint, &error),
+                )
+                .await;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                publish(&app, ConnectionSnapshot::connecting(&endpoint)).await;
             }
         }
     };
@@ -353,25 +523,22 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
     let mut failures: u32 = 0;
     let mut last_status: Option<DaemonStatus> = None;
     let mut backoff = RETRY_BACKOFF_MIN;
+    recovery.reset();
+    stopped_reason = None;
 
     loop {
-        if app
-            .state::<AppState>()
-            .manual_stop
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if manually_stopped(&app) {
             // Whatever starts next is a different daemon: forget what the old one last said.
             failures = 0;
             last_status = None;
             backoff = RETRY_BACKOFF_MIN;
-            publish(
-                &app,
-                ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
-            )
-            .await;
+            recovery.reset();
+            let message = stopped_reason.as_deref().unwrap_or(STOPPED_MESSAGE);
+            publish(&app, ConnectionSnapshot::stopped(&endpoint, message)).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
             continue;
         }
+        stopped_reason = None;
 
         let client = app
             .state::<AppState>()
@@ -384,28 +551,15 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
             Ok(status) => {
                 failures = 0;
                 backoff = RETRY_BACKOFF_MIN;
+                recovery.reset();
                 last_status = Some(status.clone());
-                if !app
-                    .state::<AppState>()
-                    .manual_stop
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
+                if !manually_stopped(&app) {
                     publish(&app, ConnectionSnapshot::connected(&endpoint, status)).await;
                 }
                 tokio::time::sleep(PROBE_INTERVAL).await;
             }
             Err(error) => {
-                if app
-                    .state::<AppState>()
-                    .manual_stop
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    publish(
-                        &app,
-                        ConnectionSnapshot::stopped(&endpoint, "Daemon is stopped"),
-                    )
-                    .await;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                if manually_stopped(&app) {
                     continue;
                 }
 
@@ -428,22 +582,40 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
                 )
                 .await;
 
-                // Only try to start a daemon when none is listening. The shared client
+                // Only try to bring a daemon up when none holds the endpoint. The shared client
                 // reconnects by itself on its next call, so a client handed back here is spare:
                 // close it, or its connection and keepalive outlive this loop iteration for as
                 // long as the daemon runs.
+                let mut delay = backoff;
                 if !endpoint_is_listening(&socket).await {
-                    match relaunch_if_unmanaged(
+                    let step = recover(
                         socket_override.is_none(),
-                        crate::control::is_service_managed_async,
+                        &manual_stop,
+                        &error.to_string(),
+                        &mut recovery,
+                        crate::control::service_info_async,
+                        || endpoint_is_listening(&socket),
+                        crate::control::service_start_blocking,
                         || repomon_core::launch::ensure_daemon(&config, socket_override.clone()),
                     )
-                    .await
-                    {
-                        Ok(Some(spare)) => spare.shutdown(),
-                        Ok(None) => {}
+                    .await;
+                    if manually_stopped(&app) {
+                        continue;
+                    }
+                    match step {
+                        Recovery::Ready(spare) => spare.shutdown(),
+                        Recovery::Stopped => continue,
+                        Recovery::Waiting(detail) => {
+                            publish(&app, ConnectionSnapshot::retrying(&endpoint, detail)).await;
+                            delay = delay.max(recovery.next_delay());
+                        }
+                        Recovery::GaveUp(reason) => {
+                            give_up(&app);
+                            stopped_reason = Some(reason);
+                            continue;
+                        }
                         // Prefer a relaunch failure over the less specific socket error.
-                        Err(launch_error) => {
+                        Recovery::LaunchFailed(launch_error) => {
                             publish(
                                 &app,
                                 ConnectionSnapshot::retrying_from_launch(&endpoint, &launch_error),
@@ -452,7 +624,7 @@ pub async fn supervise(app: AppHandle, config: Config, socket_override: Option<P
                         }
                     }
                 }
-                tokio::time::sleep(backoff).await;
+                tokio::time::sleep(delay).await;
                 backoff = next_backoff(backoff);
             }
         }
@@ -824,120 +996,348 @@ mod tests {
         assert_eq!(status.capabilities, vec!["terminal.checkpoint.v1"]);
     }
 
-    #[tokio::test]
-    async fn supervise_never_spawns_unmanaged_daemon_when_service_managed() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    mod managed {
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
 
-        use super::{InitialConnectWait, initial_connect_step, relaunch_if_unmanaged};
+        use repomon_core::launch::DaemonLaunchError;
+
+        use super::super::{
+            ManagedRecovery, Recovery, SERVICE_RETRY_MAX, SERVICE_RETRY_MIN, SERVICE_START_LIMIT,
+            ServiceHealth, classify_service, initial_connect_step, next_service_delay, recover,
+        };
         use crate::control::DaemonServiceInfo;
 
-        let ensure_count = Arc::new(AtomicUsize::new(0));
+        fn info(service_managed: bool, status: &str) -> DaemonServiceInfo {
+            DaemonServiceInfo {
+                service_managed,
+                status: status.into(),
+            }
+        }
 
-        // 1. Service-managed and stopped -> ServiceStopped, ensure_unmanaged count = 0.
-        let res_stopped = initial_connect_step(
-            true,
-            || async { Err::<(), _>(anyhow::anyhow!("connection refused")) },
-            || async {
-                DaemonServiceInfo {
-                    service_managed: true,
-                    status: "stopped".into(),
-                }
-            },
-            || {
-                let ensure_count = Arc::clone(&ensure_count);
-                async move {
-                    ensure_count.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-        )
-        .await;
-        assert!(matches!(
-            res_stopped,
-            Err(InitialConnectWait::ServiceStopped)
-        ));
-        assert_eq!(ensure_count.load(Ordering::SeqCst), 0);
+        /// Counts of every side effect one recovery step had.
+        #[derive(Default)]
+        struct Calls {
+            status: Cell<usize>,
+            starts: Cell<usize>,
+            ensures: Cell<usize>,
+        }
 
-        // 2. Service-managed and active (starting / busy) -> ServiceRetrying, count = 0.
-        let res_active = initial_connect_step(
-            true,
-            || async { Err::<(), _>(anyhow::anyhow!("connection refused")) },
-            || async {
-                DaemonServiceInfo {
-                    service_managed: true,
-                    status: "active".into(),
-                }
-            },
-            || {
-                let ensure_count = Arc::clone(&ensure_count);
-                async move {
-                    ensure_count.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-        )
-        .await;
-        assert!(matches!(
-            res_active,
-            Err(InitialConnectWait::ServiceRetrying(_))
-        ));
-        assert_eq!(ensure_count.load(Ordering::SeqCst), 0);
+        /// One first-connection attempt against a fake daemon that never answers, with the
+        /// service reporting `status`, the endpoint `occupied` or free, and `start` as the
+        /// service manager's answer to a start request.
+        async fn step(
+            calls: &Calls,
+            recovery: &mut ManagedRecovery,
+            status: DaemonServiceInfo,
+            occupied: bool,
+            start: Result<(), String>,
+        ) -> Recovery<()> {
+            initial_connect_step(
+                true,
+                &AtomicBool::new(false),
+                recovery,
+                || async { Err::<(), _>(anyhow::anyhow!("connection refused")) },
+                || {
+                    calls.status.set(calls.status.get() + 1);
+                    async move { status }
+                },
+                || async move { occupied },
+                || {
+                    calls.starts.set(calls.starts.get() + 1);
+                    async move { start }
+                },
+                || {
+                    calls.ensures.set(calls.ensures.get() + 1);
+                    async { Ok::<(), DaemonLaunchError>(()) }
+                },
+            )
+            .await
+        }
 
-        // 3. relaunch_if_unmanaged when service_managed == true -> Ok(None), count = 0.
-        let relaunch_managed = relaunch_if_unmanaged(
-            true,
-            || async { true },
-            || {
-                let ensure_count = Arc::clone(&ensure_count);
-                async move {
-                    ensure_count.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(relaunch_managed, None);
-        assert_eq!(ensure_count.load(Ordering::SeqCst), 0);
+        #[test]
+        fn statuses_from_every_service_manager_are_classified() {
+            let health = |managed, status| classify_service(&info(managed, status));
+            assert_eq!(health(false, "not installed"), ServiceHealth::NotInstalled);
+            assert_eq!(health(true, "active"), ServiceHealth::Running);
+            assert_eq!(health(true, "activating"), ServiceHealth::Running);
+            assert_eq!(health(true, "Running"), ServiceHealth::Running);
+            assert_eq!(health(true, "stopped"), ServiceHealth::Down);
+            assert_eq!(health(true, "inactive"), ServiceHealth::Down);
+            assert_eq!(health(true, "failed"), ServiceHealth::Down);
+            assert_eq!(health(true, "Ready"), ServiceHealth::Down);
+            assert_eq!(health(true, "unknown"), ServiceHealth::Unknown);
+            let loaded = "{\n\t\"Label\" = \"com.repomon.daemon\";\n\t\"LastExitStatus\" = 256;\n";
+            assert_eq!(health(true, loaded), ServiceHealth::Down);
+            let running = format!("{loaded}\t\"PID\" = 4321;\n}};");
+            assert_eq!(health(true, &running), ServiceHealth::Running);
+            // A status command that failed is not read as "no service" where one can exist.
+            let failed_query = health(false, "error: systemctl not found");
+            if super::super::SERVICE_PLATFORM {
+                assert_eq!(failed_query, ServiceHealth::Unknown);
+            } else {
+                assert_eq!(failed_query, ServiceHealth::NotInstalled);
+            }
+        }
 
-        // 4. Unmanaged initial_connect_step -> calls ensure_unmanaged once (count = 1).
-        let res_unmanaged = initial_connect_step(
-            true,
-            || async { Err::<(), _>(anyhow::anyhow!("connection refused")) },
-            || async {
-                DaemonServiceInfo {
-                    service_managed: false,
-                    status: "not installed".into(),
-                }
-            },
-            || {
-                let ensure_count = Arc::clone(&ensure_count);
-                async move {
-                    ensure_count.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }
-            },
-        )
-        .await;
-        assert!(res_unmanaged.is_ok());
-        assert_eq!(ensure_count.load(Ordering::SeqCst), 1);
+        #[tokio::test]
+        async fn a_ready_task_or_failed_unit_is_started_by_the_service_manager_only() {
+            for status in ["Ready", "failed", "unknown", "stopped", "inactive"] {
+                let calls = Calls::default();
+                let mut recovery = ManagedRecovery::new();
+                let result = step(&calls, &mut recovery, info(true, status), false, Ok(())).await;
+                assert!(
+                    matches!(result, Recovery::Waiting(_)),
+                    "{status}: {result:?}"
+                );
+                assert_eq!(calls.starts.get(), 1, "{status}: one start request");
+                assert_eq!(
+                    calls.ensures.get(),
+                    0,
+                    "{status}: no daemon of the app's own"
+                );
+            }
+        }
 
-        // 5. Unmanaged relaunch_if_unmanaged -> calls ensure_unmanaged once more (count = 2).
-        let relaunch_unmanaged = relaunch_if_unmanaged(
-            true,
-            || async { false },
-            || {
-                let ensure_count = Arc::clone(&ensure_count);
-                async move {
-                    ensure_count.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
+        #[tokio::test]
+        async fn a_status_that_could_not_be_read_never_spawns_an_unmanaged_daemon() {
+            if !super::super::SERVICE_PLATFORM {
+                return;
+            }
+            let calls = Calls::default();
+            let mut recovery = ManagedRecovery::new();
+            let status = info(false, "error: systemctl not found");
+            let result = step(&calls, &mut recovery, status, false, Ok(())).await;
+            assert!(matches!(result, Recovery::Waiting(_)), "{result:?}");
+            assert_eq!(calls.ensures.get(), 0);
+            assert_eq!(calls.starts.get(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_running_service_or_an_occupied_endpoint_is_left_alone() {
+            // The manager says the job has a process: booting or short of CPU, not gone.
+            let calls = Calls::default();
+            let mut recovery = ManagedRecovery::new();
+            let result = step(&calls, &mut recovery, info(true, "active"), false, Ok(())).await;
+            assert!(matches!(result, Recovery::Waiting(_)), "{result:?}");
+            assert_eq!(calls.starts.get(), 0);
+            assert_eq!(calls.ensures.get(), 0);
+
+            // Down by its status, but something holds the endpoint: a start would restart it.
+            let result = step(&calls, &mut recovery, info(true, "Ready"), true, Ok(())).await;
+            assert!(matches!(result, Recovery::Waiting(_)), "{result:?}");
+            assert_eq!(calls.starts.get(), 0);
+            assert_eq!(calls.ensures.get(), 0);
+        }
+
+        #[tokio::test]
+        async fn manual_stop_prevents_any_automatic_start() {
+            let starts = Cell::new(0);
+            let ensures = Cell::new(0);
+            let status_calls = Cell::new(0);
+            let mut recovery = ManagedRecovery::new();
+
+            // Stopped before the look: not even the status command runs.
+            for status in ["stopped", "Ready", "failed", "unknown", "not installed"] {
+                let managed = status != "not installed";
+                let result: Recovery<()> = recover(
+                    true,
+                    &AtomicBool::new(true),
+                    "connection refused",
+                    &mut recovery,
+                    || {
+                        status_calls.set(status_calls.get() + 1);
+                        async move { info(managed, status) }
+                    },
+                    || async { false },
+                    || {
+                        starts.set(starts.get() + 1);
+                        async { Ok(()) }
+                    },
+                    || {
+                        ensures.set(ensures.get() + 1);
+                        async { Ok(()) }
+                    },
+                )
+                .await;
+                assert!(matches!(result, Recovery::Stopped), "{status}: {result:?}");
+            }
+            assert_eq!(status_calls.get(), 0);
+
+            // Stop pressed while the status query ran: the start is not sent.
+            let manual_stop = AtomicBool::new(false);
+            let result: Recovery<()> = recover(
+                true,
+                &manual_stop,
+                "connection refused",
+                &mut recovery,
+                || {
+                    manual_stop.store(true, Ordering::SeqCst);
+                    async { info(true, "stopped") }
+                },
+                || async { false },
+                || {
+                    starts.set(starts.get() + 1);
+                    async { Ok(()) }
+                },
+                || {
+                    ensures.set(ensures.get() + 1);
+                    async { Ok(()) }
+                },
+            )
+            .await;
+            assert!(matches!(result, Recovery::Stopped), "{result:?}");
+            assert_eq!(starts.get(), 0);
+            assert_eq!(ensures.get(), 0);
+            assert_eq!(recovery.starts, 0);
+        }
+
+        #[tokio::test]
+        async fn repeated_start_failures_end_in_stopped_with_the_error() {
+            let calls = Calls::default();
+            let mut recovery = ManagedRecovery::new();
+            let mut outcomes = Vec::new();
+            for attempt in 1..=10 {
+                let result = step(
+                    &calls,
+                    &mut recovery,
+                    info(true, "failed"),
+                    false,
+                    Err(format!("start request {attempt} refused")),
+                )
+                .await;
+                let gave_up = matches!(result, Recovery::GaveUp(_));
+                outcomes.push(result);
+                if gave_up {
+                    break;
                 }
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(relaunch_unmanaged, Some(()));
-        assert_eq!(ensure_count.load(Ordering::SeqCst), 2);
+            }
+            assert_eq!(outcomes.len(), SERVICE_START_LIMIT as usize);
+            assert_eq!(calls.starts.get(), SERVICE_START_LIMIT as usize);
+            assert_eq!(calls.ensures.get(), 0);
+            match outcomes.last().unwrap() {
+                Recovery::GaveUp(reason) => {
+                    assert!(reason.contains("start request 3 refused"), "{reason}")
+                }
+                other => panic!("expected to give up, got {other:?}"),
+            }
+
+            // Starts that succeed but never produce a daemon are bounded the same way.
+            let calls = Calls::default();
+            let mut recovery = ManagedRecovery::new();
+            let mut last = None;
+            for _ in 0..10 {
+                let result = step(&calls, &mut recovery, info(true, "failed"), false, Ok(())).await;
+                let gave_up = matches!(result, Recovery::GaveUp(_));
+                last = Some(result);
+                if gave_up {
+                    break;
+                }
+            }
+            assert!(matches!(last, Some(Recovery::GaveUp(_))), "{last:?}");
+            assert_eq!(calls.starts.get(), SERVICE_START_LIMIT as usize);
+
+            // The user pressing Start resets the count.
+            recovery.reset();
+            step(&calls, &mut recovery, info(true, "failed"), false, Ok(())).await;
+            assert_eq!(calls.starts.get(), SERVICE_START_LIMIT as usize + 1);
+        }
+
+        #[tokio::test]
+        async fn an_unmanaged_install_still_ensures_its_own_daemon() {
+            let calls = Calls::default();
+            let mut recovery = ManagedRecovery::new();
+            let result = step(
+                &calls,
+                &mut recovery,
+                info(false, "not installed"),
+                false,
+                Ok(()),
+            )
+            .await;
+            assert!(matches!(result, Recovery::Ready(())));
+            assert_eq!(calls.ensures.get(), 1);
+            assert_eq!(calls.starts.get(), 0);
+
+            // A socket given on the command line never asks the service at all.
+            let status_calls = Cell::new(0);
+            let ensures = Cell::new(0);
+            let result = recover(
+                false,
+                &AtomicBool::new(false),
+                "connection refused",
+                &mut recovery,
+                || {
+                    status_calls.set(status_calls.get() + 1);
+                    async { info(true, "stopped") }
+                },
+                || async { false },
+                || async { Ok(()) },
+                || {
+                    ensures.set(ensures.get() + 1);
+                    async { Ok::<(), DaemonLaunchError>(()) }
+                },
+            )
+            .await;
+            assert!(matches!(result, Recovery::Ready(())));
+            assert_eq!(status_calls.get(), 0);
+            assert_eq!(ensures.get(), 1);
+
+            // A launch failure is handed back as one.
+            let result: Recovery<()> = recover(
+                true,
+                &AtomicBool::new(false),
+                "connection refused",
+                &mut recovery,
+                || async { info(false, "not installed") },
+                || async { false },
+                || async { Ok(()) },
+                || async {
+                    Err(DaemonLaunchError::DaemonMissing {
+                        path: "/nowhere/repomond".into(),
+                    })
+                },
+            )
+            .await;
+            assert!(matches!(result, Recovery::LaunchFailed(_)));
+        }
+
+        #[tokio::test]
+        async fn a_daemon_that_answers_needs_no_recovery() {
+            let calls = Calls::default();
+            let mut recovery = ManagedRecovery::new();
+            let result: Recovery<u8> = initial_connect_step(
+                true,
+                &AtomicBool::new(false),
+                &mut recovery,
+                || async { Ok(7u8) },
+                || {
+                    calls.status.set(1);
+                    async { info(true, "stopped") }
+                },
+                || async { false },
+                || async { Ok(()) },
+                || async { Ok(0u8) },
+            )
+            .await;
+            assert!(matches!(result, Recovery::Ready(7)));
+            assert_eq!(calls.status.get(), 0);
+        }
+
+        #[test]
+        fn service_backoff_grows_and_is_capped() {
+            let mut recovery = ManagedRecovery::new();
+            let delays: Vec<Duration> = (0..8).map(|_| recovery.next_delay()).collect();
+            assert_eq!(
+                &delays[..6],
+                &[500, 1000, 2000, 4000, 8000, 8000].map(Duration::from_millis)
+            );
+            assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+            assert!(delays.iter().all(|delay| *delay <= SERVICE_RETRY_MAX));
+            assert_eq!(next_service_delay(SERVICE_RETRY_MAX), SERVICE_RETRY_MAX);
+            recovery.reset();
+            assert_eq!(recovery.next_delay(), SERVICE_RETRY_MIN);
+        }
     }
 }

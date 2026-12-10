@@ -43,7 +43,7 @@ pub fn service_is_installed(status: &str) -> bool {
     !normalized.is_empty() && !normalized.contains("not installed")
 }
 
-async fn run_blocking<T, F>(op: F) -> Result<T, String>
+pub(crate) async fn run_blocking<T, F>(op: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -84,7 +84,9 @@ pub async fn service_info_async() -> DaemonServiceInfo {
         .unwrap_or_else(|error| service_info(Err(error)))
 }
 
-async fn service_start_blocking() -> Result<(), String> {
+/// Asks the service manager to start the daemon, off the async workers: the start command is a
+/// child process (`launchctl`, `systemctl`, `schtasks`) and launchd's may retry with sleeps.
+pub(crate) async fn service_start_blocking() -> Result<(), String> {
     run_blocking(|| service::start().map_err(|error| error.to_string())).await?
 }
 

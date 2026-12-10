@@ -131,6 +131,17 @@ pub fn clear_daemon_update() -> Result<(), String> {
     }
 }
 
+/// Runs a blocking service call on the blocking pool.
+async fn blocking<T, F>(op: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    crate::control::run_blocking(op)
+        .await
+        .map_err(|error| anyhow::anyhow!("service call did not finish: {error}"))
+}
+
 pub async fn apply_pending_daemon_update(
     config_value: &Config,
     socket_override: Option<PathBuf>,
@@ -145,17 +156,23 @@ pub async fn apply_pending_daemon_update(
         .unwrap_or_else(|| config::socket_path(config_value));
     let bundled = service::repomond_path();
     let managed = managed_daemon_path();
+    // Every service call runs a child process (`launchctl`, `systemctl`, `schtasks`), and an
+    // install may retry with sleeps, so each one runs on the blocking pool.
     let service_managed = socket_override.is_none()
-        && service::status()
-            .map(|status| service_is_installed(&status))
-            .unwrap_or(false);
+        && blocking(|| {
+            service::status()
+                .map(|status| service_is_installed(&status))
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false);
 
     if let Ok(client) = repomon_core::client::DaemonClient::connect(&socket).await {
         let _ = client.call("daemon.shutdown", None).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
     }
     if service_managed {
-        let _ = service::stop();
+        let _ = blocking(service::stop).await;
     }
 
     copy_daemon(&bundled, &managed)?;
@@ -192,7 +209,8 @@ pub async fn apply_pending_daemon_update(
         copy_daemon(&tmux, &destination)?;
     }
     if service_managed {
-        service::install(&managed, &socket)?;
+        let (program, socket) = (managed.clone(), socket.clone());
+        blocking(move || service::install(&program, &socket)).await??;
     }
     std::fs::remove_file(marker)?;
     Ok(())
