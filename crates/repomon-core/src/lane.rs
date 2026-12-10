@@ -179,6 +179,13 @@ enum Listing {
     Unknown,
 }
 
+/// Whether a worktree whose state could not be read is offered for pruning. Only when the lane
+/// is current: one shown from memory may sit on a drive that was unplugged, and pruning it would
+/// throw away a worktree that is still there.
+fn placeholder_is_prunable(shown_from_memory: bool) -> bool {
+    !shown_from_memory
+}
+
 /// True only for a path that answered and is not there. Blocking.
 fn worktree_is_gone(path: &Path) -> bool {
     crate::fs_health::responsive(path) && !path.exists()
@@ -598,8 +605,10 @@ impl Lanes {
         for (i, ((repo, entry, wt, lane_id, head), st)) in
             pending.into_iter().zip(states).enumerate()
         {
-            // Fall back to a prunable placeholder if the worktree dir is gone.
+            // Fall back to a prunable placeholder if the worktree dir is gone. A lane shown from
+            // memory is not offered for pruning: its folder may only be on a drive that is away.
             let waiting = unanswered.contains(&i);
+            let from_memory = waiting || not_current.contains(&repo.id);
             let mut state = match st {
                 Some(Ok(s)) => s,
                 _ => WorktreeState {
@@ -612,7 +621,7 @@ impl Lanes {
                     dirty: Default::default(),
                     last_commit_at: None,
                     locked: entry.locked.is_some(),
-                    prunable: !waiting,
+                    prunable: placeholder_is_prunable(from_memory),
                     last_change_at: None,
                     merged: false,
                     last_known: false,
@@ -620,7 +629,7 @@ impl Lanes {
             };
             state.locked = entry.locked.is_some();
             // Told to clients, so a lane shown from memory is not read as the lane's state now.
-            state.last_known = waiting || not_current.contains(&repo.id);
+            state.last_known = from_memory;
             if entry.prunable.is_some() {
                 state.prunable = true;
             }
@@ -1004,6 +1013,12 @@ fn copy_matching(repo_root: &Path, dest_root: &Path, patterns: &[String]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_shown_from_memory_is_not_offered_for_pruning() {
+        assert!(placeholder_is_prunable(false));
+        assert!(!placeholder_is_prunable(true));
+    }
 
     #[test]
     fn a_repo_whose_folder_vanished_keeps_all_its_lanes() {
