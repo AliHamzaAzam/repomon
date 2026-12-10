@@ -24,6 +24,18 @@
   idle watch locks, abort unpublished client I/O tasks if `client.identify` fails on reconnect, cap concurrent
   waiters per path during initial hang detection, and keep healthy lanes fresh and grantable when a slow read
   or failed `tmux` probe misses its deadline.
+- A folder check that gets no CPU is no longer read as a folder that stopped answering. The check now has three
+  answers: a folder that answered is read, a folder judged stuck marks its lanes as last known, and one that has
+  not answered yet is neither read nor called stuck, so its lanes stay current and its agents stay listed. The
+  deadline counts time the daemon was actually running, with a 20 second ceiling so a dead drive is still found
+  on a saturated machine.
+- A repository on a drive that was removed keeps all its lanes, shown as last known, until the drive is back.
+  The main lane used to drop off the list within a second. A lane shown as last known is not offered for
+  pruning. A repository you delete from disk also stays listed as last known until you remove it in Repomon.
+- The daemon answers as soon as it starts. It used to wait for a scan of every `PATH` directory first, so a dead
+  network folder on `PATH` could keep it silent.
+- Opening a terminal or spawning an agent waits at most 3 seconds for an undecided folder check, then goes ahead
+  unless the folder was judged stuck.
 
 ## Security
 
@@ -56,6 +68,10 @@
   `.opencode/`, `.cursor/`, `.gemini/settings.json`, `rust-toolchain`, and `rust-toolchain.toml`; and
   unsupervised legacy learned rules keep matching explicit repo rules for single plain commands
   (`!is_always_escalate` and `is_single_plain_command`).
+- A dialog with a second line is held when that line starts with the name of a program on the daemon's `PATH`,
+  so a second command cannot pass as a description. Until every `PATH` directory has been listed once, every
+  dialog with a second line is held. Descriptions that begin with a program name, such as "Install dependencies",
+  "Test the build" or "Open the config", are held for the same reason; approve them by hand.
 - Each pending dialog carries a `fingerprint`, and `agent.answer` accepts `expect_fingerprint`, so an answer from
   the desktop or iOS app is refused if a different dialog has appeared since it was shown.
 - Fetch the session-naming model and its tokenizer from fixed commits and check each file's SHA-256 before
@@ -130,6 +146,12 @@
   disconnected, `Settings > System` keeps detecting service state after `stop` (including stopped `launchd` plists
   on macOS), and `Start daemon` is offered when the daemon is stopped while the trouble strip stays hidden during
   `starting` or `connecting`.
+- When the daemon is installed as a service (launchd, a systemd user unit or a Windows scheduled task) and is
+  down, the desktop app asks the service manager to start it and never starts a second daemon beside it. The
+  automatic start cannot stop a daemon that is running, retries with a growing delay, and after three failed
+  attempts shows the daemon as stopped with the error and a Start button. A daemon you stopped in the app stays
+  stopped, and the app reconnects by itself if the daemon comes back. Restart and Stop no longer freeze the
+  window while the service manager works.
 - Companion iOS updates (protocol alignment) surface `Last known` badges for `WorktreeState.lastKnown`, gate
   controller lane actions via `Lane.role`, and send `expect_fingerprint` when answering dialogs.
 
