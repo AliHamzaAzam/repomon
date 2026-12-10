@@ -152,9 +152,26 @@ pub fn catalog_after_identify(
     }
 }
 
+/// Fill this process's PATH executable cache at once and then periodically, from a detached task
+/// whose scans run off the async runtime. Returns without waiting for any scan, so a PATH
+/// directory that stopped answering never delays the server.
+fn start_path_executables_cache<F>(refresh: F) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    repomon_core::agent::approval::spawn_path_executables_refresher(
+        refresh,
+        repomon_core::agent::approval::PATH_EXECUTABLES_REFRESH_PERIOD,
+    )
+}
+
 /// Connect to the daemon (retrying briefly, since the launcher may have just started it), bring
 /// up the fleet poller, and serve MCP over stdio until the client closes stdin.
 pub async fn serve_stdio(opts: Options) -> Result<()> {
+    // Approval learning reads Bash dialogs with `approval::dialog_command`, which holds any
+    // dialog with a description line until this process's PATH executable cache is filled.
+    // Fill it here too, detached and off the runtime, before connecting.
+    start_path_executables_cache(repomon_core::agent::approval::refresh_path_executables_cache);
     let client = repomon_core::launch::connect_with_backoff(
         &opts.socket,
         repomon_core::launch::DEFAULT_DAEMON_CONNECT_TIMEOUT,
@@ -311,5 +328,52 @@ mod tests {
         );
         assert_eq!(mode, CatalogMode::Worker);
         assert_eq!(notice.as_deref(), Some(NO_CREDENTIAL_NOTICE));
+    }
+
+    /// Approval learning in this process needs its own PATH executable cache: without one,
+    /// every Bash dialog with a description line reads as no command and its verdict is never
+    /// recorded. Starting the fill must not wait for the scan, and once the scan lands the
+    /// dialog's command is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn path_cache_fill_is_detached_and_enables_dialog_commands() {
+        use repomon_core::agent::approval;
+        use repomon_core::agent::prompt::PendingDialog;
+        use std::time::{Duration, Instant};
+
+        let dialog: PendingDialog = serde_json::from_value(serde_json::json!({
+            "title": "Bash command",
+            "question": "Do you want to proceed?",
+            "body": ["cargo build", "Build the workspace"],
+            "options": [],
+        }))
+        .unwrap();
+        assert_eq!(
+            approval::dialog_command(&dialog),
+            None,
+            "unfilled cache holds"
+        );
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let started = Instant::now();
+        let refresher = start_path_executables_cache(move || {
+            // A scan that has not answered yet.
+            let _ = release_rx.lock().unwrap().recv();
+            approval::set_path_executables_cache(["cargo".to_string()].into_iter().collect());
+        });
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(approval::dialog_command(&dialog), None);
+
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while approval::dialog_command(&dialog).is_none() {
+            assert!(Instant::now() < deadline, "the cache was never filled");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            approval::dialog_command(&dialog).as_deref(),
+            Some("cargo build")
+        );
+        refresher.abort();
     }
 }

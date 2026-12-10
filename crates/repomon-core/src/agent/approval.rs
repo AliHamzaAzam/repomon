@@ -1,9 +1,11 @@
 //! Learns coarse command patterns from Bash permission dialogs while keeping hardcoded escalation
 //! rules authoritative. File-edit permissions cannot generalize safely across paths.
 
-use std::collections::HashSet;
-use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
+use std::time::Duration;
 
 use super::prompt::PendingDialog;
 
@@ -233,12 +235,135 @@ const LAUNCHERS: &[&str] = &[
 
 static PATH_EXECUTABLES: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
 
+/// How long one `PATH` directory gets to list itself once its scan is running. A local disk
+/// answers in milliseconds; a network mount whose server went away never answers at all.
+pub const PATH_DIR_SCAN_WAIT: Duration = Duration::from_secs(2);
+
+/// How often a long-lived process rescans `PATH` for executables.
+pub const PATH_EXECUTABLES_REFRESH_PERIOD: Duration = Duration::from_secs(300);
+
+/// What is known about one `PATH` directory across scans.
+#[derive(Default)]
+struct DirScan {
+    /// A scan thread is still inside this directory. While it is, no second thread is started
+    /// for it, so a directory that stays hung costs one parked thread, not one per refresh.
+    in_flight: bool,
+    /// The names its last completed listing found, used while a later listing is stuck.
+    last: Option<HashSet<String>>,
+}
+
+fn dir_scans() -> &'static Mutex<HashMap<PathBuf, DirScan>> {
+    static DIRS: OnceLock<Mutex<HashMap<PathBuf, DirScan>>> = OnceLock::new();
+    DIRS.get_or_init(Default::default)
+}
+
+/// Marks a directory's scan finished when the scan thread ends, however it ends.
+struct InFlight(PathBuf);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Some(state) = dir_scans()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.0)
+        {
+            state.in_flight = false;
+        }
+    }
+}
+
+enum ScanMsg {
+    Started,
+    Done(HashSet<String>),
+}
+
 fn scan_path_executables_from(dirs: impl IntoIterator<Item = PathBuf>) -> HashSet<String> {
+    scan_dirs_bounded(dirs, PATH_DIR_SCAN_WAIT, scan_dir_executables)
+}
+
+/// Union of the executables `scan` finds in each directory, where each directory is listed on a
+/// thread of its own and given `wait` once that thread runs. A directory that does not answer in
+/// time contributes what its last completed listing found (nothing, if it never completed) and is
+/// skipped by later scans until its parked thread returns.
+fn scan_dirs_bounded<S>(
+    dirs: impl IntoIterator<Item = PathBuf>,
+    wait: Duration,
+    scan: S,
+) -> HashSet<String>
+where
+    S: Fn(&Path) -> HashSet<String> + Send + Sync + 'static,
+{
+    let scan = Arc::new(scan);
     let mut out = HashSet::new();
+    let mut seen = HashSet::new();
     for dir in dirs {
-        let Ok(entries) = std::fs::read_dir(dir) else {
+        if !seen.insert(dir.clone()) {
             continue;
-        };
+        }
+        {
+            let mut known = dir_scans().lock().unwrap_or_else(|e| e.into_inner());
+            let state = known.entry(dir.clone()).or_default();
+            if state.in_flight {
+                if let Some(last) = &state.last {
+                    out.extend(last.iter().cloned());
+                }
+                continue;
+            }
+            state.in_flight = true;
+        }
+        let (tx, rx) = mpsc::channel();
+        let worker_scan = Arc::clone(&scan);
+        let worker_dir = dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("path-scan".into())
+            .spawn(move || {
+                let _in_flight = InFlight(worker_dir.clone());
+                let _ = tx.send(ScanMsg::Started);
+                let found = worker_scan(&worker_dir);
+                if let Some(state) = dir_scans()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(&worker_dir)
+                {
+                    state.last = Some(found.clone());
+                }
+                let _ = tx.send(ScanMsg::Done(found));
+            });
+        if spawned.is_err() {
+            if let Some(state) = dir_scans()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&dir)
+            {
+                state.in_flight = false;
+            }
+            continue;
+        }
+        // The clock starts when the thread runs: a starved scheduler is not a hung directory.
+        if !matches!(rx.recv(), Ok(ScanMsg::Started)) {
+            continue;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(ScanMsg::Done(found)) => out.extend(found),
+            Ok(ScanMsg::Started) | Err(_) => {
+                tracing::warn!(
+                    dir = %dir.display(),
+                    "a PATH directory did not answer; using what it last listed"
+                );
+                let known = dir_scans().lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(last) = known.get(&dir).and_then(|s| s.last.as_ref()) {
+                    out.extend(last.iter().cloned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The lowercase names of the executable files directly inside `dir`.
+fn scan_dir_executables(dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let Ok(meta) = std::fs::metadata(entry.path()) else {
                 continue;
@@ -297,9 +422,45 @@ pub fn set_path_executables_cache(executables: HashSet<String>) {
 }
 
 /// Recompute the cached set of executable names on `PATH` and swap it in. Designed to run inside
-/// `tokio::task::spawn_blocking` off the async runtime.
+/// `tokio::task::spawn_blocking` off the async runtime. Returns at once, changing nothing, when
+/// another refresh is still running, so refreshes never stack up behind a slow scan.
 pub fn refresh_path_executables_cache() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            RUNNING.store(false, Ordering::Release);
+        }
+    }
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _running = Running;
     set_path_executables_cache(scan_path_executables());
+}
+
+/// Keep the `PATH` executable cache filled from a detached task: `refresh` runs off the async
+/// runtime at once and then every `period`, each pass awaited before the next tick so passes never
+/// overlap. Returns without waiting for any pass; until the first one lands, an unfilled cache
+/// makes multi-line Bash dialogs hold, which is the safe answer. Must be called inside a Tokio
+/// runtime.
+pub fn spawn_path_executables_refresher<F>(
+    refresh: F,
+    period: Duration,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    let refresh = Arc::new(refresh);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let pass = Arc::clone(&refresh);
+            let _ = tokio::task::spawn_blocking(move || pass()).await;
+        }
+    })
 }
 
 /// Whether a line under a Bash command reads as the agent's prose description of it rather than
@@ -913,6 +1074,75 @@ mod tests {
                 None,
                 "expected attack second line to fail closed: {attack:?}"
             );
+        }
+    }
+
+    /// A `PATH` directory whose listing never returns (a network mount whose server went away)
+    /// must not keep the cache from filling from the other directories, and must cost one parked
+    /// thread in all rather than one per refresh.
+    #[test]
+    fn a_path_directory_that_never_answers_does_not_block_the_fill() {
+        use std::sync::Condvar;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        let root = tempfile::tempdir().unwrap();
+        let hung = root.path().join("dead-mount");
+        let good = root.path().join("bin");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hung_scans = Arc::new(AtomicUsize::new(0));
+        let scan = {
+            let gate = Arc::clone(&gate);
+            let hung_scans = Arc::clone(&hung_scans);
+            let hung = hung.clone();
+            move |dir: &Path| -> HashSet<String> {
+                if dir == hung {
+                    hung_scans.fetch_add(1, Ordering::SeqCst);
+                    let (lock, cvar) = &*gate;
+                    let open = lock.lock().unwrap();
+                    drop(cvar.wait_while(open, |open| !*open).unwrap());
+                    return HashSet::from(["mountedtool".to_string()]);
+                }
+                HashSet::from(["goodtool".to_string()])
+            }
+        };
+        let scan = Arc::new(scan);
+        let run = |wait: Duration| {
+            let scan = Arc::clone(&scan);
+            scan_dirs_bounded([hung.clone(), good.clone()], wait, move |d: &Path| scan(d))
+        };
+
+        let started = Instant::now();
+        let first = run(Duration::from_millis(200));
+        assert!(first.contains("goodtool"), "the answering directory fills");
+        assert!(!first.contains("mountedtool"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // While the directory stays hung, later refreshes skip it at once and start no thread.
+        let started = Instant::now();
+        for _ in 0..20 {
+            assert!(run(Duration::from_secs(5)).contains("goodtool"));
+        }
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(hung_scans.load(Ordering::SeqCst), 1);
+
+        // The mount comes back: its parked listing lands and is used from then on.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let names = run(Duration::from_secs(5));
+            if names.contains("mountedtool") && names.contains("goodtool") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the recovered directory never filled"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

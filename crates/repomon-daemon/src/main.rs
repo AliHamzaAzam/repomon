@@ -230,28 +230,7 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         });
     }
 
-    // Populate the PATH executable cache off the async runtime before the supervision and
-    // legacy auto-approve loops start so valid descriptions are not held cold.
-    let _ =
-        tokio::task::spawn_blocking(repomon_core::agent::approval::refresh_path_executables_cache)
-            .await;
-
-    // Periodically refresh the cached PATH executable set off the async runtime so approval
-    // checks never block dialog classification on directory scans.
-    {
-        tokio::spawn(async move {
-            let mut tick = interval(Duration::from_secs(300));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            tick.tick().await;
-            loop {
-                tick.tick().await;
-                let _ = tokio::task::spawn_blocking(
-                    repomon_core::agent::approval::refresh_path_executables_cache,
-                )
-                .await;
-            }
-        });
-    }
+    start_path_executables_cache(repomon_core::agent::approval::refresh_path_executables_cache);
 
     tokio::spawn(repomon_daemon::stream_output(ctx.clone()));
 
@@ -370,6 +349,20 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
     }
 }
 
+/// Fill the PATH executable cache, and refresh it every few minutes, from a detached task off
+/// the async runtime. Never awaited on the startup path: a PATH directory on a mount that stopped
+/// answering, or a saturated CPU, must not keep the daemon from answering RPCs. Until the first
+/// pass lands, Bash dialogs with a description line hold, which is the safe answer.
+fn start_path_executables_cache<F>(refresh: F) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    repomon_core::agent::approval::spawn_path_executables_refresher(
+        refresh,
+        repomon_core::agent::approval::PATH_EXECUTABLES_REFRESH_PERIOD,
+    )
+}
+
 /// What the watcher forwarding loop does with one receive.
 #[derive(Debug)]
 enum Forward {
@@ -469,6 +462,44 @@ mod tests {
         .unwrap();
 
         assert!(startup_ran);
+    }
+
+    /// The startup future must finish, and so let `serve_listener` answer RPCs, while the PATH
+    /// scan is still stuck; the scan itself must still have been started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_completes_without_waiting_for_the_path_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("scan.sock");
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let scan = move || {
+            let _ = started_tx.send(());
+            // Stands in for a scan stuck on a dead mount: returns only when the test says so.
+            let _ = release_rx.lock().unwrap().recv();
+        };
+
+        let mut refresher = None;
+        let bound = tokio::time::timeout(
+            Duration::from_secs(10),
+            bind_before_startup(&socket, async {
+                refresher = Some(start_path_executables_cache(scan));
+            }),
+        )
+        .await;
+        let listener = bound
+            .expect("startup must not wait for the PATH scan")
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+            .await
+            .expect("the first scan starts at once, detached")
+            .expect("scan signalled");
+
+        // Released before the runtime shuts down, which waits for blocking tasks.
+        release_tx.send(()).unwrap();
+        refresher.unwrap().abort();
+        drop(listener);
     }
 
     #[tokio::test]
