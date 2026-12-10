@@ -3916,14 +3916,27 @@ while True:
 
         // 1. Spawn failure: SessionBackend::spawn must clean up the secret env file it wrote.
         if TmuxRuntime::available_for_test() {
-            let bad_rt = TmuxRuntime::isolated("");
+            // A runtime whose socket folder is a plain file cannot start a server on any tmux
+            // version. An empty session name is not enough: tmux 3.8 accepts one.
+            let bad_rt = TmuxRuntime::isolated("spawn-must-fail");
+            let socket_root = bad_rt
+                .test_legacy_socket_path()
+                .parent()
+                .expect("socket folder")
+                .to_path_buf();
+            std::fs::remove_dir_all(&socket_root).unwrap();
+            std::fs::write(&socket_root, b"").unwrap();
             let mut fail_spec = SpawnSpec::new("true", dir.path());
             fail_spec.env.push((
                 "REPOMON_MCP_CONTROLLER_TOKEN".into(),
                 "spawn-fail-secret-token".into(),
             ));
             let err = SessionBackend::spawn(&bad_rt, 1, &fail_spec);
-            assert!(err.is_err(), "empty session name must fail spawn");
+            let _ = std::fs::remove_file(&socket_root);
+            assert!(
+                err.is_err(),
+                "a spawn with no usable socket folder must fail"
+            );
             assert!(
                 list_env_sh().is_empty(),
                 "failed spawn left secret env file behind: {:?}",
