@@ -35,6 +35,10 @@ pub const FOLDER_UNAVAILABLE: i64 = -32012;
 /// How long a file or git request may run before its caller is told the folder is not
 /// answering. Below the 15 s after which clients give up on their own, so they hear the reason.
 const DEADLINE: Duration = Duration::from_secs(12);
+/// How long a request that starts something in a folder waits for the folder check to settle.
+/// These requests are ordered with the fleet on their connection, so the wait is kept short: a
+/// folder still undecided after it is served, and only one judged stuck is refused.
+const SETTLE_WAIT: Duration = Duration::from_secs(3);
 
 /// Requests left running on one folder after their callers were answered. One: a request that
 /// outlived its deadline is the evidence that the folder is not answering, and the next is
@@ -234,7 +238,7 @@ pub async fn dispatch(
             if tree {
                 repomon_core::fs_health::health(&probe)
             } else {
-                repomon_core::fs_health::settle(&probe, DEADLINE)
+                repomon_core::fs_health::settle(&probe, SETTLE_WAIT)
             }
         })
         .await

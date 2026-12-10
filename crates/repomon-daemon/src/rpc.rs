@@ -7327,8 +7327,6 @@ pub(crate) fn transcript_status_reason(
     }
 }
 
-/// Keep live and fresh sessions, using managed windows as a backstop and treating a failed process
-/// probe as unknown rather than zero.
 /// Each lane folder in the form the live-process map is keyed by, given each folder and whether
 /// its lane is shown as last known. Blocking.
 ///
@@ -7349,6 +7347,8 @@ fn lane_canonical_paths(lanes: &[(PathBuf, bool)]) -> Vec<Option<PathBuf>> {
         .collect()
 }
 
+/// Keep live and fresh sessions, using managed windows as a backstop and treating a failed process
+/// probe as unknown rather than zero.
 fn sessions_to_keep(total: usize, alive: Option<usize>, managed_n: usize, fresh: usize) -> usize {
     match alive {
         Some(0) if managed_n == 0 => 0,

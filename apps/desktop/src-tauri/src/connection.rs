@@ -468,8 +468,8 @@ where
 }
 
 /// One attempt of the first connection: connect, and recover when that fails.
-#[allow(clippy::too_many_arguments)]
 /// After giving up, the connect is the cheap probe: a daemon that answers clears the state.
+#[allow(clippy::too_many_arguments)]
 async fn initial_connect_step<T, C, CF, S, SF, L, LF, ST, STF, SP, SPF, E, EF>(
     socket_override_is_none: bool,
     manual_stop: &AtomicBool,
