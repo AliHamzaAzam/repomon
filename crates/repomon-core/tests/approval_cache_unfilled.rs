@@ -55,4 +55,29 @@ fn unfilled_path_cache_holds_descriptions_until_filled_off_thread() {
         command_from_lines(&["ls".into(), "Perl5.34 x.pl".into()]),
         None
     );
+
+    // An empty PATH says nothing about the agent's shell, so descriptions hold again rather than
+    // passing against an empty set.
+    let prev_path = std::env::var_os("PATH");
+    // SAFETY: No other thread of this test binary is running.
+    unsafe {
+        std::env::set_var("PATH", "");
+    }
+    std::thread::spawn(refresh_path_executables_cache)
+        .join()
+        .unwrap();
+    if let Some(prev) = prev_path {
+        // SAFETY: The spawned refresh thread has already joined.
+        unsafe {
+            std::env::set_var("PATH", prev);
+        }
+    }
+    assert_eq!(
+        command_from_lines(&["cargo build".into(), "Build workspace".into()]),
+        None
+    );
+    assert_eq!(
+        command_from_lines(&["cargo build".into()]),
+        Some("cargo build".into())
+    );
 }

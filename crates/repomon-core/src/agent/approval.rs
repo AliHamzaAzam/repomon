@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::prompt::PendingDialog;
 
@@ -25,7 +25,9 @@ pub fn dialog_command(d: &PendingDialog) -> Option<String> {
 /// fails closed with `None`: a second command line, a command long enough to wrap, a line the
 /// dialog parser cut short (it ends in the ellipsis `truncate` appends), or a "description" that
 /// could itself run something. Taking only the first line, as this used to, let a two-line command
-/// such as `ls` followed by `sh -c '...'` be judged by its harmless first line.
+/// such as `ls` followed by `sh -c '...'` be judged by its harmless first line. The description
+/// check needs the full set of executable names on `PATH`; while that set is unfilled or
+/// incomplete (a `PATH` directory has not listed yet), any dialog with a second line holds.
 pub fn command_from_lines(lines: &[String]) -> Option<String> {
     let execs = cached_path_executables();
     command_from_lines_with_cache(lines, execs.as_deref())
@@ -233,14 +235,51 @@ const LAUNCHERS: &[&str] = &[
     "halt",
 ];
 
-static PATH_EXECUTABLES: RwLock<Option<Arc<HashSet<String>>>> = RwLock::new(None);
-
 /// How long one `PATH` directory gets to list itself once its scan is running. A local disk
-/// answers in milliseconds; a network mount whose server went away never answers at all.
+/// answers in milliseconds; a network mount whose server went away never answers at all. Only
+/// time in which this process was actually running counts (see [`ScanWait`]).
 pub const PATH_DIR_SCAN_WAIT: Duration = Duration::from_secs(2);
 
 /// How often a long-lived process rescans `PATH` for executables.
 pub const PATH_EXECUTABLES_REFRESH_PERIOD: Duration = Duration::from_secs(300);
+
+/// The waiter for one directory listing wakes this often to look at the clock.
+const PATH_DIR_SCAN_SLICE: Duration = Duration::from_millis(50);
+
+/// How late a waiter may wake from one slice and still count that slice as time the listing had.
+const PATH_DIR_SCAN_SLICE_TOLERANCE: Duration = Duration::from_millis(25);
+
+/// Wall-clock time after which a listing is given up on however starved the process was.
+const PATH_DIR_SCAN_HARD_CAP: Duration = Duration::from_secs(20);
+
+/// How long the scan of one directory is waited for.
+///
+/// The waiter sleeps in slices and counts a slice toward `wait` only when it woke up on time
+/// (within `tolerance`). A waiter that woke late was itself kept off the CPU, so its listing
+/// thread most likely was too; that time is not held against the directory. `hard_cap` bounds the
+/// whole wait in wall-clock time.
+#[derive(Clone, Copy, Debug)]
+struct ScanWait {
+    wait: Duration,
+    slice: Duration,
+    tolerance: Duration,
+    hard_cap: Duration,
+}
+
+impl Default for ScanWait {
+    fn default() -> Self {
+        Self {
+            wait: PATH_DIR_SCAN_WAIT,
+            slice: PATH_DIR_SCAN_SLICE,
+            tolerance: PATH_DIR_SCAN_SLICE_TOLERANCE,
+            hard_cap: PATH_DIR_SCAN_HARD_CAP,
+        }
+    }
+}
+
+type ScanFn = Arc<dyn Fn(&Path) -> HashSet<String> + Send + Sync>;
+type SpawnFn = Arc<dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()> + Send + Sync>;
+type ClockFn = Arc<dyn Fn() -> Instant + Send + Sync>;
 
 /// What is known about one `PATH` directory across scans.
 #[derive(Default)]
@@ -248,116 +287,272 @@ struct DirScan {
     /// A scan thread is still inside this directory. While it is, no second thread is started
     /// for it, so a directory that stays hung costs one parked thread, not one per refresh.
     in_flight: bool,
-    /// The names its last completed listing found, used while a later listing is stuck.
+    /// Nobody waits for the running listing any more, so it republishes the cache itself when
+    /// it lands instead of leaving the cache incomplete until the next refresh.
+    abandoned: bool,
+    /// The names its last completed listing found. `None` until one listing has completed.
     last: Option<HashSet<String>>,
 }
 
-fn dir_scans() -> &'static Mutex<HashMap<PathBuf, DirScan>> {
-    static DIRS: OnceLock<Mutex<HashMap<PathBuf, DirScan>>> = OnceLock::new();
-    DIRS.get_or_init(Default::default)
+#[derive(Default)]
+struct ScanState {
+    dirs: HashMap<PathBuf, DirScan>,
+    /// The `PATH` directories of the latest finished refresh, in order, without duplicates.
+    order: Vec<PathBuf>,
 }
 
-/// Marks a directory's scan finished when the scan thread ends, however it ends.
-struct InFlight(PathBuf);
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        if let Some(state) = dir_scans()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&self.0)
-        {
-            state.in_flight = false;
+impl ScanState {
+    /// The union of what every current `PATH` directory last listed, and whether each one has
+    /// completed a listing at least once.
+    fn snapshot(&self) -> (HashSet<String>, bool) {
+        let mut names = HashSet::new();
+        let mut complete = true;
+        for dir in &self.order {
+            match self.dirs.get(dir).and_then(|s| s.last.as_ref()) {
+                Some(last) => names.extend(last.iter().cloned()),
+                None => complete = false,
+            }
         }
+        (names, complete)
     }
 }
 
 enum ScanMsg {
     Started,
-    Done(HashSet<String>),
+    Done,
 }
 
-fn scan_path_executables_from(dirs: impl IntoIterator<Item = PathBuf>) -> HashSet<String> {
-    scan_dirs_bounded(dirs, PATH_DIR_SCAN_WAIT, scan_dir_executables)
+/// Lists `PATH` directories off the caller's thread and publishes the executable names they hold.
+///
+/// The published set is `Some` only when it is complete: every current `PATH` directory has
+/// produced a listing at least once in this process. A directory that never has (still parked,
+/// timed out, or its thread could not be started) leaves the set `None`, which holds every
+/// dialog with a description line exactly as an unfilled cache does, because a name missing from
+/// the set would let a second command line pass as a description. A directory that completed once
+/// and is slow later contributes its last listing.
+struct PathScanner {
+    state: Mutex<ScanState>,
+    published: RwLock<Option<Arc<HashSet<String>>>>,
+    running: AtomicBool,
+    scan: ScanFn,
+    spawn: SpawnFn,
+    clock: ClockFn,
+    wait: ScanWait,
 }
 
-/// Union of the executables `scan` finds in each directory, where each directory is listed on a
-/// thread of its own and given `wait` once that thread runs. A directory that does not answer in
-/// time contributes what its last completed listing found (nothing, if it never completed) and is
-/// skipped by later scans until its parked thread returns.
-fn scan_dirs_bounded<S>(
-    dirs: impl IntoIterator<Item = PathBuf>,
-    wait: Duration,
-    scan: S,
-) -> HashSet<String>
-where
-    S: Fn(&Path) -> HashSet<String> + Send + Sync + 'static,
-{
-    let scan = Arc::new(scan);
-    let mut out = HashSet::new();
-    let mut seen = HashSet::new();
-    for dir in dirs {
-        if !seen.insert(dir.clone()) {
-            continue;
+/// Marks a directory's scan finished when the scan thread ends, however it ends.
+struct InFlight {
+    scanner: Arc<PathScanner>,
+    dir: PathBuf,
+    armed: bool,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
         }
-        {
-            let mut known = dir_scans().lock().unwrap_or_else(|e| e.into_inner());
-            let state = known.entry(dir.clone()).or_default();
-            if state.in_flight {
-                if let Some(last) = &state.last {
-                    out.extend(last.iter().cloned());
-                }
-                continue;
-            }
-            state.in_flight = true;
-        }
-        let (tx, rx) = mpsc::channel();
-        let worker_scan = Arc::clone(&scan);
-        let worker_dir = dir.clone();
-        let spawned = std::thread::Builder::new()
-            .name("path-scan".into())
-            .spawn(move || {
-                let _in_flight = InFlight(worker_dir.clone());
-                let _ = tx.send(ScanMsg::Started);
-                let found = worker_scan(&worker_dir);
-                if let Some(state) = dir_scans()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&worker_dir)
-                {
-                    state.last = Some(found.clone());
-                }
-                let _ = tx.send(ScanMsg::Done(found));
-            });
-        if spawned.is_err() {
-            if let Some(state) = dir_scans()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(&dir)
-            {
-                state.in_flight = false;
-            }
-            continue;
-        }
-        // The clock starts when the thread runs: a starved scheduler is not a hung directory.
-        if !matches!(rx.recv(), Ok(ScanMsg::Started)) {
-            continue;
-        }
-        match rx.recv_timeout(wait) {
-            Ok(ScanMsg::Done(found)) => out.extend(found),
-            Ok(ScanMsg::Started) | Err(_) => {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    "a PATH directory did not answer; using what it last listed"
-                );
-                let known = dir_scans().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(last) = known.get(&dir).and_then(|s| s.last.as_ref()) {
-                    out.extend(last.iter().cloned());
-                }
-            }
+        if let Some(state) = self.scanner.lock_state().dirs.get_mut(&self.dir) {
+            state.in_flight = false;
+            state.abandoned = false;
         }
     }
-    out
+}
+
+impl PathScanner {
+    fn new(scan: ScanFn, spawn: SpawnFn, clock: ClockFn, wait: ScanWait) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            published: RwLock::new(None),
+            running: AtomicBool::new(false),
+            scan,
+            spawn,
+            clock,
+            wait,
+        })
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ScanState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn published(&self) -> Option<Arc<HashSet<String>>> {
+        self.published
+            .read()
+            .map(|g| g.as_ref().map(Arc::clone))
+            .unwrap_or_else(|poisoned| poisoned.into_inner().as_ref().map(Arc::clone))
+    }
+
+    fn set_published(&self, value: Option<Arc<HashSet<String>>>) {
+        match self.published.write() {
+            Ok(mut guard) => *guard = value,
+            Err(poisoned) => *poisoned.into_inner() = value,
+        }
+    }
+
+    /// Publish what `st` knows. Called with the state lock held, so publishes happen in the same
+    /// order as the state changes they reflect.
+    fn publish_locked(&self, st: &ScanState) {
+        let (names, complete) = st.snapshot();
+        // An empty or unset `PATH` publishes `None` (hold), not an empty set. The set is meant
+        // to name everything the agent's shell could run as the first word of a second line, and
+        // the agent's shell has its own `PATH`: a daemon started by a service manager with a
+        // stripped environment says nothing about it. "No ambient executables, so nothing can
+        // collide" is only true of this process, so with nothing known the dialog holds.
+        let value = (complete && !st.order.is_empty()).then(|| Arc::new(names));
+        self.set_published(value);
+    }
+
+    /// Scan `dirs` and publish the result. Returns at once, changing nothing, while another
+    /// refresh of this scanner is running, so refreshes never stack up behind a slow scan.
+    fn refresh(self: &Arc<Self>, dirs: impl IntoIterator<Item = PathBuf>) {
+        struct Running<'a>(&'a AtomicBool);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if self.running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _running = Running(&self.running);
+        let mut order = Vec::new();
+        let mut seen = HashSet::new();
+        for dir in dirs {
+            if dir.as_os_str().is_empty() || !seen.insert(dir.clone()) {
+                continue;
+            }
+            order.push(dir.clone());
+            self.list_dir(&dir);
+        }
+        let mut st = self.lock_state();
+        st.order = order;
+        self.publish_locked(&st);
+    }
+
+    /// List one directory on a thread of its own and wait for it within [`ScanWait`].
+    fn list_dir(self: &Arc<Self>, dir: &Path) {
+        {
+            let mut st = self.lock_state();
+            let state = st.dirs.entry(dir.to_path_buf()).or_default();
+            if state.in_flight {
+                // Still parked from an earlier refresh: it republishes when it lands.
+                return;
+            }
+            state.in_flight = true;
+            state.abandoned = false;
+        }
+        let (tx, rx) = mpsc::channel();
+        let worker = {
+            let scanner = Arc::clone(self);
+            let dir = dir.to_path_buf();
+            Box::new(move || scanner.run_listing(dir, tx))
+        };
+        // Until a thread owns the listing, an error or a panic here hands the directory back.
+        let mut unclaimed = InFlight {
+            scanner: Arc::clone(self),
+            dir: dir.to_path_buf(),
+            armed: true,
+        };
+        if let Err(error) = (self.spawn)(worker) {
+            tracing::warn!(
+                dir = %dir.display(),
+                %error,
+                "could not start a PATH directory scan; dialogs with a description hold until it lists"
+            );
+            return;
+        }
+        unclaimed.armed = false;
+        // The clock starts when the thread runs: a starved scheduler is not a hung directory.
+        if !matches!(rx.recv(), Ok(ScanMsg::Started)) {
+            return;
+        }
+        let start = (self.clock)();
+        let mut last = start;
+        let mut fed = Duration::ZERO;
+        loop {
+            match rx.recv_timeout(self.wait.slice) {
+                Ok(ScanMsg::Done) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Ok(ScanMsg::Started) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let now = (self.clock)();
+            let took = now.saturating_duration_since(last);
+            last = now;
+            if took <= self.wait.slice + self.wait.tolerance {
+                fed += took;
+            }
+            if fed >= self.wait.wait || now.saturating_duration_since(start) >= self.wait.hard_cap {
+                break;
+            }
+        }
+        let mut st = self.lock_state();
+        if let Some(state) = st.dirs.get_mut(dir)
+            && state.in_flight
+        {
+            state.abandoned = true;
+            let has_listed = state.last.is_some();
+            drop(st);
+            tracing::warn!(
+                dir = %dir.display(),
+                has_listed,
+                "a PATH directory did not answer; using what it last listed, if anything"
+            );
+        }
+    }
+
+    /// The body of one directory's scan thread.
+    fn run_listing(self: Arc<Self>, dir: PathBuf, tx: mpsc::Sender<ScanMsg>) {
+        let mut in_flight = InFlight {
+            scanner: Arc::clone(&self),
+            dir: dir.clone(),
+            armed: true,
+        };
+        let _ = tx.send(ScanMsg::Started);
+        let found = (self.scan)(&dir);
+        {
+            let mut st = self.lock_state();
+            let state = st.dirs.entry(dir).or_default();
+            state.last = Some(found);
+            // Hand the directory back before the waiter hears `Done`, so a refresh that follows
+            // at once lists it again rather than finding it still taken.
+            state.in_flight = false;
+            in_flight.armed = false;
+            if std::mem::take(&mut state.abandoned) {
+                // Nobody is waiting: fold the names in and recompute completeness now.
+                self.publish_locked(&st);
+            }
+        }
+        let _ = tx.send(ScanMsg::Done);
+    }
+}
+
+fn path_scanner() -> &'static Arc<PathScanner> {
+    static SCANNER: OnceLock<Arc<PathScanner>> = OnceLock::new();
+    SCANNER.get_or_init(|| {
+        PathScanner::new(
+            Arc::new(scan_dir_executables),
+            Arc::new(|job| {
+                std::thread::Builder::new()
+                    .name("path-scan".into())
+                    .spawn(job)
+                    .map(drop)
+            }),
+            Arc::new(Instant::now),
+            ScanWait::default(),
+        )
+    })
+}
+
+#[cfg(test)]
+fn scan_path_executables_from(dirs: impl IntoIterator<Item = PathBuf>) -> HashSet<String> {
+    let scanner = PathScanner::new(
+        Arc::new(scan_dir_executables),
+        Arc::new(|job| std::thread::Builder::new().spawn(job).map(drop)),
+        Arc::new(Instant::now),
+        ScanWait::default(),
+    );
+    scanner.refresh(dirs);
+    scanner.lock_state().snapshot().0
 }
 
 /// The lowercase names of the executable files directly inside `dir`.
@@ -398,45 +593,26 @@ fn scan_dir_executables(dir: &Path) -> HashSet<String> {
     out
 }
 
-fn scan_path_executables() -> HashSet<String> {
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return HashSet::new();
-    };
-    scan_path_executables_from(std::env::split_paths(&path_var))
-}
-
+/// The cached set, or `None` while it is unfilled or incomplete (see [`PathScanner`]).
 fn cached_path_executables() -> Option<Arc<HashSet<String>>> {
-    PATH_EXECUTABLES
-        .read()
-        .map(|g| g.as_ref().map(Arc::clone))
-        .unwrap_or_else(|poisoned| poisoned.into_inner().as_ref().map(Arc::clone))
+    path_scanner().published()
 }
 
 /// Replace the cached `PATH` executable set with an explicit set of lowercase binary names.
 pub fn set_path_executables_cache(executables: HashSet<String>) {
-    let fresh = Arc::new(executables);
-    match PATH_EXECUTABLES.write() {
-        Ok(mut guard) => *guard = Some(fresh),
-        Err(poisoned) => *poisoned.into_inner() = Some(fresh),
-    }
+    path_scanner().set_published(Some(Arc::new(executables)));
 }
 
 /// Recompute the cached set of executable names on `PATH` and swap it in. Designed to run inside
 /// `tokio::task::spawn_blocking` off the async runtime. Returns at once, changing nothing, when
-/// another refresh is still running, so refreshes never stack up behind a slow scan.
+/// another refresh is still running, so refreshes never stack up behind a slow scan. A directory
+/// that has never listed leaves the cache incomplete, which holds descriptions; its listing
+/// republishes the cache as soon as it lands.
 pub fn refresh_path_executables_cache() {
-    static RUNNING: AtomicBool = AtomicBool::new(false);
-    struct Running;
-    impl Drop for Running {
-        fn drop(&mut self) {
-            RUNNING.store(false, Ordering::Release);
-        }
-    }
-    if RUNNING.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let _running = Running;
-    set_path_executables_cache(scan_path_executables());
+    let dirs = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default();
+    path_scanner().refresh(dirs);
 }
 
 /// Keep the `PATH` executable cache filled from a detached task: `refresh` runs off the async
@@ -1077,73 +1253,347 @@ mod tests {
         }
     }
 
-    /// A `PATH` directory whose listing never returns (a network mount whose server went away)
-    /// must not keep the cache from filling from the other directories, and must cost one parked
-    /// thread in all rather than one per refresh.
-    #[test]
-    fn a_path_directory_that_never_answers_does_not_block_the_fill() {
-        use std::sync::Condvar;
-        use std::sync::atomic::AtomicUsize;
-        use std::time::Instant;
+    /// A latch a test opens to let a blocked directory listing return.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<bool>, std::sync::Condvar)>);
 
-        let root = tempfile::tempdir().unwrap();
-        let hung = root.path().join("dead-mount");
-        let good = root.path().join("bin");
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    impl Gate {
+        fn wait(&self) {
+            let (lock, cvar) = &*self.0;
+            drop(
+                cvar.wait_while(lock.lock().unwrap(), |open| !*open)
+                    .unwrap(),
+            );
+        }
+
+        fn open(&self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    const TEST_SLICE: Duration = Duration::from_millis(2);
+
+    /// Ten on-time slices of patience and a hard cap far beyond any test.
+    fn test_wait() -> ScanWait {
+        ScanWait {
+            wait: TEST_SLICE * 10,
+            slice: TEST_SLICE,
+            tolerance: TEST_SLICE / 2,
+            hard_cap: Duration::from_secs(3600),
+        }
+    }
+
+    /// A clock that moves `step` forward each time it is read, and how often it was read.
+    fn stepping_clock(step: Duration) -> (ClockFn, Arc<std::sync::atomic::AtomicU32>) {
+        let base = Instant::now();
+        let reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = Arc::clone(&reads);
+        let clock: ClockFn =
+            Arc::new(move || base + step * (counter.fetch_add(1, Ordering::SeqCst) + 1));
+        (clock, reads)
+    }
+
+    fn thread_spawn() -> SpawnFn {
+        Arc::new(|job| std::thread::Builder::new().spawn(job).map(drop))
+    }
+
+    fn test_scanner(
+        scan: impl Fn(&Path) -> HashSet<String> + Send + Sync + 'static,
+        spawn: SpawnFn,
+        clock: ClockFn,
+        wait: ScanWait,
+    ) -> Arc<PathScanner> {
+        PathScanner::new(Arc::new(scan), spawn, clock, wait)
+    }
+
+    /// Whether a dialog of `ls` with `second` under it holds under `scanner`'s published cache.
+    fn holds(scanner: &PathScanner, second: &str) -> bool {
+        command_from_lines_with_cache(&lines(&["ls", second]), scanner.published().as_deref())
+            .is_none()
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn names(v: &[&str]) -> HashSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A `PATH` directory whose listing never returns (a network mount whose server went away)
+    /// must not block the refresh, must cost one parked thread in all rather than one per
+    /// refresh, and must leave the cache incomplete, so two-line dialogs hold, until it lists.
+    /// When it lands its names are folded in without waiting for the next refresh.
+    #[test]
+    fn a_path_directory_that_never_listed_holds_descriptions_until_it_lands() {
+        use std::sync::atomic::AtomicUsize;
+
+        let hung = PathBuf::from("/test/dead-mount");
+        let good = PathBuf::from("/test/bin");
+        let gate = Gate::default();
         let hung_scans = Arc::new(AtomicUsize::new(0));
         let scan = {
-            let gate = Arc::clone(&gate);
-            let hung_scans = Arc::clone(&hung_scans);
-            let hung = hung.clone();
-            move |dir: &Path| -> HashSet<String> {
+            let (gate, hung_scans, hung) = (gate.clone(), Arc::clone(&hung_scans), hung.clone());
+            move |dir: &Path| {
                 if dir == hung {
                     hung_scans.fetch_add(1, Ordering::SeqCst);
-                    let (lock, cvar) = &*gate;
-                    let open = lock.lock().unwrap();
-                    drop(cvar.wait_while(open, |open| !*open).unwrap());
-                    return HashSet::from(["mountedtool".to_string()]);
+                    gate.wait();
+                    return names(&["mountedtool"]);
                 }
-                HashSet::from(["goodtool".to_string()])
+                names(&["goodtool"])
             }
         };
-        let scan = Arc::new(scan);
-        let run = |wait: Duration| {
-            let scan = Arc::clone(&scan);
-            scan_dirs_bounded([hung.clone(), good.clone()], wait, move |d: &Path| scan(d))
-        };
+        let (clock, _) = stepping_clock(TEST_SLICE);
+        let scanner = test_scanner(scan, thread_spawn(), clock, test_wait());
 
         let started = Instant::now();
-        let first = run(Duration::from_millis(200));
-        assert!(first.contains("goodtool"), "the answering directory fills");
-        assert!(!first.contains("mountedtool"));
+        scanner.refresh([hung.clone(), good.clone()]);
         assert!(started.elapsed() < Duration::from_secs(5));
+        let (seen, complete) = scanner.lock_state().snapshot();
+        assert!(seen.contains("goodtool"), "the answering directory listed");
+        assert!(!complete);
+        assert_eq!(
+            scanner.published(),
+            None,
+            "an incomplete set is never published"
+        );
+        assert!(holds(&scanner, "Build workspace"));
+        assert!(holds(&scanner, "Mountedtool payload"));
 
         // While the directory stays hung, later refreshes skip it at once and start no thread.
         let started = Instant::now();
         for _ in 0..20 {
-            assert!(run(Duration::from_secs(5)).contains("goodtool"));
+            scanner.refresh([hung.clone(), good.clone()]);
+            assert_eq!(scanner.published(), None);
         }
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(hung_scans.load(Ordering::SeqCst), 1);
 
-        // The mount comes back: its parked listing lands and is used from then on.
-        {
-            let (lock, cvar) = &*gate;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let names = run(Duration::from_secs(5));
-            if names.contains("mountedtool") && names.contains("goodtool") {
-                break;
+        // The mount comes back: its parked listing completes the set on its own.
+        gate.open();
+        wait_until("the recovered directory never filled", || {
+            scanner.published().is_some()
+        });
+        let published = scanner.published().unwrap();
+        assert!(published.contains("mountedtool") && published.contains("goodtool"));
+        assert!(!holds(&scanner, "Build workspace"));
+        assert!(holds(&scanner, "Mountedtool payload"));
+        assert!(holds(&scanner, "Goodtool payload"));
+        assert_eq!(hung_scans.load(Ordering::SeqCst), 1);
+    }
+
+    /// A directory that listed once and then hangs keeps contributing its last listing, and the
+    /// cache stays complete.
+    #[test]
+    fn a_directory_that_listed_once_keeps_its_listing_while_it_hangs() {
+        use std::sync::atomic::AtomicUsize;
+
+        let slow = PathBuf::from("/test/slow");
+        let gate = Gate::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let scan = {
+            let (gate, calls) = (gate.clone(), Arc::clone(&calls));
+            move |_: &Path| {
+                if calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                    gate.wait();
+                }
+                names(&["slowtool"])
             }
-            assert!(
-                Instant::now() < deadline,
-                "the recovered directory never filled"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        };
+        let (clock, _) = stepping_clock(TEST_SLICE);
+        let scanner = test_scanner(scan, thread_spawn(), clock, test_wait());
+
+        scanner.refresh([slow.clone()]);
+        assert_eq!(scanner.published(), Some(Arc::new(names(&["slowtool"]))));
+
+        scanner.refresh([slow.clone()]);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "the second listing ran and hung"
+        );
+        assert_eq!(scanner.published(), Some(Arc::new(names(&["slowtool"]))));
+        assert!(!holds(&scanner, "Build workspace"));
+        assert!(holds(&scanner, "Slowtool payload"));
+        gate.open();
+    }
+
+    /// A directory whose scan thread could not be started has not listed, so the set is
+    /// incomplete; once a thread starts and the listing lands it fills.
+    #[test]
+    fn a_scan_thread_that_cannot_start_leaves_the_cache_incomplete() {
+        use std::sync::atomic::AtomicUsize;
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawn: SpawnFn = {
+            let spawns = Arc::clone(&spawns);
+            Arc::new(move |job| {
+                // The second directory of the first refresh gets no thread.
+                if spawns.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return Err(std::io::Error::other("no threads left"));
+                }
+                std::thread::Builder::new().spawn(job).map(drop)
+            })
+        };
+        let (clock, _) = stepping_clock(TEST_SLICE);
+        let scanner = test_scanner(
+            |dir: &Path| HashSet::from([dir.file_name().unwrap().to_string_lossy().into_owned()]),
+            spawn,
+            clock,
+            test_wait(),
+        );
+        let dirs = [PathBuf::from("/test/one"), PathBuf::from("/test/two")];
+
+        scanner.refresh(dirs.clone());
+        assert_eq!(scanner.published(), None);
+        assert!(holds(&scanner, "Build workspace"));
+
+        scanner.refresh(dirs);
+        assert_eq!(scanner.published(), Some(Arc::new(names(&["one", "two"]))));
+        assert!(!holds(&scanner, "Build workspace"));
+        assert!(holds(&scanner, "Two payload"));
+    }
+
+    /// Slices in which the waiter itself woke late (the process got no CPU) do not count
+    /// toward the per-directory wait; only the wall-clock hard cap ends such a wait.
+    #[test]
+    fn a_starved_waiter_does_not_expire_the_directory_wait() {
+        let dir = PathBuf::from("/test/busy");
+        // Every slice reads as ten slices long: the waiter is always late.
+        let late = TEST_SLICE * 10;
+
+        let gate = Gate::default();
+        let (clock, reads) = stepping_clock(late);
+        let scanner = test_scanner(
+            {
+                let gate = gate.clone();
+                move |_: &Path| {
+                    gate.wait();
+                    names(&["busytool"])
+                }
+            },
+            thread_spawn(),
+            clock,
+            test_wait(),
+        );
+        // Let the listing finish only after forty late slices, far beyond `wait` in clock time.
+        let opener = {
+            let (gate, reads) = (gate.clone(), Arc::clone(&reads));
+            std::thread::spawn(move || {
+                wait_until("the waiter stopped reading the clock", || {
+                    reads.load(Ordering::SeqCst) >= 40
+                });
+                gate.open();
+            })
+        };
+        scanner.refresh([dir.clone()]);
+        opener.join().unwrap();
+        assert!(reads.load(Ordering::SeqCst) >= 40);
+        assert_eq!(
+            scanner.published(),
+            Some(Arc::new(names(&["busytool"]))),
+            "the refresh waited for the listing and published it itself"
+        );
+
+        // The hard cap still ends a wait that is starved for good.
+        let never = Gate::default();
+        let (clock, reads) = stepping_clock(late);
+        let capped = ScanWait {
+            hard_cap: late * 30,
+            ..test_wait()
+        };
+        let scanner = test_scanner(
+            {
+                let never = never.clone();
+                move |_: &Path| {
+                    never.wait();
+                    names(&["busytool"])
+                }
+            },
+            thread_spawn(),
+            clock,
+            capped,
+        );
+        scanner.refresh([dir]);
+        let read = reads.load(Ordering::SeqCst);
+        assert!((30..=32).contains(&read), "{read} clock reads");
+        assert_eq!(scanner.published(), None);
+        never.open();
+    }
+
+    /// An empty or unset `PATH` says nothing about the agent's shell, so it holds.
+    #[test]
+    fn an_empty_path_holds_descriptions() {
+        let (clock, _) = stepping_clock(TEST_SLICE);
+        let scanner = test_scanner(|_: &Path| names(&["x"]), thread_spawn(), clock, test_wait());
+        scanner.refresh(Vec::<PathBuf>::new());
+        assert_eq!(scanner.published(), None);
+        scanner.refresh([PathBuf::new()]);
+        assert_eq!(scanner.published(), None);
+        assert!(holds(&scanner, "Build workspace"));
+        // A real directory that holds no executables is a complete answer.
+        let (clock, _) = stepping_clock(TEST_SLICE);
+        let scanner = test_scanner(
+            |_: &Path| HashSet::new(),
+            thread_spawn(),
+            clock,
+            test_wait(),
+        );
+        scanner.refresh([PathBuf::from("/test/empty")]);
+        assert_eq!(scanner.published(), Some(Arc::new(HashSet::new())));
+    }
+
+    /// A refresh that panics releases its guard, and a listing that panics leaves its directory
+    /// unlisted (held) and free for the next refresh to retry.
+    #[test]
+    fn panics_release_the_guards_and_keep_the_cache_closed() {
+        use std::sync::atomic::AtomicUsize;
+
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let spawn: SpawnFn = {
+            let spawns = Arc::clone(&spawns);
+            Arc::new(move |job| {
+                if spawns.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("spawn failed loudly");
+                }
+                std::thread::Builder::new().spawn(job).map(drop)
+            })
+        };
+        let scans = Arc::new(AtomicUsize::new(0));
+        let scan = {
+            let scans = Arc::clone(&scans);
+            move |_: &Path| {
+                if scans.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("listing failed loudly");
+                }
+                names(&["tool"])
+            }
+        };
+        let (clock, _) = stepping_clock(TEST_SLICE);
+        let scanner = test_scanner(scan, spawn, clock, test_wait());
+        let dirs = [PathBuf::from("/test/bin")];
+
+        let refresh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scanner.refresh(dirs.clone())
+        }));
+        assert!(refresh.is_err());
+        assert!(!scanner.running.load(Ordering::SeqCst));
+
+        scanner.refresh(dirs.clone());
+        assert_eq!(scans.load(Ordering::SeqCst), 1);
+        assert_eq!(scanner.published(), None);
+        wait_until("the panicked listing stayed in flight", || {
+            !scanner.lock_state().dirs[&dirs[0]].in_flight
+        });
+
+        scanner.refresh(dirs);
+        assert_eq!(scanner.published(), Some(Arc::new(names(&["tool"]))));
     }
 
     #[test]
