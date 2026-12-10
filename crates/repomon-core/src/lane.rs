@@ -179,6 +179,29 @@ enum Listing {
     Unknown,
 }
 
+/// True only for a path that answered and is not there. Blocking.
+fn worktree_is_gone(path: &Path) -> bool {
+    crate::fs_health::responsive(path) && !path.exists()
+}
+
+/// Of the cached worktrees of repos whose listing failed, the ones still to be shown. Blocking.
+///
+/// A repo whose own folder is gone while its listing fails is far more likely on a drive that was
+/// removed than deleted, and the two cannot be told apart. All its lanes stay, shown as last
+/// known, so the agents in them do not drop off every screen until the drive is back. Otherwise
+/// only a worktree that answered and is not there is dropped.
+fn worktrees_still_shown(repos: Vec<(PathBuf, Vec<PathBuf>)>) -> Vec<PathBuf> {
+    repos
+        .into_iter()
+        .flat_map(|(repo, paths)| {
+            let repo_gone = worktree_is_gone(&repo);
+            paths
+                .into_iter()
+                .filter(move |p| repo_gone || !worktree_is_gone(p))
+        })
+        .collect()
+}
+
 /// A failed `git worktree list` is not an empty repo. Fall back to the last listing that
 /// succeeded, minus worktrees whose directory has since gone, so a removed lane cannot return.
 fn listing_after_read(
@@ -299,7 +322,7 @@ impl Lanes {
         }
         // Pre-probe existence for failed reads off the async runtime and outside `worktrees_cache`
         // so a hung drive never blocks a Tokio worker or holds the cache mutex across a 1.5 s probe.
-        let probe_paths: Vec<PathBuf> = {
+        let probe_paths: Vec<(PathBuf, Vec<PathBuf>)> = {
             let cache = self
                 .worktrees_cache
                 .lock()
@@ -309,14 +332,16 @@ impl Lanes {
                 .zip(wt_fresh.iter())
                 .filter_map(|(repo, read)| {
                     if read.is_err() {
-                        cache
-                            .get(&repo.path)
-                            .map(|c| c.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>())
+                        cache.get(&repo.path).map(|c| {
+                            (
+                                repo.path.clone(),
+                                c.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+                            )
+                        })
                     } else {
                         None
                     }
                 })
-                .flatten()
                 .collect()
         };
         let alive_paths: std::collections::HashSet<PathBuf> = if probe_paths.is_empty() {
@@ -325,10 +350,7 @@ impl Lanes {
             tokio::task::spawn_blocking(move || {
                 // Only a path that answered may be looked at; one that has not answered yet, or
                 // has stopped answering, is not known to be gone.
-                probe_paths
-                    .into_iter()
-                    .filter(|p| !crate::fs_health::responsive(p) || p.exists())
-                    .collect()
+                worktrees_still_shown(probe_paths).into_iter().collect()
             })
             .await
             .unwrap_or_default()
@@ -982,6 +1004,41 @@ fn copy_matching(repo_root: &Path, dest_root: &Path, patterns: &[String]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repo_whose_folder_vanished_keeps_all_its_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        std::fs::create_dir_all(here.join("kept")).unwrap();
+        let removed_drive = dir.path().join("removed-drive");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let shown = worktrees_still_shown(vec![
+            // The repo folder is still there: only the worktree that is gone is dropped.
+            (here.clone(), vec![here.join("kept"), here.join("deleted")]),
+            // The repo folder itself is gone, as after a drive is removed: every lane stays,
+            // the main one on the drive and one that lives elsewhere.
+            (
+                removed_drive.clone(),
+                vec![
+                    removed_drive.clone(),
+                    removed_drive.join("wt"),
+                    elsewhere.clone(),
+                ],
+            ),
+        ]);
+
+        assert_eq!(
+            shown,
+            vec![
+                here.join("kept"),
+                removed_drive.clone(),
+                removed_drive.join("wt"),
+                elsewhere,
+            ]
+        );
+    }
     use crate::registry::Registry;
 
     fn git(dir: &Path, args: &[&str]) {
