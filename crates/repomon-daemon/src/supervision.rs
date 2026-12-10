@@ -157,7 +157,10 @@ pub async fn handle_session(
     };
     let classification = classify_dialog(dialog, session.agent.clone(), &scope);
 
-    let extra_allow = if classification.class == DialogClass::CommandExec {
+    let extra_allow = if matches!(
+        classification.class,
+        DialogClass::CommandExec | DialogClass::RepoCodeExec
+    ) {
         if let Some(cmd) = &classification.subject {
             !approval::is_always_escalate(cmd)
                 && ctx
@@ -205,7 +208,7 @@ pub async fn handle_session(
                 subject: classification.subject,
                 pane_excerpt: None,
             };
-            let expect = Expectation::DialogSummary(dialog.summary());
+            let expect = Expectation::Dialog(Box::new(dialog.clone()));
             let payload = Payload::Keys(prompt::dialog_select_keys(dialog, choice));
             inject::verified_send(ctx, expect, payload, seed).await;
         }
@@ -225,7 +228,7 @@ pub async fn handle_session(
                 subject: classification.subject,
                 pane_excerpt: None,
             };
-            let expect = Expectation::DialogSummary(dialog.summary());
+            let expect = Expectation::Dialog(Box::new(dialog.clone()));
             let payload = Payload::Keys(prompt::dialog_select_keys(dialog, choice));
             inject::verified_send(ctx, expect, payload, seed).await;
         }
@@ -760,6 +763,15 @@ mod tests {
     }
 
     fn make_ctx(backend: Arc<dyn SessionBackend>) -> Arc<Ctx> {
+        static SEED: std::sync::Once = std::sync::Once::new();
+        SEED.call_once(|| {
+            approval::set_path_executables_cache(
+                ["sh", "bash", "install", "test", "true", "find", "read"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        });
         let store = Store::open_in_memory().unwrap();
         let mut config = Config::default();
         config.supervision.enabled = true;
@@ -827,7 +839,8 @@ mod tests {
         let p = SupervisionOverrides {
             lane_id: 1,
             enabled: true,
-            classes: [(DialogClass::CommandExec, PolicyAction::AutoApprove)]
+            // `cargo build` runs repository code, a class of its own that holds by default.
+            classes: [(DialogClass::RepoCodeExec, PolicyAction::AutoApprove)]
                 .into_iter()
                 .collect(),
             nudge_text: None,
@@ -867,6 +880,107 @@ mod tests {
         assert_eq!(entry.outcome, "sent");
         assert_eq!(entry.lane_id, 1);
         assert_eq!(entry.window, "win-lane-1");
+    }
+
+    #[tokio::test]
+    async fn a_stale_cached_dialog_never_approves_the_one_now_on_screen() {
+        // The overlay cache still holds dialog A (`ls src`, auto-approvable). The human answered
+        // it in an attached client and the agent raised dialog B with the same summary. The
+        // send must not go through: B was never classified.
+        let cached_pane = BOXED_DIALOG_PANE
+            .replace("cargo build ", "ls src      ")
+            .replace("Build workspace", "List sources   ");
+        let live_pane = BOXED_DIALOG_PANE.replace("cargo build ", "sh -c 'id' ");
+        let backend = Arc::new(ScriptedBackend::new(vec![live_pane.clone()]));
+        let ctx = make_ctx(backend.clone());
+        let p = SupervisionOverrides {
+            lane_id: 1,
+            enabled: true,
+            classes: [(DialogClass::CommandExec, PolicyAction::AutoApprove)]
+                .into_iter()
+                .collect(),
+            nudge_text: None,
+            stall_mins: None,
+            nudge_retries: None,
+            expect_work: true,
+            updated_at: Utc::now(),
+        };
+        ctx.store.set_lane_policy(p).await.unwrap();
+        refresh(&ctx).await;
+        let policy = supervised(&ctx, 1).await.expect("supervised policy");
+
+        let cached = detect_dialog(&cached_pane).expect("dialog detected");
+        assert_eq!(
+            cached.summary(),
+            detect_dialog(&live_pane).unwrap().summary()
+        );
+        let session = sample_session(Some(cached));
+        let mut held_cache = HashMap::new();
+        handle_session(
+            &ctx,
+            1,
+            "test-repo",
+            Path::new("/repo"),
+            Path::new("/repo/wt"),
+            &policy,
+            &session,
+            &mut held_cache,
+        )
+        .await;
+
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
+        let log = ctx.store.supervision_log(Some(1), 10, None).await.unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].decision, "approve");
+        assert_eq!(log[0].outcome, "skipped");
+    }
+
+    #[tokio::test]
+    async fn agent_answer_refuses_a_stale_fingerprint() {
+        let seen = BOXED_DIALOG_PANE
+            .replace("cargo build ", "ls src      ")
+            .replace("Build workspace", "List sources   ");
+        let now_on_screen = BOXED_DIALOG_PANE.replace("cargo build ", "sh -c 'id' ");
+        let seen_fp = detect_dialog(&seen).unwrap().fingerprint;
+        let backend = Arc::new(ScriptedBackend::new(vec![
+            now_on_screen.clone(),
+            seen.clone(),
+            now_on_screen.clone(),
+        ]));
+        let ctx = make_ctx(backend.clone());
+        let sess = ctx.open_session(crate::conn::ConnKind::Local).await;
+        let params = |fp: Option<&str>| {
+            let mut v = serde_json::json!({ "lane_id": 1, "choice": 0, "window": "lane-1" });
+            if let Some(fp) = fp {
+                v["expect_fingerprint"] = serde_json::json!(fp);
+            }
+            Some(v)
+        };
+
+        // The user saw `ls src`; the screen now shows another Bash dialog with the same summary.
+        let err = crate::rpc::dispatch(&ctx, &sess, "agent.answer", params(Some(&seen_fp)))
+            .await
+            .expect_err("a stale fingerprint must be refused");
+        assert_eq!(err.code, -32010);
+        assert!(err.message.contains("fingerprint"), "{}", err.message);
+        let data = err.data.expect("error carries the dialog on screen");
+        assert_eq!(
+            data["dialog"]["fingerprint"],
+            serde_json::json!(detect_dialog(&now_on_screen).unwrap().fingerprint)
+        );
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
+
+        // The matching fingerprint answers.
+        let ok = crate::rpc::dispatch(&ctx, &sess, "agent.answer", params(Some(&seen_fp)))
+            .await
+            .expect("matching fingerprint answers");
+        assert_eq!(ok["answered"], serde_json::json!("Yes"));
+
+        // Omitted, it behaves as before: whatever dialog is on screen is answered.
+        crate::rpc::dispatch(&ctx, &sess, "agent.answer", params(None))
+            .await
+            .expect("no fingerprint keeps the old behavior");
+        assert_eq!(backend.sent_keys.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -1103,6 +1217,7 @@ mod tests {
                 locked: false,
                 prunable: false,
                 merged: false,
+                last_known: false,
                 last_change_at: None,
             },
             agent_sessions: vec![session],
@@ -1306,14 +1421,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_stall_nudge_is_journaled_and_consumes_one_watchdog_attempt() {
-        let backend = Arc::new(ScriptedBackend::new(vec![
-            String::new(),
-            "› Ask Codex to do anything".to_string(),
-            "› please continue".to_string(),
-            "› please continue".to_string(),
-            "› please continue".to_string(),
-        ]));
+    async fn unverified_stall_nudge_is_journaled_and_consumes_one_watchdog_attempt() {
+        // The composer keeps showing the nudge for every look the injector takes.
+        let mut panes = vec![String::new(), "› Ask Codex to do anything".to_string()];
+        panes.extend(std::iter::repeat_n("› please continue".to_string(), 12));
+        let backend = Arc::new(ScriptedBackend::new(panes));
         let ctx = make_ctx(backend.clone());
 
         ctx.store
@@ -1345,12 +1457,14 @@ mod tests {
         let sched = scheds.get("win-lane-1").expect("attempt recorded");
         assert_eq!(sched.nudges_sent, 1);
         assert!(!sched.escalated);
-        assert_eq!(backend.sent_keys.lock().unwrap().len(), 2);
+        // The nudge was typed and entered; the composer never showed it leaving. One extra
+        // Enter, not one per look, and the row says what happened rather than "failed".
+        assert_eq!(backend.sent_keys.lock().unwrap().len(), 1);
 
         let log = ctx.store.supervision_log(Some(1), 10, None).await.unwrap();
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].trigger, "stall");
-        assert_eq!(log[0].outcome, "failed");
+        assert_eq!(log[0].outcome, "unverified");
         assert!(
             log[0]
                 .reason

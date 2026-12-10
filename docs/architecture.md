@@ -111,13 +111,23 @@ repomind home repo (`~/repomind` by default, `[repomind] home`). The daemon ensu
 already exists, registers it like any other repo, and marks its lane `role = "controller"` (`lanes.role`, migration
 0022).
 
-Every agent in that lane is a controller: it is launched with `REPOMON_MCP_MODE=orchestrator`, so `repomon-mcp` serves
-it the full fleet catalog rather than the restricted worker one, and `[repomind] max_controllers` caps how many may run
-there at once.
+Every agent in that lane is a controller: it is launched with `REPOMON_MCP_MODE=orchestrator` and a controller credential
+the daemon mints for it (`REPOMON_MCP_CONTROLLER_TOKEN`). Its `repomon-mcp` bridge presents the credential with
+`client.identify`, and serves the full fleet catalog rather than the restricted worker one only when the daemon confirms
+it. `[repomind] max_controllers` caps how many may run there at once.
+
+The daemon enforces the role of every local connection (see "Connection roles" in `docs/protocol.md`): a connection that
+identified as a worker agent cannot change the fleet or speak as the operator or repomind, and a controller cannot speak
+as the operator or release its own held actions. A process that presents nothing is still a plain local client; roles
+stop a bridge from promoting itself, not every local process.
 
 A worker agent (one holding an MCP identity bound to some other lane) cannot spawn into the controller lane, and
-`delete_lane`/`merge_lane` on it are refused outright in the MCP policy layer, before the two-phase confirm and at every
-autonomy level.
+`delete_lane`/`merge_lane` on it are refused outright, in the MCP policy layer and again in the daemon, at every autonomy
+level.
+
+A controller's `lane.delete`, `lane.merge` and `approval.allow` are held by the daemon (`approvals.rs`) as pending
+approvals that only a plain local connection can release; the desktop Home screen and the TUI show them. They expire
+after 15 minutes.
 
 The primary controller starts with `orchestrator.start` (Claude by default, or Codex, Antigravity, or OpenCode, via its
 `agent` param or `[repomind] primary_agent`, which falls back to the older `orchestrator_agent`). Only MCP-capable CLIs
@@ -163,9 +173,10 @@ wires up as a tool server; it connects back to the same daemon socket as an ordi
 refreshed by poll-and-diff (`lane.list` on a ~1.5s cadence, woken early on a structural event - a lane created/deleted).
 
 Because the orchestrator session pre-approves its own fleet tool calls (`--allowedTools` on Claude, the approval policy
-on Codex - no permission dialog to intercept, unlike a worker agent), the MCP server's own policy layer - autonomy
-level, a per-session action cap, a send-dedupe window, two-phase confirm tokens for destructive actions - is the *sole*
-gate on what repomind can do.
+on Codex - no permission dialog to intercept, unlike a worker agent), the gates on what repomind can do sit in the MCP
+server's policy layer (autonomy level, a send-dedupe window, the unattended refusal of merges and deletes) and in the
+daemon, which holds the controller's action cap per credential, holds its destructive calls for a human, and enforces
+the connection roles above.
 
 The daemon's `notify_watch` tick, the same one that fires desktop alerts for lane agents, also classifies repomind's own
 attention (a pending dialog, or - Claude only - an idle end-of-turn) each pass and broadcasts it as
@@ -182,9 +193,9 @@ daemon knows which is live:
   `attach`, `kill-window`). tmux itself is resolved in order: a system install on `PATH`, then a portable
   tmux binary bundled with the app as a sidecar, so macOS and Linux need no separate tmux install.
 - **Windows, `WindowsBackend`.** No tmux. Each agent runs in its own detached host process,
-  `repomon-agent-host.exe`, which owns a ConPTY child plus a server-side `vt100` screen with 50 000 lines
-  of scrollback (parity with tmux `history-limit 50000`). The backend is a named-pipe client of those
-  hosts.
+  `repomon-agent-host.exe`, which owns a ConPTY child plus a server-side `vt100` screen with 5 000 lines
+  of scrollback (capped for memory efficiency: about 40 MB vs 400 MB per wide pane). The backend is a
+  named-pipe client of those hosts.
 
 Commands are assembled structurally as a `SpawnSpec { program, args, cwd, env }` rather than a shell string: the tmux
 backend renders it through its existing shell-quoting, and the Windows host feeds it straight to ConPTY, so there is no
@@ -237,15 +248,32 @@ length-prefixed JSON with request/response ops (`hello`, `capture`, `cursor`, `s
 ## Performance posture
 
 - All git and tmux work runs in `spawn_blocking`; the reactor never blocks.
+- Every helper process on a polled path (tmux, `git worktree list`, `ps`, `lsof`) runs under a
+  deadline (`process::output_with_deadline`): 10 s for reads, 30 s for commands that change the
+  tmux server. A helper that outlives it is killed and reported as `Error::Timeout`, which callers
+  treat as "unknown" and never as "absent": the fleet keeps its last known lanes, windows and pane
+  evidence until a probe answers again.
+- The tmux socket lock covers socket bookkeeping, window creation and socket recovery only.
+  Ordinary commands run outside it, so one slow capture cannot stall every other tmux caller.
 - SQLite writes go through one owned connection on a dedicated thread.
 - The output streamer fast-polls only *visible* lanes, on an activity-driven backoff (the focused pane
   stays fast; idle/background panes back off to a cap) with a per-tick capture cap, and each tmux capture
-  is a single fork; at rest it does nothing.
+  is a single fork; with nothing visible it wakes every 3 s and captures nothing.
 - Hot reads are cached so rapid client polls don't re-scan: the `lane.list` overlay (lanes + agent
   sessions) behind a short TTL invalidated only on structural changes, plus per-worktree gix-status,
   per-repo `git worktree list`, and per-window pending-prompt caches. A transcript write touches no
   worktree, so it never triggers a status walk.
+- `lane.list` and `lane.get` never wait more than 750 ms on an overlay recompute. Past that they answer
+  from the last published overlay while the recompute finishes in the background (one at a time) and
+  publishes. That overlay is the last state every agent was seen in, so a hung tmux call delays news
+  instead of holding the request for its 10 s deadline. Callers that act on the fleet keep waiting.
+- The focused pane's capture and cursor come from one tmux process, and the streamer sleeps until the
+  next pane is due rather than waking every 30 ms. An open chat ticks every 150 ms while its pane is
+  producing output and once a second when quiet.
 - The TUI renders cached state, so first paint doesn't wait on the daemon.
+- Session naming, the one place the daemon runs a model, is admission-controlled (`session_naming.rs`): a single
+  inference at a time on a two-thread low-priority pool, deferred while the one-minute load exceeds the core count,
+  with per-session backoff so a failure is never retried on the next fleet refresh.
 
 ### Measured (release, macOS, 3 fixture repos × 8 commits)
 

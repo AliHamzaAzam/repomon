@@ -1,8 +1,15 @@
 //! Maintains the authoritative vt100 screen and scrollback for capture, cursor, size, and initial
 //! byte-stream replay.
 
-/// Scrollback depth, parity with tmux `configure()`'s `history-limit 50000`.
-pub const HISTORY_LIMIT: usize = 50_000;
+/// Scrollback depth. vt100 keeps every history row at the pane's full width, about 36 bytes per
+/// cell, so the 50,000 rows tmux keeps came to some 400 MB per agent at 220 columns. The deepest
+/// reader asks for 2,000 lines (the TUI's scrollback view and the spawn checks), so this keeps
+/// two and a half times that, about 40 MB at 220 columns.
+pub const HISTORY_LIMIT: usize = 5_000;
+
+/// The most scrollback any caller requests through `capture`.
+#[cfg(test)]
+const DEEPEST_CAPTURE: usize = 2_000;
 
 /// Stores the terminal screen with protocol-order geometry (columns before rows), adapting vt100’s
 /// opposite order internally.
@@ -80,15 +87,60 @@ impl Screen {
     pub fn replay(&self) -> Vec<u8> {
         self.parser.screen().state_formatted()
     }
+
+    /// Bytes that bring an emulator holding *stale* state to the current terminal state, for a
+    /// byte subscriber that fell behind and lost output.
+    ///
+    /// [`Screen::replay`] is only guaranteed on an empty emulator: it never switches screen
+    /// buffers and writes mouse modes only when they are on, so applied to an emulator that
+    /// missed a buffer switch or still holds a mouse mode it would paint the wrong buffer or
+    /// leave the mode set. The prefix below first puts the stale emulator into the state a fresh
+    /// one starts in, and names the buffer explicitly; the replay then converges as documented.
+    pub fn resync(&self) -> Vec<u8> {
+        let screen = self.parser.screen();
+        let mut out = Vec::new();
+        out.extend_from_slice(RESYNC_RESET);
+        out.extend_from_slice(if screen.alternate_screen() {
+            b"\x1b[?1049h"
+        } else {
+            b"\x1b[?1049l"
+        });
+        out.extend_from_slice(&screen.state_formatted());
+        out
+    }
 }
+
+/// Returns an emulator to its power-on modes without touching its contents or scrollback:
+/// soft reset (margins, origin and insert modes, character sets, attributes), autowrap on, and
+/// every mouse tracking mode and encoding off.
+const RESYNC_RESET: &[u8] =
+    b"\x1b[!p\x1b[?7h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn history_limit_matches_tmux_configure() {
-        assert_eq!(HISTORY_LIMIT, 50_000);
+    fn history_limit_covers_the_deepest_capture_with_room_to_spare() {
+        const { assert!(HISTORY_LIMIT >= 2 * DEEPEST_CAPTURE) };
+    }
+
+    /// The deepest capture still gets all it asks for, and what is kept stops at the limit.
+    #[test]
+    fn scrollback_is_capped_but_still_serves_the_deepest_capture() {
+        // As tall as the history: vt100 0.15.2 subtracts the scrollback offset from the row
+        // count when rendering, which overflows in a debug build once the offset passes the
+        // pane height. Release builds wrap and render correctly; this keeps the test about the
+        // limit rather than about that.
+        let rows = HISTORY_LIMIT as u16;
+        let mut s = Screen::new(40, rows);
+        for i in 0..2 * HISTORY_LIMIT + 1_000 {
+            s.process(format!("line {i}\r\n").as_bytes());
+        }
+        let deep = s.capture(Some(DEEPEST_CAPTURE as u32));
+        assert_eq!(deep.split('\n').count(), DEEPEST_CAPTURE + HISTORY_LIMIT);
+        let all = s.capture(Some(u32::MAX));
+        assert_eq!(all.split('\n').count(), 2 * HISTORY_LIMIT);
     }
 
     #[test]
@@ -206,5 +258,80 @@ mod tests {
             orig.cell(1, 2).unwrap().fgcolor(),
             "attributes converge"
         );
+    }
+
+    /// Everything a subscriber's emulator must agree on after a resync.
+    fn assert_converged(host: &Screen, stale: &vt100::Parser) {
+        let (orig, copy) = (host.parser.screen(), stale.screen());
+        assert_eq!(copy.contents(), orig.contents(), "text converges");
+        assert_eq!(
+            copy.cursor_position(),
+            orig.cursor_position(),
+            "cursor converges"
+        );
+        assert_eq!(
+            copy.alternate_screen(),
+            orig.alternate_screen(),
+            "screen buffer converges"
+        );
+        assert_eq!(copy.hide_cursor(), orig.hide_cursor(), "cursor visibility");
+        assert_eq!(
+            copy.mouse_protocol_mode(),
+            orig.mouse_protocol_mode(),
+            "mouse mode converges"
+        );
+        assert_eq!(
+            copy.mouse_protocol_encoding(),
+            orig.mouse_protocol_encoding(),
+            "mouse encoding converges"
+        );
+        assert_eq!(
+            copy.bracketed_paste(),
+            orig.bracketed_paste(),
+            "bracketed paste converges"
+        );
+        assert_eq!(
+            copy.application_cursor(),
+            orig.application_cursor(),
+            "cursor key mode converges"
+        );
+    }
+
+    #[test]
+    fn resync_converges_a_stale_emulator_that_missed_leaving_the_alternate_screen() {
+        // The subscriber last saw a full-screen TUI with mouse tracking on and the cursor hidden.
+        let mut stale = vt100::Parser::new(24, 80, 0);
+        stale.process(b"\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[?25l\x1b[?2004hold tui frame");
+        // The host has since left the TUI and printed at the shell; the subscriber lost all of it.
+        let mut host = Screen::new(80, 24);
+        host.process(b"$ cargo build\r\n\x1b[32mFinished\x1b[0m\r\n$ ");
+        assert!(stale.screen().alternate_screen());
+        assert!(!host.alternate_on());
+
+        stale.process(&host.resync());
+        assert_converged(&host, &stale);
+    }
+
+    #[test]
+    fn resync_converges_a_stale_emulator_that_missed_entering_the_alternate_screen() {
+        let mut stale = vt100::Parser::new(24, 80, 0);
+        stale.process(b"$ vim notes.txt\r\n");
+        let mut host = Screen::new(80, 24);
+        host.process(b"$ vim notes.txt\r\n\x1b[?1049h\x1b[?1000h\x1b[?25l\x1b[3;5H~ notes");
+        assert!(!stale.screen().alternate_screen());
+
+        stale.process(&host.resync());
+        assert_converged(&host, &stale);
+    }
+
+    #[test]
+    fn resync_matches_replay_on_a_fresh_emulator() {
+        // A resync must never be worse than the first frame: on an empty emulator both converge.
+        let mut host = Screen::new(80, 24);
+        host.process(b"\x1b[2;3H\x1b[1;32mgreen bold\x1b[0m\r\ntail\x1b[?2004h");
+        let mut via_resync = vt100::Parser::new(24, 80, 0);
+        via_resync.process(&host.resync());
+        assert_converged(&host, &via_resync);
+        assert!(host.resync().ends_with(&host.replay()));
     }
 }

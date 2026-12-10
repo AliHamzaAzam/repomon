@@ -128,24 +128,40 @@ pub fn launch_hint(detail: &str) -> Option<String> {
     None
 }
 
-/// Recognise a connect failure against a Windows named pipe that a *different* process already
-/// owns, and return the fix. Returns `None` for a unix socket endpoint, and for the ordinary
-/// "nothing is listening yet" shapes, which are not a user's problem to solve.
+/// Explain a connect failure against a Windows named pipe that exists but would not take us.
+/// Returns `None` for a unix socket endpoint, and for the ordinary "nothing is listening yet"
+/// shapes, which are not a user's problem to solve.
+///
+/// The two cases need opposite advice. Access denied means a *different* owner holds the name:
+/// another session, or a daemon left over from one. All instances busy means our own daemon is
+/// alive and has not come back to listen yet, which is what a saturated machine looks like;
+/// telling the user to end it would kill the healthy daemon their agents are running under.
 pub fn connect_hint(endpoint: &str, detail: &str) -> Option<String> {
     if !endpoint.to_lowercase().starts_with(r"\\.\pipe\") {
         return None;
     }
     let lowered = detail.to_lowercase();
-    let owned_elsewhere = lowered.contains("access is denied")
-        || lowered.contains("os error 5")
-        || lowered.contains("all pipe instances are busy")
-        || lowered.contains("os error 231");
-    if owned_elsewhere {
+    if lowered.contains("access is denied") || lowered.contains("os error 5") {
         return Some(format!(
             "{endpoint} is already owned by another session or a stale daemon. End repomond.exe on the Details tab of Task Manager, then start the daemon again."
         ));
     }
+    if lowered.contains("all pipe instances are busy") || lowered.contains("os error 231") {
+        return Some(format!(
+            "The daemon at {endpoint} is running but too busy to accept a connection right now, usually because the machine is under heavy load. Repomon keeps retrying and your agents keep running. Leave repomond.exe alone."
+        ));
+    }
     None
+}
+
+/// Whether a failed [`DaemonClient::connect`] shows a live daemon that could not take the
+/// connection, rather than no daemon at all.
+fn connect_error_is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(crate::transport::endpoint_is_busy)
+    })
 }
 
 /// Reads the requested trailing log lines within LOG_TAIL_MAX_BYTES, returning an empty string when
@@ -211,8 +227,31 @@ pub async fn ensure_daemon(
     socket_override: Option<PathBuf>,
 ) -> std::result::Result<DaemonClient, DaemonLaunchError> {
     let socket = socket_override.unwrap_or_else(|| config::socket_path(config));
-    if let Ok(client) = DaemonClient::connect(&socket).await {
-        return Ok(client);
+    let refused = match DaemonClient::connect(&socket).await {
+        Ok(client) => return Ok(client),
+        Err(error) => error,
+    };
+    if connect_error_is_busy(&refused) {
+        // A daemon owns the endpoint and is slow to accept. Starting another cannot help: it
+        // cannot bind the name, it exits, and the user is shown a launch failure for a daemon
+        // that is in fact running. Its startup work also lands on a machine that is already
+        // struggling. Wait for the one that is there.
+        append_daemon_log(&format!(
+            "daemon at {} is busy ({refused:#}); waiting for it instead of starting another",
+            socket.display()
+        ));
+        return connect_with_backoff(&socket, DEFAULT_DAEMON_CONNECT_TIMEOUT)
+            .await
+            .map_err(|_| DaemonLaunchError::NotReachable {
+                endpoint: endpoint_label(&socket),
+                // Not the generic "check the log or run repomond by hand": the daemon is up.
+                detail: format!(
+                    "the daemon at {} is running but has not accepted a connection for {}s: {refused:#}",
+                    endpoint_label(&socket),
+                    DEFAULT_DAEMON_CONNECT_TIMEOUT.as_secs()
+                ),
+                log_path: service::log_file(),
+            });
     }
     spawn_and_watch_boot(&socket, BOOT_WATCH_WINDOW).await?;
     // A first start may run SQLite migrations or require AV scan passes before binding the socket.
@@ -248,9 +287,13 @@ async fn watch_boot(
         // the authority on whether the daemon came up.
         if let Ok(Some(status)) = child.try_wait() {
             // A competing launch may have won the bind race while this child exited.
-            // The endpoint remains authoritative even when our own child lost.
-            if crate::transport::connect(&endpoint).await.is_ok() {
-                return Ok(());
+            // The endpoint remains authoritative even when our own child lost, and an endpoint
+            // that is busy is owned just as surely as one that answers: our child exited
+            // because a daemon is already there, which is not a launch failure.
+            match crate::transport::connect(&endpoint).await {
+                Ok(_) => return Ok(()),
+                Err(error) if crate::transport::endpoint_is_busy(&error) => return Ok(()),
+                Err(_) => {}
             }
             let log_path = service::log_file();
             let code = exit_code_label(&status);
@@ -286,12 +329,9 @@ pub fn spawn_daemon(socket: &Path) -> std::result::Result<Child, DaemonLaunchErr
     if program.is_absolute() && !program.exists() {
         return Err(DaemonLaunchError::DaemonMissing { path: program });
     }
-    let _ = std::fs::create_dir_all(service::log_dir());
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(service::log_file())
-        .ok();
+    // Owner only: the log carries the daemon's own account of the fleet.
+    let _ = crate::private_fs::create_dir_all(&service::log_dir());
+    let log = crate::private_fs::open_append(&service::log_file()).ok();
 
     let mut cmd = Command::new(&program);
     cmd.arg("--socket").arg(socket).stdin(Stdio::null());
@@ -330,12 +370,12 @@ pub fn spawn_daemon(socket: &Path) -> std::result::Result<Child, DaemonLaunchErr
 }
 
 fn append_daemon_log(msg: &str) {
-    let _ = std::fs::create_dir_all(service::log_dir());
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(service::log_file())
-    {
+    // This crate's own tests exercise the launch retries; they must not write to the real log.
+    if cfg!(test) {
+        return;
+    }
+    let _ = crate::private_fs::create_dir_all(&service::log_dir());
+    if let Ok(mut f) = crate::private_fs::open_append(&service::log_file()) {
         use std::io::Write;
         let ts = chrono::Utc::now().to_rfc3339();
         let _ = writeln!(f, "[{ts}] [launch] {msg}");
@@ -525,14 +565,52 @@ mod diagnostics_tests {
 
     #[test]
     fn a_pipe_owned_elsewhere_points_at_the_stale_daemon() {
+        let hint = connect_hint(PIPE, "Access is denied. (os error 5)")
+            .expect("expected a stale-pipe hint");
+        assert!(hint.contains(PIPE));
+        assert!(hint.contains("End repomond.exe"));
+        assert!(hint.contains("Task Manager"));
+    }
+
+    #[test]
+    fn a_busy_pipe_is_a_live_daemon_and_must_not_be_ended() {
         for detail in [
-            "Access is denied. (os error 5)",
             "All pipe instances are busy. (os error 231)",
+            "could not connect to daemon at x after 25.0s (140 attempts): os error 231",
         ] {
-            let hint = connect_hint(PIPE, detail).expect("expected a stale-pipe hint");
+            let hint = connect_hint(PIPE, detail).expect("expected a busy-daemon hint");
             assert!(hint.contains(PIPE));
-            assert!(hint.contains("repomond.exe"));
+            assert!(hint.contains("running"), "{hint}");
+            assert!(hint.contains("keeps retrying"), "{hint}");
+            // Busy proves the daemon is alive. Never send the user to kill it.
+            assert!(!hint.contains("Task Manager"), "{hint}");
+            assert!(!hint.contains("End repomond.exe"), "{hint}");
         }
+    }
+
+    #[test]
+    fn only_a_busy_endpoint_stops_a_second_daemon_being_launched() {
+        use anyhow::Context as _;
+        let wrap = |error: std::io::Error| {
+            Err::<(), _>(error)
+                .context("connecting to daemon at somewhere")
+                .unwrap_err()
+        };
+        #[cfg(windows)]
+        let busy = std::io::Error::from_raw_os_error(crate::transport::WINDOWS_ERROR_PIPE_BUSY);
+        #[cfg(not(windows))]
+        let busy = std::io::Error::from(std::io::ErrorKind::WouldBlock);
+        assert!(super::connect_error_is_busy(&wrap(busy)));
+        // Nothing listening: launching a daemon is the right answer.
+        for absent in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            assert!(!super::connect_error_is_busy(&wrap(absent.into())));
+        }
+        assert!(!super::connect_error_is_busy(&anyhow::anyhow!(
+            "request timed out"
+        )));
     }
 
     #[test]

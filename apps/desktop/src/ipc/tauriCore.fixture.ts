@@ -747,6 +747,7 @@ const DAEMON_CALL_FIXTURES: Record<string, (params: unknown) => unknown> = {
   "system.doctor": () => DOCTOR,
   "repomind.status": () => null,
   "message.list": () => ({ messages: [], next_before: null }),
+  "pending_approval.list": () => ({ approvals: [] }),
 };
 
 const CONNECTED_STATUS = {

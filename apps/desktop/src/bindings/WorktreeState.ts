@@ -14,4 +14,9 @@ last_change_at: string | null,
  * Marks non-default attached branches already contained in the default branch, computed live
  * and omitted when false.
  */
-merged?: boolean, };
+merged?: boolean, 
+/**
+ * Set when this state is the last one read rather than a current one: the worktree's drive
+ * has not answered, or its repo's `git worktree list` failed. Omitted when false.
+ */
+last_known?: boolean, };

@@ -96,6 +96,8 @@ function stubs(repos: Repo[], lanes: Lane[], sortMode = "default") {
     runningOnly: () => false,
     setRunningOnly: vi.fn(),
     loading: () => false,
+    synced: () => true,
+    loadFailures: () => 0,
     counts: () => ({ urgent: 0, running: 0, idle: 0 }),
     focusedUsage: () => null,
     sortMode: () => sortMode,
@@ -150,6 +152,26 @@ describe("fleet sidebar hiding", () => {
     expect(screen.queryByTitle("Show beta again")).not.toBeInTheDocument();
   });
 
+  it("says it is connecting, not that there are no repositories, before the first snapshot", () => {
+    const { fleet, actions } = stubs([], []);
+    Object.assign(fleet, { synced: () => false });
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getByText("Connecting to the daemon…")).toBeInTheDocument();
+    expect(screen.queryByText("No repositories yet")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Add repository/ })).not.toBeInTheDocument();
+  });
+
+  it("names an unreachable daemon once loads keep failing, still without the empty state", () => {
+    const { fleet, actions } = stubs([], []);
+    Object.assign(fleet, { synced: () => false, loadFailures: () => 2 });
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getByText("Can't reach the daemon yet")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show log" })).toBeInTheDocument();
+    expect(screen.queryByText("No repositories yet")).not.toBeInTheDocument();
+  });
+
   it("does not claim there are no repositories when they are merely hidden", () => {
     const beta = repo(2, "beta", true);
     const { fleet, actions } = stubs([beta], [lane(20, beta)]);
@@ -186,16 +208,35 @@ describe("fleet sidebar hiding", () => {
     expect(screen.getByTitle(/2 ahead, 1 behind upstream/)).toBeInTheDocument();
   });
 
+  it("marks a lane the daemon's latest update left out, and only that lane", () => {
+    const alpha = repo(1, "alpha");
+    const confirmed = { ...lane(10, alpha), agent_sessions: [session({ custom_label: "Confirmed", tmux_window: "lane-10" })] };
+    // What the fleet store holds for a lane, or one of a lane's agents, during its grace period.
+    const heldLane = { ...lane(11, alpha), unconfirmed: true, agent_sessions: [{ ...session({ custom_label: "Held lane", tmux_window: "lane-11" }), unconfirmed: true }] } as unknown as Lane;
+    const heldAgent = { ...lane(12, alpha), agent_sessions: [{ ...session({ custom_label: "Held agent", tmux_window: "lane-12" }), unconfirmed: true }] } as unknown as Lane;
+    const { fleet, actions } = stubs([alpha], [confirmed, heldLane, heldAgent]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    const row = (label: string) => screen.getByText(label).closest(".fleet-row") as HTMLElement;
+    expect(row("Confirmed").hasAttribute("data-stale")).toBe(false);
+    expect(row("Confirmed").getAttribute("title")).toBeNull();
+    for (const label of ["Held lane", "Held agent"]) {
+      expect(row(label).getAttribute("data-stale")).toBe("true");
+      expect(row(label).getAttribute("title")).toMatch(/Waiting for the daemon to confirm/);
+    }
+  });
+
   it("splits the lane row into a name-plus-pill line and a branch-plus-counts line", () => {
     // The row grammar is two lines: line 1 carries the name and the status pill, line 2 carries
     // the branch and the counts. A crowded single line was exactly the bug ("Upw... | ma... | 5 |
     // SUBAGENT RUNNING | 69") - the name and branch must never share a line with the pill again.
+    // A named session, so the name and the branch differ and the second line is the branch.
     const alpha = repo(1, "alpha");
-    const testLane = lane(10, alpha, [session({ worktree_id: 10 })]);
+    const testLane = lane(10, alpha, [session({ worktree_id: 10, custom_label: "Checkout flow" })]);
     const { fleet, actions } = stubs([alpha], [testLane]);
     render(() => <FleetSidebar fleet={fleet} actions={actions} />);
 
-    const name = screen.getByText("main", { selector: "span.truncate" });
+    const name = screen.getByText("Checkout flow", { selector: "span.truncate" });
     const pill = screen.getByText("running");
     const branch = screen.getByText("main", { selector: "span.truncate-tail" });
 
@@ -210,6 +251,41 @@ describe("fleet sidebar hiding", () => {
     const branchClasses = branch.className.split(/\s+/);
     expect(branchClasses).toContain("truncate-tail");
     expect(branchClasses).not.toContain("truncate");
+  });
+
+  it("does not repeat the name on the second line when the name is the branch", () => {
+    // "main" over "main" told the operator nothing. The line says who is in the lane instead,
+    // and the branch stays one hover away.
+    const alpha = repo(1, "alpha");
+    const testLane = lane(10, alpha, [session({ worktree_id: 10 })]);
+    const { fleet, actions } = stubs([alpha], [testLane]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getAllByText("main")).toHaveLength(1);
+    const second = screen.getByTitle("main");
+    expect(second.textContent).toMatch(/^claude-code( · .+)?$/);
+  });
+
+  it("opens the lane menu from the keyboard", () => {
+    const alpha = repo(1, "alpha");
+    const { fleet, actions } = stubs([alpha], [lane(10, alpha, [session({ worktree_id: 10 })])]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    const row = screen.getByText("main", { selector: "span.truncate" }).closest("button")!;
+    fireEvent.keyDown(row, { key: "F10", shiftKey: true });
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+  });
+
+  it("drops groups with no match under a chip filter and offers a way out", () => {
+    const alpha = repo(1, "alpha");
+    const { fleet, actions } = stubs([alpha], []);
+    const setUrgentOnly = vi.fn();
+    Object.assign(fleet, { urgentOnly: () => true, setUrgentOnly });
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.queryByRole("region", { name: "alpha" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    expect(setUrgentOnly).toHaveBeenCalledWith(false);
   });
 
   it("shows the status pill in one short word, and only for a lane with agents", () => {
@@ -253,6 +329,34 @@ describe("fleet sidebar hiding", () => {
     expect(screen.getByText("merged")).toBeInTheDocument();
     // The default branch is never marked: it is not merged into itself.
     expect(screen.getByTitle(/already in the default branch/)).toBeInTheDocument();
+  });
+
+  it("marks a lane shown from last-known state, and only that lane", () => {
+    const alpha = repo(1, "alpha");
+    const hung = lane(10, alpha, [session({ worktree_id: 10 })]);
+    hung.worktree = { ...hung.worktree, is_main: false, name: "feat-x", branch: "feat/x" };
+    hung.state = { ...hung.state, last_known: true };
+    const fine = lane(11, alpha, [session({ worktree_id: 11 })]);
+    const { fleet, actions } = stubs([alpha], [hung, fine]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    const marks = screen.getAllByText("last known");
+    expect(marks).toHaveLength(1);
+    expect(marks[0]).toHaveAttribute("title", "This folder is not answering. Showing what was last known.");
+  });
+
+  it("marks a minimized lane shown from last-known state", () => {
+    const alpha = repo(1, "alpha");
+    const hung = lane(10, alpha);
+    hung.worktree = { ...hung.worktree, is_main: false, name: "feat-x", branch: "feat/x" };
+    hung.state = { ...hung.state, last_known: true };
+    localStorage.setItem("repomon:collapsed-lanes", JSON.stringify([10]));
+    const { fleet, actions } = stubs([alpha], [hung]);
+    render(() => <FleetSidebar fleet={fleet} actions={actions} />);
+
+    expect(screen.getByLabelText("Expand lane feat-x")).toBeInTheDocument();
+    expect(screen.getByText("last known")).toHaveAttribute("title", "This folder is not answering. Showing what was last known.");
+    localStorage.removeItem("repomon:collapsed-lanes");
   });
 
   it("offers Remove worktree from a lane row, and only for a worktree lane", () => {

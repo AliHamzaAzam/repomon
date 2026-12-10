@@ -18,7 +18,7 @@ default globally and per lane; mail delivery operates independently.
 
 Supervision has three moving parts:
 
-- **Classification** (`repomon-core`): every pending dialog is classified into one of nine semantic
+- **Classification** (`repomon-core`): every pending dialog is classified into one of ten semantic
   categories and evaluated against a policy to produce a decision: auto-approve, auto-deny, or hold.
 - **The daemon watch loop** (`repomon-daemon`): a 2-second tick answers classified dialogs, and
   nudges/escalates stalled ones, all through one verified-send module that re-checks pane state
@@ -32,10 +32,14 @@ supervision does is silent.
 ## The dialog taxonomy
 
 `classify_dialog` (`crates/repomon-core/src/agent/supervision.rs`) reads a pending dialog's title, question, body, and
-context and matches it, in a fixed priority order, into one of nine `DialogClass` values. Classification also determines
-whether the action is **repo-scoped**: provably confined to the lane's worktree/repo root, with no `..` traversal, no
-`~`-prefixed path, and (for commands) every segment of a compound command matching an allowlisted binary whose path
-arguments stay in scope.
+context and matches it, in a fixed priority order, into one of ten `DialogClass` values. Classification also determines
+whether the action is **repo-scoped**: provably confined to the lane's worktree, with no `..` traversal, no
+`~`-prefixed path, no `.git` component, no symlink leading out of the worktree, and (for commands) every segment of a
+compound command matching an allowlisted binary whose path arguments stay in scope.
+
+The pane text a dialog is read from is partly written by the agent (file contents, tool output, web pages it
+fetched), so the classifier treats it as hostile and fails closed: whatever it cannot read unambiguously is not
+repo-scoped and therefore holds.
 
 Priority order (a dialog is classified as the first class whose markers match; later classes never re-match text already
 claimed by an earlier one):
@@ -44,23 +48,48 @@ claimed by an earlier one):
 |---|---|
 | 1 | `credential_access`: `token`, `api key`/`api_key`, `secret`, `.env`, `~/.aws`, `credential`, `keychain`, `password`, `ssh key`, `id_rsa`, `.pem`. |
 | 2 | `push_remote`: `git push`, `gh pr`, `gh release`, `git remote`, or `git fetch`/`git pull` when a URL is present. |
-| 3 | `install`: `npm install`/`npm i`, `pnpm add`, `bun add`, `cargo install`, `brew install`, `pip install`, `apt install`/`apt-get install`, `gem install`. |
+| 3 | `install`: `npm install`/`npm i`, `pnpm add`, `bun add`, `cargo install`, `brew install`, `pip install`, `apt install`/`apt-get install`, `gem install`, and as whole words `npm add`/`ci`/`exec`, `npx`, `pnpm i`/`install`/`dlx`/`exec`, `yarn add`/`install`/`dlx`, `bun x`/`i`/`install`, `bunx`, `go install`/`get`, `go run <module>@<version>`, `cargo add`/`binstall`, `pip3 install`, `pipx`, `uv add`/`pip`/`tool`, `uvx`. |
 | 4 | `device_access`: `osascript`, `camera`, `microphone`, `screen recording`, `screencapture`, `system_profiler`, `defaults write`. |
 | 5 | `network_access`: `curl`, `wget`, `nc`, `ssh`, `http://`/`https://`. |
 | 6 | `deletion`: `rm`, `unlink`, `git clean`, or a title/question containing "delete file". |
 | 7 | `file_write`: a title/question containing "edit file", "create file", "apply patch", "multiedit", "write", "make this edit", or "do you want to create". |
-| 8 | `command_exec`: a "Bash command" title, or text containing "run command", "run tool", "requesting permission", or "wants to run". |
+| 8 | `command_exec` or `repo_code_exec`: a "Bash command" title, or text containing "run command", "run tool", "requesting permission", or "wants to run". A scoped command whose segments include a tool that runs repository code is `repo_code_exec`; every other command is `command_exec`. |
 | 9 | `unknown`: anything that matches none of the above. |
 
 Scoping rules per class:
 
-- **`command_exec`** is scoped only if the command splits (on `&&`, `||`, `;`, `|`) into segments that
-  are each an allowlisted binary (`cargo`, `bun`, `npm`, `pnpm`, `yarn`, `go`, `make`, `pytest`, `rg`,
-  `grep`, `ls`, `cat`, `tsc`, `vitest`, `eslint`, `python[3] -m pytest`, `sed -n`, or `git
-  status`/`diff`/`log`/`add`/`commit`/`show`) whose path-like arguments all resolve inside the worktree
-  or repo root.
-- **`file_write`** and **`deletion`** are scoped if the extracted target path(s) resolve inside the
-  worktree or repo root.
+- **Reading the command.** The command is taken only from where the agent's dialog itself draws it: the
+  body of a box titled `Bash ...`; for a boxless Claude dialog, the lines after a `Bash command` header
+  that is the first line under the dialog's rule; for Antigravity, the single line between the last
+  `Requesting permission for:` and the question; or a `Do you want to run <command>?` question. The body
+  must hold exactly one command line, optionally followed by one line of plain-word description. A
+  second command line, a command long enough to wrap or to be cut short with an ellipsis, or a
+  "description" that starts with a program that would run its argument (`sh`, `python3`, `make`,
+  `eval`, ...) or carries flags, paths or `=`: none of these is scoped. Arbitrary context lines (the
+  agent's own prose, tool output) never stand in for the command.
+- **`command_exec`** is scoped only if the command is plain shell and splits (on `&&`, `||`, `;`, `|`)
+  into segments that are each one of the read-only tools: `ls`, `cat`, `grep`, `rg` (not `--pre`),
+  `sed -n '<N>[,<M>]p'`, or `git status`/`diff`/`log`/`show` (not `--output`, `--ext-diff`,
+  `--textconv`), with every path-like argument in scope (including a value glued to a flag, as in
+  `-f/etc/shadow` or `--file=../x`). Plain shell means nothing the shell would expand or redirect: no
+  `$`, backticks, `<`/`>`, parentheses, braces, globs (`*`, `?`, `[`), `~`, backslashes, `!`, `#`, a
+  background `&`, or a newline outside single quotes (inside double quotes `$`, backticks and
+  backslashes are refused too). A binary named by path (`./cargo`, `bin/ls`) is never allowlisted.
+- **`repo_code_exec`** is scoped by the same rules when at least one segment is a tool that runs code the
+  repository defines: `cargo`, `bun`, `npm`, `pnpm`, `yarn`, `go`, `make`, `pytest`, `python[3] -m
+  pytest`, `tsc`, `vitest`, `eslint`, `git add`, `git commit` (build scripts, package scripts,
+  Makefiles, test fixtures, config files and git hooks are all code). Auto-approving this class is
+  unattended code execution in the lane, so it holds by default.
+- **`file_write`** is scoped only if its target path is read unambiguously and resolves inside the
+  worktree. When the question names the file (`make this edit to X?`, `create X?`), the target is the
+  first single-token line in the dialog whose file name is `X`; otherwise only the first body line under
+  a file tool's own title (`Edit file`, `Create file`, `Write`, ...) counts. An MCP tool call is never
+  scoped, whatever its name: its real target sits in arguments the dialog does not show.
+- **`deletion`** is scoped only for a single plain `rm`/`unlink` whose every target is in scope.
+- **Scope** is the lane's worktree only. A worktree lane's main checkout is outside it, because its
+  `.git` directory is shared by every lane; any path with a `.git` component (in any letter case) is
+  outside scope everywhere. Paths that exist are resolved through symlinks before the check, and a
+  dangling symlink is refused.
 - **`network_access`** is scoped only if every URL's host is `localhost`, `127.0.0.1`,
   `registry.npmjs.org`, `crates.io`, `static.crates.io`, `pypi.org`, `files.pythonhosted.org`, or
   `https://github.com` (`nc`/`ssh` evidence is never scoped).
@@ -75,6 +104,7 @@ set its own class override:
 | Class | Default action |
 |---|---|
 | `command_exec` | Auto-approve, **repo-scoped only** |
+| `repo_code_exec` | Hold |
 | `file_write` | Auto-approve, **repo-scoped only** |
 | `network_access` | Hold |
 | `credential_access` | Hold |
@@ -118,7 +148,8 @@ table), not in `config.toml`.
 The two GUI paths:
 
 - **Global defaults**: Settings > Policies > Supervision sub-tab
-  (`apps/desktop/src/components/PolicySettings.tsx`). The master switch, the same nine-row class grid,
+  (`apps/desktop/src/components/PolicySettings.tsx`). The master switch, the class grid (including
+  `repo_code_exec`, labeled "Project tools"),
   default nudge text, default stall minutes, and default nudge retries. Writes go through `config.set {
   supervision: <full object> }` (read-modify-write on the whole nested struct). A footnote points at the
   per-lane panel for overrides.
@@ -193,8 +224,10 @@ Supervision is built to fail toward asking you, never toward acting past what it
 
 - **Pre-send re-verification.** All supervision pane interaction goes through one module,
   `inject::verified_send` (`crates/repomon-daemon/src/inject.rs`). It re-captures the pane immediately
-  before sending and compares it against the expectation the decision was made against: either the exact
-  dialog summary that was classified, or (for mail/nudge/stall, which expect an idle pane) that no dialog
+  before sending and compares it against the expectation the decision was made against: either the whole
+  dialog that was classified (title, question, body, options, context and cursor, so a different command
+  under the same "Bash command: Do you want to proceed?" summary is a different dialog), or (for
+  mail/nudge/stall, which expect an idle pane) that no dialog
   and no usage-limit menu is currently on screen. Any mismatch, whether the dialog changed, a dialog
   appeared where none was expected, the usage-limit menu is up, the capture timed out, or the capture
   failed, skips the send instead of typing blind.
@@ -210,18 +243,21 @@ Supervision is built to fail toward asking you, never toward acting past what it
   regardless of its `DialogClass` or the configured policy.
 - **Never selects a standing-permission option.** `approve_option`/`deny_option` blacklist any option
   whose text contains "always allow", "always", "for this session", "don't ask again", "persist",
-  "remember this choice", "in settings", "settings.json", or "in this conversation": supervision can only
+  "remember this choice", "in settings", "settings.json", "in this conversation", "during this session",
+  or "allow all": supervision can only
   ever pick a single-shot approve/deny, never a "remember this" grant. If the surviving candidates are
   still ambiguous (e.g. two equally plain "Yes, deploy to X" rows, or two identical "Yes" rows), no
   option is selected and the dialog holds instead of guessing.
 - **Ambiguity resolves to hold, not to a guess.** Both class-level ambiguity (an
   `auto_approve`/`auto_deny` policy that can't find an unambiguous single-shot option) and scope
-  ambiguity (an `auto_approve`-mapped `command_exec`/`file_write`/`deletion` that isn't provably
+  ambiguity (an `auto_approve`-mapped `command_exec`/`repo_code_exec`/`file_write`/`deletion` that isn't provably
   repo-scoped) fall back to `Hold`.
 - **Supervision-off equals today's behavior, with one documented deviation.** With supervision disabled
   (globally or per-lane), the legacy learned-rule auto-approve path
   (`notify_watch.rs::legacy_rule_auto_approve`, routine Bash commands matching a confirmed per-repo
-  `ApprovalRule`) still runs exactly as it did before this feature, and it now shares the same
+  `ApprovalRule`) still runs as it did before this feature, except that it only ever answers a single
+  plain command read unambiguously off a Bash dialog (no `&&`/`;`/`|` chain, no shell syntax, no second
+  command line), and it now shares the same
   `verified_send` path supervision uses. That's the one behavior change: previously this path sent a raw
   `Enter` unconditionally once a matching rule was found; it now re-captures the pane first, and if the
   dialog has since vanished (already answered, changed, or the agent moved on), it **skips instead of
@@ -232,8 +268,10 @@ Supervision is built to fail toward asking you, never toward acting past what it
 ## Learned approval rules under supervision
 
 The pre-existing per-repo "learned rule" mechanism (a confirmed `(repo, command_pattern)` pair) still applies once a
-lane is supervised, but narrowly: it can only lift a `Hold` to `AutoApprove`, and only for `command_exec` dialogs that
-are already repo-scoped and did not already trip the always-escalate veto. It never touches `file_write`, `deletion`, or
+lane is supervised, but narrowly: it can only lift a `Hold` to `AutoApprove`, and only for `command_exec` or
+`repo_code_exec` dialogs that are already repo-scoped and did not already trip the always-escalate veto. A learned
+`cargo test` rule therefore keeps auto-approving `cargo test` in that repository even though `repo_code_exec` holds by
+default. It never touches `file_write`, `deletion`, or
 any other class, and it never overrides an explicit `auto_deny` mapping.
 
 ## The supervision_log audit trail
@@ -316,9 +354,11 @@ itself (or anyone else) through this surface.
 1. Settings > Policies > Supervision → **Enable supervision**.
 2. Open a lane's own Supervision panel and toggle **Supervise this lane**. Leave `command_exec` and
    `file_write` on their default `Auto-approve`.
-3. Ask the agent to run something in-worktree, e.g. `cargo test -p repomon-core`. The dialog is answered
-   without you touching it, and a `sent` row (`trigger: "dialog"`, `decision: "approve"`, `dialog_class:
-   "command_exec"`, `repo_scoped: true`) appears in the panel's activity log within the 2-second tick.
+3. Ask the agent to run a read-only in-worktree command, e.g. `git status` or `ls -la src`. The dialog is
+   answered without you touching it, and a `sent` row (`trigger: "dialog"`, `decision: "approve"`,
+   `dialog_class: "command_exec"`, `repo_scoped: true`) appears in the panel's activity log within the
+   2-second tick. (Build and test tools such as `cargo test` classify as `repo_code_exec` and hold by
+   default unless you switch `repo_code_exec` to `Auto-approve` or approve a learned rule.)
 4. Ask it to run something outside the worktree (e.g. `cd /etc && cat passwd`) or something
    force-flavored (`git push --force`). Both hold: the first because it is not repo-scoped, the second
    because it trips the always-escalate veto regardless of policy, and you still see the normal

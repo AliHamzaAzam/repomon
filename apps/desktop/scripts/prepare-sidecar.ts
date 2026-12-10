@@ -16,7 +16,30 @@ import { gunzipSync } from "node:zlib";
 
 const desktopRoot = resolve(import.meta.dir, "..");
 const repoRoot = resolve(desktopRoot, "../..");
+// The tmux build cache stays in the repo's own target/ whatever cargo uses: it holds no cargo
+// output, and a shared cargo target dir is shared between worktrees that may pin other tmux builds.
 const cacheDir = resolve(repoRoot, "target", "sidecar-cache");
+
+/** Where cargo writes build output. `CARGO_TARGET_DIR` and `build.target-dir` in any cargo
+ * config (scripts/setup-shared-cargo-target.sh sets the latter) both move it out of
+ * `<repo>/target`, so ask cargo rather than assume. */
+function cargoTargetDir(): string {
+  try {
+    const metadata = Bun.spawnSync(["cargo", "metadata", "--format-version", "1", "--no-deps"], {
+      cwd: repoRoot,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (metadata.exitCode === 0) {
+      const dir = JSON.parse(metadata.stdout.toString()).target_directory;
+      if (typeof dir === "string" && dir) return dir;
+    }
+  } catch {
+    // cargo missing or unreadable output: fall through to what the environment says.
+  }
+  const fromEnv = process.env.CARGO_TARGET_DIR;
+  return fromEnv ? resolve(repoRoot, fromEnv) : resolve(repoRoot, "target");
+}
 
 const isStrict = Boolean(
   process.env.CI ||
@@ -48,10 +71,10 @@ const PINNED = {
     minSizeBytes: 500_000,
   },
   tmuxSource: {
-    url: "https://github.com/tmux/tmux/releases/download/3.4/tmux-3.4.tar.gz",
-    sha256: "551ab8dea0bf505c0ad6b7bb35ef567cdde0ccb84357df142c254f35a23e19aa",
-    version: "3.4",
-    dirName: "tmux-3.4",
+    url: "https://github.com/tmux/tmux/releases/download/3.8/tmux-3.8.tar.gz",
+    sha256: "e79c699c7e949dccd0a4a125e17b8d1261e311b16979dbc8eb34542f3966d82e",
+    version: "3.8",
+    dirName: "tmux-3.8",
     minSizeBytes: 500_000,
   },
 };
@@ -86,11 +109,12 @@ const build = Bun.spawnSync(
 );
 if (build.exitCode !== 0) throw new Error("desktop sidecar release build failed");
 
+const cargoTarget = cargoTargetDir();
+
 function copySidecar(name: string) {
   const executable = `${name}${windows ? ".exe" : ""}`;
   const source = resolve(
-    repoRoot,
-    "target",
+    cargoTarget,
     targetArgs.length ? target : "",
     "release",
     executable
@@ -200,7 +224,7 @@ function verifyMacOsDylibs(binaryPath: string) {
 async function acquireTmuxForLinux(destination: string): Promise<void> {
   const isArm64 = target.startsWith("aarch64");
   const pin = isArm64 ? PINNED.linuxArm64StaticTmux : PINNED.linuxX64StaticTmux;
-  const cachedBinary = resolve(cacheDir, `tmux-${target}`);
+  const cachedBinary = resolve(cacheDir, `tmux-${pin.version}-${target}`);
 
   if (!existsSync(cachedBinary) || statSync(cachedBinary).size < 500_000) {
     const gzPath = resolve(
@@ -244,7 +268,8 @@ async function acquireTmuxForLinux(destination: string): Promise<void> {
 }
 
 async function acquireTmuxForMacOs(destination: string): Promise<void> {
-  const cachedBinary = resolve(cacheDir, `tmux-${target}`);
+  // The version is part of the name so a binary built from an older pin is never reused.
+  const cachedBinary = resolve(cacheDir, `tmux-${PINNED.tmuxSource.version}-${target}`);
   let isCacheValid = false;
 
   if (existsSync(cachedBinary) && statSync(cachedBinary).size >= 500_000) {
@@ -339,6 +364,10 @@ async function acquireTmuxForMacOs(destination: string): Promise<void> {
       [
         "./configure",
         "--disable-utf8proc",
+        // tmux 3.8 refuses to configure on macOS without an explicit choice. The bundle links
+        // only system libraries and its own static libevent, so it stays on the system
+        // allocator, as every earlier bundled build did.
+        "--disable-jemalloc",
         `--prefix=${resolve(buildRoot, "dist")}`,
         ...archFlags,
       ],
@@ -347,6 +376,9 @@ async function acquireTmuxForMacOs(destination: string): Promise<void> {
         env: {
           ...process.env,
           PKG_CONFIG_PATH: resolve(depsInstallDir, "lib", "pkgconfig"),
+          // Replace the default search path too, so a Homebrew library on the build machine
+          // (jemalloc, utf8proc, ncurses) can never be linked into a binary meant to be portable.
+          PKG_CONFIG_LIBDIR: resolve(depsInstallDir, "lib", "pkgconfig"),
         },
         stdout: "pipe",
         stderr: "pipe",

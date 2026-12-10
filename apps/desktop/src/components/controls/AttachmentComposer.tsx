@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, on, onMount } from "solid-js";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { IconArrowUp, IconChevronDown, IconPlus } from "../icons";
@@ -8,6 +8,7 @@ import ModelPanel from "./ModelPanel";
 import SlashPalette from "./SlashPalette";
 import { bareAlias } from "../agentCommands";
 import type { CatalogCommand, CommandCatalog } from "../../bindings";
+import { clearComposerDraft, readComposerDraft, writeComposerDraft } from "../../stores/composerDrafts";
 
 export type { ChatAttachment } from "./AttachmentChip";
 // Claude TUI style: attaching an image drops a friendly [Image #N] marker into the draft at the
@@ -81,9 +82,14 @@ export default function AttachmentComposer(props: {
   // real store that simply has nothing in it yet.
   historyUnavailable: boolean;
   historyError: string | null;
+  // Where this composer's unsent text and attachments are kept (see stores/composerDrafts.ts), so
+  // a pane that is remounted comes back with what the operator had typed. Omitted, the draft
+  // lives and dies with this component, as it did before.
+  draftKey?: string;
 }) {
-  const [text, setText] = createSignal("");
-  const [files, setFiles] = createSignal<ChatAttachment[]>([]);
+  const saved = props.draftKey ? readComposerDraft(props.draftKey) : undefined;
+  const [text, setText] = createSignal(saved?.text ?? "");
+  const [files, setFiles] = createSignal<ChatAttachment[]>(saved?.files ?? []);
   const [staging, setStaging] = createSignal(false);
   const [error, setError] = createSignal<string>();
   const [dragging, setDragging] = createSignal(false);
@@ -91,6 +97,23 @@ export default function AttachmentComposer(props: {
   // starting from an empty composer so an in-progress draft can never be clobbered by an arrow
   // press.
   const [historyIndex, setHistoryIndex] = createSignal<number | null>(null);
+  // The same composer pointed at another pane shows that pane's draft, not this one's.
+  createEffect(on(() => props.draftKey, (key, previous) => {
+    if (previous === undefined || key === previous) return;
+    const draft = key ? readComposerDraft(key) : undefined;
+    setHistoryIndex(null);
+    setText(draft?.text ?? "");
+    setFiles(draft?.files ?? []);
+  }, { defer: true }));
+  // Keep the stored draft current. A recalled history entry is not a draft until it is edited
+  // (editing leaves history mode), so browsing history never overwrites or creates one.
+  createEffect(() => {
+    const key = props.draftKey;
+    if (!key) return;
+    const draft = { text: text(), files: files() };
+    if (historyIndex() !== null) clearComposerDraft(key);
+    else writeComposerDraft(key, draft);
+  });
   const [modelOpen, setModelOpen] = createSignal(false);
   const [paletteDismissed, setPaletteDismissed] = createSignal(false);
   const [highlightedIndex, setHighlightedIndex] = createSignal(0);
@@ -201,6 +224,7 @@ export default function AttachmentComposer(props: {
     const draft = text();
     if (await props.onSend(attachmentPrompt(draft, files()))) {
       setText(""); setFiles([]); setError(undefined); setHistoryIndex(null);
+      if (props.draftKey) clearComposerDraft(props.draftKey);
     }
   }
   function runPaletteCommand(command: CatalogCommand) {

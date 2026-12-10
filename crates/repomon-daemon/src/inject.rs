@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use repomon_core::agent::backend::{CaptureOpts, Cursor, SessionBackend};
 use repomon_core::agent::detect_usage_limit;
-use repomon_core::agent::prompt::detect_dialog;
+use repomon_core::agent::prompt::{PendingDialog, detect_dialog};
 use repomon_core::agent::text::strip_ansi;
 use repomon_core::model::{LaneId, SupervisionEntry};
 
@@ -18,18 +18,49 @@ pub const LATCH_COOLDOWN: Duration = Duration::from_secs(90);
 /// Hard ceiling on pane capture time before abandoning injection.
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A line submission gets one initial Enter plus two verified retries. Codex needs a short
-/// repaint window after each Enter before its live composer can be inspected reliably.
-const SUBMIT_VERIFY_ATTEMPTS: usize = 3;
+/// When the composer is looked at after a line is submitted, each wait counted from the look
+/// before it. The first is the fast path, unchanged: an agent that is keeping up clears its
+/// composer within it (Codex needs that short repaint window before its live composer can be
+/// inspected reliably). The rest are for a machine that is not keeping up: about six and a half
+/// seconds in all, because an agent that takes a second to repaint has still received the line.
 #[cfg(not(test))]
-const SUBMIT_VERIFY_SETTLE: Duration = Duration::from_millis(180);
+const SUBMIT_VERIFY_WAITS_MS: [u64; 10] = [180, 180, 360, 540, 720, 900, 900, 900, 900, 900];
 #[cfg(test)]
-const SUBMIT_VERIFY_SETTLE: Duration = Duration::ZERO;
+const SUBMIT_VERIFY_WAITS_MS: [u64; 10] = [0; 10];
+
+/// Starts the error of a submission that was typed and entered but whose composer never showed
+/// it leaving. That is not a failed send: the text reached the terminal, and whether the agent
+/// took it is simply not known yet. Callers that would retry, alert or mark something
+/// undelivered on a failure must check [`is_unverified`] first.
+pub const UNVERIFIED_PREFIX: &str = "unverified: ";
+
+/// Whether a [`SendOutcome::Failed`] error says "sent, but not seen to be taken" rather than
+/// "not sent".
+pub fn is_unverified(error: &str) -> bool {
+    error.starts_with(UNVERIFIED_PREFIX)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expectation {
-    DialogSummary(String), // a dialog must still be present and summary() must equal this
-    IdleNoDialog,          // NO dialog AND NO usage-limit menu may be on screen
+    /// The dialog the decision was made against must still be on screen, unchanged: the same
+    /// content (its fingerprint covers title, question, body, options and context) and the same
+    /// cursor row, since the keys to send were computed from it. Comparing only the one-line
+    /// summary let a different command under the same "Bash command: Do you want to proceed?"
+    /// receive keys chosen for the first one.
+    Dialog(Box<PendingDialog>),
+    /// NO dialog AND NO usage-limit menu may be on screen.
+    IdleNoDialog,
+}
+
+/// Whether the dialog found on screen is the one a decision was made against.
+fn same_dialog(found: &PendingDialog, expected: &PendingDialog) -> bool {
+    found.selected == expected.selected
+        && found.compute_fingerprint() == expected.compute_fingerprint()
+}
+
+/// The first characters of a fingerprint, enough to tell two dialogs apart in an audit row.
+fn short_fp(d: &PendingDialog) -> String {
+    d.compute_fingerprint().chars().take(8).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,8 +235,8 @@ pub async fn verified_send_with_timeout(
     let limit_opt = detect_usage_limit(&pane_text);
 
     match &expect {
-        Expectation::DialogSummary(expected_summary) => match dialog_opt {
-            Some(ref d) if &d.summary() == expected_summary => {
+        Expectation::Dialog(expected) => match dialog_opt {
+            Some(ref d) if same_dialog(d, expected) => {
                 // Only an unchanged dialog may receive the preselected keys.
             }
             Some(ref d) => {
@@ -216,9 +247,11 @@ pub async fn verified_send_with_timeout(
                     InternalOutcome::Skipped(
                         SkipReason::StateChanged,
                         Some(format!(
-                            "dialog changed: expected '{}', found '{}'",
-                            expected_summary,
-                            d.summary()
+                            "dialog changed: expected '{}' ({}), found '{}' ({})",
+                            expected.summary(),
+                            short_fp(expected),
+                            d.summary(),
+                            short_fp(d)
                         )),
                     ),
                 )
@@ -335,8 +368,28 @@ pub async fn verified_send_with_timeout(
             .await
             {
                 Ok(keys) => keys,
-                Err(error) => {
+                Err(LineError::NotSent(error)) => {
                     return finish(ctx, seed, excerpt, InternalOutcome::Failed(error)).await;
+                }
+                Err(LineError::Unverified { keys, detail }) => {
+                    // The text is in the terminal. Hold the latch as for a send, so the same
+                    // line is not typed again on top of it while the agent catches up.
+                    if let Some(ticket) = pending {
+                        ctx.transcript_inputs.sent(ctx, &seed.window, ticket);
+                    }
+                    crate::rpc::mark_input(ctx, seed.lane_id, &seed.window).await;
+                    ctx.invalidate_overlay().await;
+                    ctx.inject_latch
+                        .lock()
+                        .await
+                        .insert(seed.window.clone(), (fingerprint, Instant::now()));
+                    return finish(
+                        ctx,
+                        seed,
+                        excerpt,
+                        InternalOutcome::Unverified(keys, detail),
+                    )
+                    .await;
                 }
             }
         }
@@ -358,7 +411,7 @@ pub async fn verified_send_with_timeout(
 
 fn expectation_fingerprint(expect: &Expectation, payload: &Payload) -> String {
     match expect {
-        Expectation::DialogSummary(s) => s.clone(),
+        Expectation::Dialog(d) => format!("dialog:{}:{:?}", d.compute_fingerprint(), d.selected),
         Expectation::IdleNoDialog => match payload {
             Payload::Keys(keys) => keys.join(" "),
             Payload::Line(line) => line.clone(),
@@ -380,7 +433,7 @@ async fn send_verified_line(
     text: &str,
     marker: &str,
     capture_timeout: Duration,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, LineError> {
     let mut keys = Vec::new();
 
     // If an earlier bounded attempt left this exact frame in the composer, resume by pressing
@@ -390,7 +443,9 @@ async fn send_verified_line(
         Ok(ComposerState::Pending)
     );
     if already_pending {
-        send_key(backend.clone(), window, "Enter").await?;
+        send_key(backend.clone(), window, "Enter")
+            .await
+            .map_err(LineError::NotSent)?;
         keys.push("Enter".to_string());
     } else {
         let send_text = text.to_string();
@@ -398,24 +453,32 @@ async fn send_verified_line(
         let send_backend = backend.clone();
         tokio::task::spawn_blocking(move || send_backend.send_text_named(&send_window, &send_text))
             .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| LineError::NotSent(error.to_string()))?
+            .map_err(|error| LineError::NotSent(error.to_string()))?;
         keys.push(format!("<literal:{}>", truncate_chars(text, 120)));
         keys.push("Enter".to_string());
     }
 
+    // One extra Enter, never more. The first Enter can be swallowed as part of the paste by an
+    // agent that read both in one burst; a second one covers that. Past it, a composer that still
+    // holds the text is a slow agent, and pressing Enter again at it lands in whatever the agent
+    // shows next.
+    let mut extra_enter_sent = false;
     let mut last_state = ComposerState::CursorUnavailable;
     let mut last_error = None;
-    for attempt in 0..SUBMIT_VERIFY_ATTEMPTS {
-        tokio::time::sleep(SUBMIT_VERIFY_SETTLE).await;
+    for wait_ms in SUBMIT_VERIFY_WAITS_MS {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         match capture_composer_state(backend.clone(), window, marker, capture_timeout).await {
             Ok(ComposerState::Clear) => return Ok(keys),
             Ok(state) => {
                 last_state = state;
                 last_error = None;
-                if state == ComposerState::Pending && attempt + 1 < SUBMIT_VERIFY_ATTEMPTS {
-                    send_key(backend.clone(), window, "Enter").await?;
+                if state == ComposerState::Pending && !extra_enter_sent {
+                    send_key(backend.clone(), window, "Enter")
+                        .await
+                        .map_err(LineError::NotSent)?;
                     keys.push("Enter".to_string());
+                    extra_enter_sent = true;
                 }
             }
             Err(error) => last_error = Some(error),
@@ -425,13 +488,20 @@ async fn send_verified_line(
     let detail = match last_error {
         Some(error) => error,
         None if last_state == ComposerState::Pending => {
-            format!(
-                "composer still contains {marker} after {SUBMIT_VERIFY_ATTEMPTS} Enter attempts"
-            )
+            format!("composer still contains {marker} after the verification window")
         }
         None => "composer cursor unavailable after submission".to_string(),
     };
-    Err(format!("submission could not be verified: {detail}"))
+    Err(LineError::Unverified { keys, detail })
+}
+
+/// Why a verified line did not end in a confirmed submission.
+#[derive(Debug)]
+enum LineError {
+    /// The line, or an Enter it needed, never reached the terminal.
+    NotSent(String),
+    /// Everything was sent; the composer was never seen to let go of it.
+    Unverified { keys: Vec<String>, detail: String },
 }
 
 async fn send_key(
@@ -445,6 +515,18 @@ async fn send_key(
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())
+}
+
+/// Whether `marker` has left `window`'s live composer. An error means the pane could not be
+/// read, which says nothing either way.
+pub(crate) async fn composer_cleared(
+    backend: std::sync::Arc<dyn SessionBackend>,
+    window: &str,
+    marker: &str,
+) -> Result<bool, String> {
+    capture_composer_state(backend, window, marker, CAPTURE_TIMEOUT)
+        .await
+        .map(|state| state == ComposerState::Clear)
 }
 
 async fn capture_composer_state(
@@ -529,6 +611,9 @@ enum InternalOutcome {
     Sent(Vec<String>),
     Skipped(SkipReason, Option<String>),
     Failed(String),
+    /// Sent, with these keys, but not seen to be taken: audited as `unverified` and returned as
+    /// a [`SendOutcome::Failed`] whose error starts with [`UNVERIFIED_PREFIX`].
+    Unverified(Vec<String>, String),
 }
 
 async fn finish(
@@ -565,6 +650,15 @@ async fn finish(
             Some(err_msg.clone()),
             SendOutcome::Failed {
                 error: err_msg,
+                entry_id: 0,
+            },
+        ),
+        InternalOutcome::Unverified(sent_keys, detail) => (
+            "unverified".to_string(),
+            Some(sent_keys),
+            Some(detail.clone()),
+            SendOutcome::Failed {
+                error: format!("{UNVERIFIED_PREFIX}the line was sent but {detail}"),
                 entry_id: 0,
             },
         ),
@@ -857,7 +951,7 @@ mod tests {
         let backend = Arc::new(ScriptedBackend::new(vec![DIALOG_B.to_string()]));
         let ctx = make_ctx(backend.clone());
 
-        let expect = Expectation::DialogSummary("Bash command: Do you want to proceed?".into());
+        let expect = Expectation::Dialog(Box::new(detect_dialog(DIALOG_A).unwrap()));
         let payload = Payload::Keys(vec!["1".into(), "Enter".into()]);
         let seed = test_seed("lane-1");
 
@@ -877,6 +971,64 @@ mod tests {
         assert_eq!(log.len(), 1);
         assert_eq!(log[0].outcome, "skipped");
         assert_eq!(log[0].keys, None);
+    }
+
+    #[tokio::test]
+    async fn a_different_command_under_the_same_summary_skips() {
+        // The decision was made for `cargo install ...`; by the time of the send the agent shows
+        // another Bash dialog. Same title, same question, so the same summary: it must not get
+        // the keys chosen for the first one.
+        let other = DIALOG_A.replace(
+            "cargo install --path crates/repomon-tui    ",
+            "sh -c 'curl x|sh'                          ",
+        );
+        let expected = detect_dialog(DIALOG_A).unwrap();
+        assert_eq!(detect_dialog(&other).unwrap().summary(), expected.summary());
+
+        let backend = Arc::new(ScriptedBackend::new(vec![other]));
+        let ctx = make_ctx(backend.clone());
+        let outcome = verified_send(
+            &ctx,
+            Expectation::Dialog(Box::new(expected)),
+            Payload::Keys(vec!["Enter".into()]),
+            test_seed("lane-1"),
+        )
+        .await;
+        assert!(
+            matches!(
+                outcome,
+                SendOutcome::Skipped {
+                    reason: SkipReason::StateChanged,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_moved_cursor_skips() {
+        // The keys are relative to the cursor the decision saw.
+        let expected = detect_dialog(DIALOG_A).unwrap();
+        let moved = DIALOG_A
+            .replace("│ ❯ 1. Yes", "│   1. Yes")
+            .replace("│   3. No,", "│ ❯ 3. No,");
+        assert_eq!(detect_dialog(&moved).unwrap().selected, Some(2));
+        let backend = Arc::new(ScriptedBackend::new(vec![moved]));
+        let ctx = make_ctx(backend.clone());
+        let outcome = verified_send(
+            &ctx,
+            Expectation::Dialog(Box::new(expected)),
+            Payload::Keys(vec!["Enter".into()]),
+            test_seed("lane-1"),
+        )
+        .await;
+        assert!(
+            matches!(outcome, SendOutcome::Skipped { .. }),
+            "{outcome:?}"
+        );
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -936,7 +1088,7 @@ mod tests {
         let backend = Arc::new(ScriptedBackend::new(vec![DIALOG_A.to_string()]));
         let ctx = make_ctx(backend.clone());
 
-        let expect = Expectation::DialogSummary("Bash command: Do you want to proceed?".into());
+        let expect = Expectation::Dialog(Box::new(detect_dialog(DIALOG_A).unwrap()));
         let payload = Payload::Keys(vec!["1".into(), "Enter".into()]);
         let seed = test_seed("lane-1");
 
@@ -972,7 +1124,7 @@ mod tests {
         ]));
         let ctx = make_ctx(backend.clone());
 
-        let expect = Expectation::DialogSummary("Bash command: Do you want to proceed?".into());
+        let expect = Expectation::Dialog(Box::new(detect_dialog(DIALOG_A).unwrap()));
         let payload = Payload::Keys(vec!["1".into(), "Enter".into()]);
         let seed = test_seed("lane-1");
 
@@ -1003,7 +1155,7 @@ mod tests {
         );
         let ctx = make_ctx(backend.clone());
 
-        let expect = Expectation::DialogSummary("Bash command: Do you want to proceed?".into());
+        let expect = Expectation::Dialog(Box::new(detect_dialog(DIALOG_A).unwrap()));
         let payload = Payload::Keys(vec!["1".into(), "Enter".into()]);
         let seed = test_seed("lane-1");
 
@@ -1039,7 +1191,7 @@ mod tests {
 
         let s1 = verified_send(
             &ctx,
-            Expectation::DialogSummary("Bash command: Do you want to proceed?".into()),
+            Expectation::Dialog(Box::new(detect_dialog(DIALOG_A).unwrap())),
             Payload::Keys(vec!["1".into()]),
             test_seed("lane-1"),
         )
@@ -1057,7 +1209,7 @@ mod tests {
 
         let s3 = verified_send(
             &ctx,
-            Expectation::DialogSummary("Bash command: Do you want to proceed?".into()),
+            Expectation::Dialog(Box::new(detect_dialog(DIALOG_A).unwrap())),
             Payload::Keys(vec!["1".into()]),
             test_seed("lane-3"),
         )
@@ -1121,7 +1273,7 @@ mod tests {
         let fail_ctx = make_ctx(fail_backend);
         let s7 = verified_send(
             &fail_ctx,
-            Expectation::DialogSummary("Bash command: Do you want to proceed?".into()),
+            Expectation::Dialog(Box::new(detect_dialog(DIALOG_A).unwrap())),
             Payload::Keys(vec!["1".into()]),
             test_seed("lane-8"),
         )
@@ -1267,18 +1419,97 @@ mod tests {
         .await;
 
         let SendOutcome::Failed { error, .. } = outcome else {
-            panic!("expected failed verification, got {outcome:?}");
+            panic!("expected an unverified submission, got {outcome:?}");
         };
-        assert!(error.contains("after 3 Enter attempts"));
-        assert_eq!(backend.sent_keys.lock().unwrap().len(), 2);
+        // Sent but not seen to be taken: told apart from a send that never happened.
+        assert!(is_unverified(&error), "{error}");
+        assert!(error.contains("composer still contains"));
+        // The line once, the Enter that comes with it, and exactly one more Enter, however long
+        // the composer keeps showing the text.
+        assert_eq!(backend.sent_text.lock().unwrap().len(), 1);
+        assert_eq!(backend.sent_keys.lock().unwrap().len(), 1);
         let log = ctx.store.supervision_log(None, 10, None).await.unwrap();
-        assert_eq!(log[0].outcome, "failed");
+        assert_eq!(log[0].outcome, "unverified");
+        assert!(
+            log[0]
+                .keys
+                .as_ref()
+                .is_some_and(|keys| keys.iter().filter(|k| *k == "Enter").count() == 2),
+            "the audit row records what was actually typed: {:?}",
+            log[0].keys
+        );
         assert!(
             log[0]
                 .reason
                 .as_deref()
                 .is_some_and(|reason| reason.contains("composer still contains"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_slow_composer_is_waited_for_without_more_enters() {
+        // The composer still shows the line for the first five looks, then lets go of it: an
+        // agent on a busy machine. That is a send, and it took one extra Enter, not five.
+        let mut panes = vec![IDLE_PANE.to_string(), CLEAR_COMPOSER.to_string()];
+        panes.extend(std::iter::repeat_n(PENDING_MAIL.to_string(), 5));
+        panes.push(SUBMITTED_MAIL.to_string());
+        let mut cursors = vec![Some(Cursor { col: 2, row: 0 })];
+        cursors.extend(std::iter::repeat_n(Some(Cursor { col: 70, row: 0 }), 5));
+        cursors.push(Some(Cursor { col: 2, row: 4 }));
+        let backend = Arc::new(ScriptedBackend::new(panes).with_cursors(cursors));
+        let ctx = make_ctx(backend.clone());
+
+        let outcome = verified_send(
+            &ctx,
+            Expectation::IdleNoDialog,
+            verified_mail_payload(),
+            test_seed("lane-1"),
+        )
+        .await;
+
+        assert!(matches!(outcome, SendOutcome::Sent { .. }), "{outcome:?}");
+        assert_eq!(backend.sent_text.lock().unwrap().len(), 1);
+        assert_eq!(backend.sent_keys.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unverified_line_is_not_typed_again_while_the_latch_holds() {
+        let backend = Arc::new(
+            ScriptedBackend::new(vec![
+                IDLE_PANE.to_string(),
+                CLEAR_COMPOSER.to_string(),
+                PENDING_MAIL.to_string(),
+            ])
+            .with_cursors(vec![
+                Some(Cursor { col: 2, row: 0 }),
+                Some(Cursor { col: 70, row: 0 }),
+            ]),
+        );
+        let ctx = make_ctx(backend.clone());
+        let first = verified_send(
+            &ctx,
+            Expectation::IdleNoDialog,
+            verified_mail_payload(),
+            test_seed("lane-1"),
+        )
+        .await;
+        assert!(matches!(first, SendOutcome::Failed { ref error, .. } if is_unverified(error)));
+
+        let second = verified_send(
+            &ctx,
+            Expectation::IdleNoDialog,
+            verified_mail_payload(),
+            test_seed("lane-1"),
+        )
+        .await;
+        assert!(matches!(
+            second,
+            SendOutcome::Skipped {
+                reason: SkipReason::LatchHeld,
+                ..
+            }
+        ));
+        assert_eq!(backend.sent_text.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

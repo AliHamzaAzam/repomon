@@ -70,6 +70,8 @@ pub enum Action {
     ToggleUrgent,
     /// Peek at the waiting agent's dialog in a popup and answer it in place (`v`).
     PeekPrompt,
+    /// Open the popup of actions repomind asked for that wait on a human (`P`).
+    Approvals,
     /// Show the `?` help overlay (the current view's key hints, expanded).
     Help,
     Goto(View),
@@ -107,6 +109,7 @@ pub fn nav(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('f') => Some(Action::FindLane),
         KeyCode::Char('!') => Some(Action::ToggleUrgent),
         KeyCode::Char('v') => Some(Action::PeekPrompt),
+        KeyCode::Char('P') => Some(Action::Approvals),
         KeyCode::Char('?') => Some(Action::Help),
         KeyCode::Char(' ') => Some(Action::ToggleBabysit),
         KeyCode::Char('1') => Some(Action::Goto(View::Fleet)),
@@ -134,6 +137,12 @@ mod tests {
         assert_eq!(nav(k('O')), Some(Action::Goto(View::Orchestrator)));
         assert_eq!(nav(k('6')), Some(Action::Goto(View::Orchestrator)));
         assert_eq!(nav(k('o')), Some(Action::AdoptAgent));
+    }
+
+    #[test]
+    fn capital_p_opens_held_approvals_and_lowercase_p_still_pins() {
+        assert_eq!(nav(k('P')), Some(Action::Approvals));
+        assert_eq!(nav(k('p')), Some(Action::Pin));
     }
 
     #[test]

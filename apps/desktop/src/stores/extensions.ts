@@ -1,7 +1,9 @@
-import { createMemo, createSignal } from "solid-js";
+import { createEffect, createMemo, createSignal, getOwner, on, onCleanup } from "solid-js";
 
 import type { ExtSnapshot, PluginInfo, SkillInfo } from "../bindings";
 import { daemonCall, subscribeDaemon, type DaemonEvent, type ExtScopeParams } from "../ipc/rpc";
+import { connectionEpoch } from "./connectionEpoch";
+import { keepDaemonSubscribed, type DaemonSubscriptionHandle } from "./daemonSubscribe";
 
 export type ExtFilter = "all" | "plugins" | "skills" | "marketplaces";
 
@@ -184,13 +186,32 @@ export function createExtensionsStore(source: ExtSource = daemonExtSource) {
 
   void refresh();
 
-  // Subscribe for cross-client extension changes; this store and its subscription live for the
-  // app’s lifetime.
-  void source
-    .subscribe?.((event) => {
-      if (event.method === "event.ext.changed") void refresh();
-    })
-    ?.catch(() => undefined);
+  // Subscribe for cross-client extension changes, retrying across startup/reconnect and cleaning
+  // up when the owning reactive root disposes.
+  let subscription: DaemonSubscriptionHandle | undefined;
+  if (source.subscribe) {
+    subscription = keepDaemonSubscribed(
+      source.subscribe,
+      (event) => {
+        if (event.method === "event.ext.changed" || event.method === "event.client.lagged") {
+          void refresh();
+        }
+      },
+      { onRecovered: () => void refresh() },
+    );
+    if (getOwner()) {
+      createEffect(
+        on(connectionEpoch, (current, previous) => {
+          subscription?.retryNow();
+          if (previous !== undefined && current !== previous) void refresh();
+        }),
+      );
+      onCleanup(() => {
+        subscription?.stop();
+        subscription = undefined;
+      });
+    }
+  }
 
   return {
     scope,

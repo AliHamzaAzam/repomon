@@ -4,6 +4,7 @@ import { createSignal } from "solid-js";
 import type { RepomindStatus } from "../bindings";
 import { newPlanDocument, planSlugFor } from "../components/repomindDocs";
 import { daemonCall, subscribeDaemon, type DaemonEvent } from "../ipc/rpc";
+import { keepDaemonSubscribed, type DaemonSubscriptionHandle } from "./daemonSubscribe";
 
 /// How often `repomind.status` is re-read. Matches the fleet heartbeat so the pinned Repomind row
 /// never lags the lane rows beside it by a beat.
@@ -77,7 +78,7 @@ export function createRepomindStore(source: RepomindSource = daemonRepomindSourc
   let token = 0;
   let stopPolling: (() => void) | undefined;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
-  let unsubscribe: (() => void) | undefined;
+  let subscription: DaemonSubscriptionHandle | undefined;
   // Windows the controller lane owns, kept up to date by the caller so the event filter does not
   // need its own copy of the fleet.
   let controllerWindows: ReadonlySet<string> = new Set();
@@ -120,7 +121,22 @@ export function createRepomindStore(source: RepomindSource = daemonRepomindSourc
   }
 
   function onEvent(event: DaemonEvent) {
-    if (event.method === "event.repo.changed" || event.method.startsWith("event.repomind.")) {
+    // The native forwarder dropped events: whatever this store reacts to may have been among them.
+    if (event.method === "event.client.lagged") {
+      void refresh();
+      return;
+    }
+    if (event.method === "event.repo.changed") {
+      // The daemon sends this for every file an agent writes under any watched repo, naming the
+      // path. Only a change inside the repomind home (or one that names no path) can move what
+      // this store shows.
+      const path = (event.params as { path?: unknown } | null | undefined)?.path;
+      const home = status()?.home;
+      if (typeof path === "string" && path !== "" && home && !path.startsWith(home)) return;
+      queueRefresh();
+      return;
+    }
+    if (event.method.startsWith("event.repomind.")) {
       queueRefresh();
       return;
     }
@@ -163,13 +179,9 @@ export function createRepomindStore(source: RepomindSource = daemonRepomindSourc
     active = true;
     void refresh();
     stopPolling = startVisibilityPolling(() => void refresh(), REPOMIND_POLL_MS);
-    void source
-      .subscribe(onEvent)
-      .then((stop) => {
-        if (active) unsubscribe = stop;
-        else stop();
-      })
-      .catch(() => undefined);
+    subscription = keepDaemonSubscribed(source.subscribe, onEvent, {
+      onRecovered: () => void refresh(),
+    });
   }
 
   function stop() {
@@ -178,8 +190,8 @@ export function createRepomindStore(source: RepomindSource = daemonRepomindSourc
     refreshTimer = undefined;
     stopPolling?.();
     stopPolling = undefined;
-    unsubscribe?.();
-    unsubscribe = undefined;
+    subscription?.stop();
+    subscription = undefined;
   }
 
   return {

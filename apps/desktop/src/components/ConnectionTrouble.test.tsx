@@ -103,4 +103,40 @@ describe("the connection rail's trouble row", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show log" }));
     expect(await screen.findByText("no application is registered for .log")).toBeInTheDocument();
   });
+
+  it("offers Start daemon when the daemon was stopped by hand, and nowhere else", async () => {
+    const start = vi.fn(async () => undefined);
+    const stoppedView = render(() => (
+      <ConnectionTrouble
+        snapshot={snapshot({ phase: "stopped", message: null, hint: null })}
+        onShowLog={async () => undefined}
+        collectDiagnostics={async () => ""}
+        onStart={start}
+      />
+    ));
+    fireEvent.click(screen.getByRole("button", { name: "Start daemon" }));
+    await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+    stoppedView.unmount();
+
+    const retryingView = render(() => (
+      <ConnectionTrouble
+        snapshot={snapshot({ phase: "retrying" })}
+        onShowLog={async () => undefined}
+        collectDiagnostics={async () => ""}
+        onStart={start}
+      />
+    ));
+    expect(screen.queryByRole("button", { name: "Start daemon" })).not.toBeInTheDocument();
+    retryingView.unmount();
+
+    render(() => (
+      <ConnectionTrouble
+        snapshot={snapshot({ phase: "starting" })}
+        onShowLog={async () => undefined}
+        collectDiagnostics={async () => ""}
+        onStart={start}
+      />
+    ));
+    expect(screen.queryByRole("button", { name: "Start daemon" })).not.toBeInTheDocument();
+  });
 });

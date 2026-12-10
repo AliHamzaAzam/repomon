@@ -1,5 +1,6 @@
 import { For, Show, createEffect, createSignal, onCleanup, onMount, type JSX } from "solid-js";
 
+import EmptyState from "./controls/EmptyState";
 import type {
   DialogClass,
   Lane,
@@ -13,6 +14,7 @@ import Select from "./controls/Select";
 import Switch from "./controls/Switch";
 import { translateError, type TranslatedError } from "../ipc/errors";
 import { daemonCall, subscribeDaemon } from "../ipc/rpc";
+import { keepDaemonSubscribed } from "../stores/daemonSubscribe";
 import type { ActionsStore } from "../stores/actions";
 import type { FleetStore } from "../stores/fleet";
 import {
@@ -95,43 +97,47 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
 
   onMount(() => {
     let active = true;
-    let stop: (() => void) | undefined;
+    const subscription = keepDaemonSubscribed(
+      subscribeDaemon,
+      (event) => {
+        if (!active) return;
+        const currentLane = lane();
+        if (!currentLane) return;
 
-    void subscribeDaemon((event) => {
-      if (!active) return;
-      const currentLane = lane();
-      if (!currentLane) return;
-
-      if (event.method === "event.supervision.acted") {
-        const entry = event.params as SupervisionEntry | null;
-        if (entry && entry.lane_id === currentLane.id) {
-          setAuditEntries((prev) => {
-            if (prev.some((e) => e.id === entry.id)) return prev;
-            return [entry, ...prev].slice(0, 200);
-          });
-          setLastActed(entry);
-          setActedRecent(true);
-          if (actedTimer) clearTimeout(actedTimer);
-          actedTimer = setTimeout(() => {
-            if (active) setActedRecent(false);
-          }, 4000);
-        }
-      } else if (event.method === "event.supervision.changed") {
-        const p = event.params as { lane_id?: number } | null;
-        if (p && p.lane_id === currentLane.id) {
+        if (event.method === "event.supervision.acted") {
+          const entry = event.params as SupervisionEntry | null;
+          if (entry && entry.lane_id === currentLane.id) {
+            setAuditEntries((prev) => {
+              if (prev.some((e) => e.id === entry.id)) return prev;
+              return [entry, ...prev].slice(0, 200);
+            });
+            setLastActed(entry);
+            setActedRecent(true);
+            if (actedTimer) clearTimeout(actedTimer);
+            actedTimer = setTimeout(() => {
+              if (active) setActedRecent(false);
+            }, 4000);
+          }
+        } else if (event.method === "event.supervision.changed") {
+          const p = event.params as { lane_id?: number } | null;
+          if (p && p.lane_id === currentLane.id) {
+            void loadData(currentLane.id);
+          }
+        } else if (event.method === "event.client.lagged") {
           void loadData(currentLane.id);
         }
-      }
-    })
-      .then((unsub) => {
-        if (active) stop = unsub;
-        else unsub();
-      })
-      .catch(() => undefined);
+      },
+      {
+        onRecovered: () => {
+          const currentLane = lane();
+          if (active && currentLane) void loadData(currentLane.id);
+        },
+      },
+    );
 
     onCleanup(() => {
       active = false;
-      stop?.();
+      subscription.stop();
       if (actedTimer) clearTimeout(actedTimer);
     });
   });
@@ -340,7 +346,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
               <>
                 <span class="h-3 w-px shrink-0 bg-line/60" aria-hidden="true" />
                 <span class="flex min-w-0 items-center gap-1 font-mono text-[11px] text-muted">
-                  <IconGitBranch size={10} class="shrink-0 text-muted/60" />
+                  <IconGitBranch size={10} class="shrink-0 text-muted" />
                   <span class="min-w-0 truncate">{l.worktree.branch ?? "detached"}</span>
                 </span>
                 <span
@@ -402,10 +408,11 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
         when={lane()}
         fallback={
           <div class="flex flex-1 items-center justify-center p-4">
-            <div class="max-w-[220px] space-y-2 rounded-xl border border-line bg-surface/40 p-3.5 text-center">
-              <p class="text-xs font-medium text-foreground">No lane selected</p>
-              <p class="text-xs text-muted">Select a lane in the fleet to view and edit its supervision policies.</p>
-            </div>
+            <EmptyState
+              icon={<IconShield size={15} />}
+              title="No lane selected"
+              detail="Select a lane in the fleet to view and edit its supervision policies."
+            />
           </div>
         }
       >
@@ -511,7 +518,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
                 <input
                   type="text"
                   placeholder="Repomon: checking in on this lane."
-                  class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground placeholder:text-muted/60 disabled:opacity-50"
+                  class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground placeholder:text-muted disabled:opacity-50"
                   value={nudgeDraft()}
                   disabled={isMasterOff() || loading()}
                   onInput={(e) => setNudgeDraft(e.currentTarget.value)}
@@ -591,7 +598,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
                             >
                               {entry.decision}
                             </span>
-                            <span class="font-mono text-[10px] font-semibold uppercase text-muted/70">{entry.outcome}</span>
+                            <span class="font-mono text-[10px] font-semibold uppercase text-muted">{entry.outcome}</span>
                           </div>
                         </div>
 
@@ -620,7 +627,7 @@ export default function SupervisionPanel(props: SupervisionPanelProps): JSX.Elem
                             <div class="mt-2 space-y-1.5 border-t border-line/50 pt-2">
                               <Show when={entry.keys && entry.keys.length > 0}>
                                 <div class="flex items-center gap-1.5 font-mono text-[10px] text-muted">
-                                  <span class="text-muted/60">Keys:</span>
+                                  <span class="text-muted">Keys:</span>
                                   <span class="rounded bg-surface px-1.5 py-0.5 text-foreground">
                                     {entry.keys!.join(", ")}
                                   </span>

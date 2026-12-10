@@ -216,6 +216,28 @@ describe("GitExplorerPanel", () => {
     expect(screen.getByTitle("2 uncommitted files (1 staged, 0 unstaged, 1 untracked)")).toBeInTheDocument();
   });
 
+  it("marks the header when the lane's git state is the last one seen", async () => {
+    responses.diff = { base: "main", merge_base: "abc0000", commits: "", committed_stat: "", uncommitted_stat: "", untracked: 0 };
+    responses.history = [];
+    const hung = lane();
+    hung.state = { ...hung.state, last_known: true } as Lane["state"];
+    render(() => <GitExplorerPanel fleet={fleetWith(hung)} />);
+
+    expect(await screen.findByText("last known")).toHaveAttribute(
+      "title",
+      "This folder is not answering. Showing what was last known.",
+    );
+  });
+
+  it("shows no last-known mark for a lane whose folder answers", async () => {
+    responses.diff = { base: "main", merge_base: "abc0000", commits: "", committed_stat: "", uncommitted_stat: "", untracked: 0 };
+    responses.history = [];
+    render(() => <GitExplorerPanel fleet={fleetWith(lane())} />);
+
+    expect(await screen.findByText("feat/desktop")).toBeInTheDocument();
+    expect(screen.queryByText("last known")).toBeNull();
+  });
+
   it("renders the branch section from lane.diff, including the truncation note", async () => {
     responses.diff = {
       base: "main",
@@ -321,6 +343,36 @@ describe("GitExplorerPanel", () => {
 
     await waitFor(() => expect(calls.list.length).toBeGreaterThan(callsBeforeRetry));
     await waitFor(() => expect(screen.queryByText("Couldn't load git status")).not.toBeInTheDocument());
+  });
+
+  it("shows nothing from the lane just left when the next lane's load fails", async () => {
+    responses.diff = {
+      base: "main",
+      merge_base: "abc0000",
+      commits: "abc1234 only on the first lane",
+      committed_stat: "",
+      uncommitted_stat: "",
+      untracked: 0,
+    };
+    responses.history = [];
+    const [current, setCurrent] = createSignal<Lane>(lane({ id: 7 }));
+    const fleet = { selectedLane: current } as unknown as FleetStore;
+    render(() => <GitExplorerPanel fleet={fleet} />);
+    expect(await screen.findByText("only on the first lane")).toBeInTheDocument();
+
+    responses.diffError = "This folder is not answering";
+    setCurrent(
+      lane({
+        id: 8,
+        worktree: { id: 4, repo_id: 2, path: "/code/repomon-wt/hung", branch: "hung", head: "def", is_main: false, name: "hung" },
+      }),
+    );
+
+    expect(await screen.findByText("Couldn't load git status")).toBeInTheDocument();
+    expect(screen.queryByText("only on the first lane")).not.toBeInTheDocument();
+    // Nothing was read, so "no commits yet" would be a guess.
+    expect(screen.getByText("History unavailable.")).toBeInTheDocument();
+    expect(screen.queryByText("No commits recorded for this lane yet.")).not.toBeInTheDocument();
   });
 
   it("refetches when the selected lane changes, in place", async () => {

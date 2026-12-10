@@ -9,11 +9,11 @@ use chrono::{DateTime, Utc};
 use repomon_core::Config;
 use repomon_core::agent;
 use repomon_core::agent::backend::CaptureOpts;
-use repomon_core::agent::supervision::{DialogClass, PolicySource};
+use repomon_core::agent::supervision::PolicySource;
 use repomon_core::model::{AgentSession, AgentStatus, Lane, LaneId};
 use repomon_core::notify::{
     NotifKind, SessKey, SessState, activity_allows_refire, compose, diff_session_transitions,
-    session_by_key, session_statuses, slot_by_key,
+    hold_unconfirmed_absences, session_by_key, session_statuses, slot_by_key,
 };
 use serde_json::json;
 
@@ -32,12 +32,19 @@ const LATCH_GRACE: Duration = Duration::from_secs(6 * 60 * 60);
 /// and let the daemon fire desktop popups itself. The TUI refreshes ~1s, so a few seconds of
 /// silence means it isn't watching.
 const LOCAL_TTL: Duration = Duration::from_secs(3);
+/// How many ticks in a row a session must be missing before its disappearance is treated as the
+/// agent finishing. One listing that leaves a live window out is what a busy machine produces,
+/// and the alert for it ("agent finished", plus a push) cannot be taken back. Ten seconds late
+/// for a real exit is the price.
+const VANISH_CONFIRM_TICKS: u8 = 5;
 
 pub async fn notify_watch(ctx: Arc<Ctx>) {
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut prev: HashMap<(LaneId, SessKey), SessState> = HashMap::new();
+    // Consecutive ticks each tracked session has been missing (see `VANISH_CONFIRM_TICKS`).
+    let mut missing: HashMap<(LaneId, SessKey), u8> = HashMap::new();
     let mut seeded = false;
     let mut debounce: HashMap<(LaneId, SessKey, NotifKind), Instant> = HashMap::new();
     // Keys repeat suppression by message timestamp, which is stable across transcript metadata
@@ -90,24 +97,29 @@ pub async fn notify_watch(ctx: Arc<Ctx>) {
         if !cfg.notify_enabled {
             // Drop state while disabled so re-enabling re-seeds instead of firing a backlog.
             prev.clear();
+            missing.clear();
             seeded = false;
             debounce.clear();
             latch.clear();
             continue;
         }
         let subagents = cfg.notify_subagents;
-        let now: HashMap<(LaneId, SessKey), SessState> = lanes
+        let mut now: HashMap<(LaneId, SessKey), SessState> = lanes
             .iter()
             .flat_map(|l| session_statuses(l.id, &l.agent_sessions, subagents))
             .collect();
         if !seeded || subagents != prev_subagents {
             prev = now;
+            missing.clear();
             seeded = true;
             prev_subagents = subagents;
             continue;
         }
 
         let live: HashSet<LaneId> = lanes.iter().map(|l| l.id).collect();
+        // A session missing from this one snapshot stays in it, at its last state, until the
+        // absence has lasted: only then does the diff below see it leave.
+        hold_unconfirmed_absences(&prev, &mut now, &mut missing, &live, VANISH_CONFIRM_TICKS);
         let managed: HashSet<LaneId> = lanes
             .iter()
             .filter(|l| l.agent_sessions.iter().any(|s| !s.external && !s.inferred))
@@ -315,15 +327,30 @@ async fn legacy_rule_auto_approve(
     let Some((pattern, cmd, window, dialog)) = auto else {
         return false;
     };
+    let scope = repomon_core::agent::supervision::DialogScope {
+        worktree: lane.worktree.path.clone(),
+        repo_root: lane.repo.path.clone(),
+    };
+    let agent_kind = sess
+        .map(|s| s.agent.clone())
+        .unwrap_or(repomon_core::model::AgentKind::ClaudeCode);
+    let classification =
+        repomon_core::agent::supervision::classify_dialog(&dialog, agent_kind.clone(), &scope);
+    let approve_idx = repomon_core::agent::supervision::approve_option(&dialog, agent_kind);
+
+    // A rule learned from `cargo test` must not answer `cargo test && sh -c '...'`, an
+    // always-escalate command, or a dialog with no unambiguous single-shot approve option.
     let allowed = !approval::is_always_escalate(&cmd)
+        && approval::is_single_plain_command(&cmd)
+        && approve_idx.is_some()
         && ctx
             .store
             .has_approval_rule(lane.repo.name.clone(), pattern.clone())
             .await
             .unwrap_or(false);
-    if !allowed {
+    let Some(choice_idx) = approve_idx.filter(|_| allowed) else {
         return false;
-    }
+    };
 
     tracing::info!(
         lane = lane_id,
@@ -331,14 +358,15 @@ async fn legacy_rule_auto_approve(
         "auto-approving allowlisted permission"
     );
 
+    let keys = repomon_core::agent::prompt::dialog_select_keys(&dialog, choice_idx);
     let seed = AuditSeed {
         lane_id,
         window: window.clone(),
         session_id: sess.and_then(|s| s.session_id.clone()),
         agent_kind: sess.map(|s| s.agent.as_str().to_string()),
         trigger: "legacy_rule".to_string(),
-        dialog_class: Some(DialogClass::CommandExec),
-        repo_scoped: None,
+        dialog_class: Some(classification.class),
+        repo_scoped: Some(classification.repo_scoped),
         decision: "approve".to_string(),
         policy_source: Some(PolicySource::ApprovalRule),
         reason: Some(format!("learned rule matched pattern '{pattern}'")),
@@ -347,8 +375,8 @@ async fn legacy_rule_auto_approve(
     };
     let outcome = inject::verified_send(
         ctx,
-        Expectation::DialogSummary(dialog.summary()),
-        Payload::Keys(vec!["Enter".into()]),
+        Expectation::Dialog(Box::new(dialog.clone())),
+        Payload::Keys(keys),
         seed,
     )
     .await;
@@ -437,9 +465,13 @@ async fn check_orchestrator_attention(
         .await
         .ok()
         .and_then(|r| r.ok());
-        let dialog = pane
-            .as_deref()
-            .and_then(agent::prompt::detect_pending_prompt);
+        // A capture that failed is not a pane without a dialog. Reading it as one would drop a
+        // pending question for this tick and announce it again, popup and push included, when
+        // the next capture succeeds. Leave the attention as it stands and look again next tick.
+        let Some(pane) = pane else {
+            return;
+        };
+        let dialog = agent::prompt::detect_pending_prompt(&pane);
 
         *scan_transcript = !*scan_transcript;
         if has_transcript && dialog.is_none() && *scan_transcript {
@@ -661,7 +693,7 @@ mod legacy_auto_approve_tests {
         WindowActivity,
     };
     use repomon_core::agent::prompt::detect_dialog;
-    use repomon_core::agent::supervision::{PolicyAction, SupervisionOverrides};
+    use repomon_core::agent::supervision::{DialogClass, PolicyAction, SupervisionOverrides};
     use repomon_core::model::{AgentKind, Repo, Worktree, WorktreeState};
     use repomon_core::{Config, Store};
     use std::path::PathBuf;
@@ -786,6 +818,15 @@ mod legacy_auto_approve_tests {
     }
 
     fn make_ctx(backend: Arc<dyn SessionBackend>) -> Arc<Ctx> {
+        static SEED: std::sync::Once = std::sync::Once::new();
+        SEED.call_once(|| {
+            repomon_core::agent::approval::set_path_executables_cache(
+                ["sh", "bash", "install", "test", "true", "find", "read"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+            );
+        });
         let store = Store::open_in_memory().unwrap();
         Ctx::new_with_backend(
             store,
@@ -851,6 +892,7 @@ mod legacy_auto_approve_tests {
                 locked: false,
                 prunable: false,
                 merged: false,
+                last_known: false,
                 last_change_at: None,
             },
             agent_sessions: vec![session],
@@ -896,7 +938,7 @@ mod legacy_auto_approve_tests {
     }
 
     #[tokio::test]
-    async fn legacy_rule_still_approves_when_unsupervised() {
+    async fn legacy_rule_holds_dialog_whose_description_collides_with_install_binary() {
         let backend = Arc::new(ScriptedBackend::new(vec![DIALOG_A.to_string()]));
         let ctx = make_ctx(backend.clone());
 
@@ -906,6 +948,29 @@ mod legacy_auto_approve_tests {
             .unwrap();
 
         let dialog = detect_dialog(DIALOG_A).expect("dialog detected");
+        let session = sample_session(dialog);
+        let lane = sample_lane(session.clone());
+
+        let suppressed = legacy_rule_auto_approve(&ctx, lane.id, &lane, Some(&session)).await;
+        assert!(
+            !suppressed,
+            "dialog whose description starts with an executable on PATH (install) must hold"
+        );
+        assert!(backend.sent_keys.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn legacy_rule_still_approves_when_unsupervised() {
+        let dialog_box = DIALOG_A.replace("Install the repomon TUI", "Build the repomon TUI  ");
+        let backend = Arc::new(ScriptedBackend::new(vec![dialog_box.clone()]));
+        let ctx = make_ctx(backend.clone());
+
+        ctx.store
+            .add_approval_rule("test-repo".into(), "cargo install".into())
+            .await
+            .unwrap();
+
+        let dialog = detect_dialog(&dialog_box).expect("dialog detected");
         let session = sample_session(dialog);
         let lane = sample_lane(session.clone());
 
@@ -930,9 +995,38 @@ mod legacy_auto_approve_tests {
     }
 
     #[tokio::test]
+    async fn legacy_rule_never_answers_a_chain_or_a_second_line() {
+        let dialog_box = DIALOG_A.replace("Install the repomon TUI", "Build the repomon TUI  ");
+        // A rule learned from `cargo install` matched any command whose first two words were
+        // `cargo install`, whatever followed them on the line or on the next one.
+        for pane in [
+            dialog_box.replace(
+                "cargo install --path crates/repomon-tui    ",
+                "cargo install --path x;sh -c id            ",
+            ),
+            dialog_box.replace("Build the repomon TUI  ", "sh -c id               "),
+        ] {
+            let backend = Arc::new(ScriptedBackend::new(vec![pane.clone()]));
+            let ctx = make_ctx(backend.clone());
+            ctx.store
+                .add_approval_rule("test-repo".into(), "cargo install".into())
+                .await
+                .unwrap();
+            let dialog = detect_dialog(&pane).expect("dialog detected");
+            let session = sample_session(dialog);
+            let lane = sample_lane(session.clone());
+
+            let suppressed = legacy_rule_auto_approve(&ctx, lane.id, &lane, Some(&session)).await;
+            assert!(!suppressed, "{pane}");
+            assert!(backend.sent_keys.lock().unwrap().is_empty(), "{pane}");
+        }
+    }
+
+    #[tokio::test]
     async fn legacy_rule_skips_when_dialog_changed() {
         // If the prompt disappears before verified delivery, skip the key and retain the human
         // alert.
+        let dialog_box = DIALOG_A.replace("Install the repomon TUI", "Build the repomon TUI  ");
         let backend = Arc::new(ScriptedBackend::new(vec![IDLE_PANE.to_string()]));
         let ctx = make_ctx(backend.clone());
 
@@ -941,7 +1035,7 @@ mod legacy_auto_approve_tests {
             .await
             .unwrap();
 
-        let dialog = detect_dialog(DIALOG_A).expect("dialog detected");
+        let dialog = detect_dialog(&dialog_box).expect("dialog detected");
         let session = sample_session(dialog);
         let lane = sample_lane(session.clone());
 
@@ -1167,6 +1261,7 @@ mod status_tests {
             locked: false,
             prunable: false,
             merged: false,
+            last_known: false,
             last_change_at: None,
         };
         vec![Lane {

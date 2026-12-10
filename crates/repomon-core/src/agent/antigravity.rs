@@ -23,11 +23,9 @@ pub fn summary_for(cwd: &Path) -> Option<TranscriptSummary> {
     let cache = cache_path();
     let mapping: HashMap<String, String> =
         serde_json::from_slice(&std::fs::read(&cache).ok()?).ok()?;
-    let wanted = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let (recorded, session_id) = mapping.into_iter().find(|(recorded, _)| {
-        let path = PathBuf::from(recorded);
-        path.canonicalize().unwrap_or(path) == wanted
-    })?;
+    let (recorded, session_id) = mapping
+        .into_iter()
+        .find(|(recorded, _)| super::same_folder(Path::new(recorded), cwd))?;
     let base_dir = cache.parent().and_then(|p| p.parent());
     let target = base_dir
         .and_then(|b| {

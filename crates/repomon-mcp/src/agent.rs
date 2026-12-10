@@ -10,14 +10,28 @@ pub struct AgentServer {
     client: DaemonClient,
     fleet: Fleet,
     identity_token: String,
+    /// Why this server is serving the worker tools when it was launched for more, e.g. a
+    /// controller whose credential the daemon did not confirm. Shown in the `initialize`
+    /// instructions, in every `fleet_status`, and on every tool error.
+    notice: Option<String>,
 }
 
 impl AgentServer {
     pub fn new(client: DaemonClient, fleet: Fleet, identity_token: String) -> Self {
+        Self::with_notice(client, fleet, identity_token, None)
+    }
+
+    pub fn with_notice(
+        client: DaemonClient,
+        fleet: Fleet,
+        identity_token: String,
+        notice: Option<String>,
+    ) -> Self {
         Self {
             client,
             fleet,
             identity_token,
+            notice,
         }
     }
 
@@ -34,7 +48,11 @@ impl AgentServer {
         if only_attention {
             lanes.retain(|lane| lane.attention().needs_you());
         }
-        Ok(json!({ "generation": generation, "lanes": lanes }))
+        let mut out = json!({ "generation": generation, "lanes": lanes });
+        if let Some(notice) = &self.notice {
+            out["notice"] = json!(notice);
+        }
+        Ok(out)
     }
 
     fn require_identity(&self) -> Result<&str, String> {
@@ -150,8 +168,15 @@ impl ToolHandler for AgentServer {
         };
         match result {
             Ok(value) => ToolResult::ok(value.to_string()),
-            Err(error) => ToolResult::error(error),
+            Err(error) => ToolResult::error(match &self.notice {
+                Some(notice) => format!("{error}\n\n{notice}"),
+                None => error,
+            }),
         }
+    }
+
+    fn instructions(&self) -> Option<String> {
+        self.notice.clone()
     }
 }
 

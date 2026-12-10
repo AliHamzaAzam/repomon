@@ -92,7 +92,20 @@ const MIGRATIONS: &[(i64, &str)] = &[
         35,
         include_str!("../../migrations/0035_repo_description.sql"),
     ),
+    (
+        REMOTE_TOKEN_HASH_MIGRATION,
+        include_str!("../../migrations/0036_remote_device_token_hash.sql"),
+    ),
+    (
+        37,
+        include_str!("../../migrations/0037_controller_credentials.sql"),
+    ),
 ];
+
+/// The migration that replaces each paired device's plaintext bridge token with its SHA-256. The
+/// runner scrubs the freed pages and the write-ahead log around it so the plaintext does not
+/// survive in the file.
+const REMOTE_TOKEN_HASH_MIGRATION: i64 = 36;
 
 /// Unreviewed playbook drafts older than this are swept (opportunistically, on save/list) -
 /// an unapproved draft is a proposal, not knowledge, and stale proposals shouldn't pile up.
@@ -126,6 +139,48 @@ pub struct Store {
     /// STALL INSTRUMENTATION. The job the worker thread is running right now, named by the type of
     /// its closure, which carries the `Store` method that created it.
     running: std::sync::Arc<std::sync::Mutex<&'static str>>,
+    /// The two session label tables, read in full on every fleet refresh and written only when a
+    /// label changes, so they are answered from memory between writes.
+    labels: std::sync::Arc<LabelCache>,
+    generated_labels: std::sync::Arc<LabelCache>,
+}
+
+/// An in-memory copy of one session label table. Only the `Store` methods that write the table
+/// invalidate it, and every write to those tables goes through them.
+///
+/// A read that started before a write must not refill the copy with what it read, so a write
+/// bumps `generation` and a read keeps its result only if the generation it started under is
+/// still current.
+#[derive(Default)]
+struct LabelCache {
+    state: std::sync::Mutex<(u64, Option<std::collections::HashMap<String, String>>)>,
+}
+
+impl LabelCache {
+    fn state(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (u64, Option<std::collections::HashMap<String, String>>)> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The cached table, or the generation a read must start under to fill it.
+    fn get(&self) -> std::result::Result<std::collections::HashMap<String, String>, u64> {
+        let state = self.state();
+        state.1.clone().ok_or(state.0)
+    }
+
+    fn fill(&self, generation: u64, table: &std::collections::HashMap<String, String>) {
+        let mut state = self.state();
+        if state.0 == generation {
+            state.1 = Some(table.clone());
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.state();
+        state.0 = state.0.wrapping_add(1);
+        state.1 = None;
+    }
 }
 
 /// STALL INSTRUMENTATION. Reports a store call that waited longer than [`SLOW_CALL_MS`] for the
@@ -148,8 +203,15 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                crate::private_fs::create_dir_all(parent)?;
             }
+        }
+        // Paired devices' bridge tokens live in this file. SQLite would create it readable by
+        // everyone, and it gives the `-wal` and `-shm` files it creates later the database's own
+        // mode, so the database is made owner only before SQLite ever opens it.
+        crate::private_fs::ensure_private_file(path)?;
+        for file in crate::private_fs::database_files(path) {
+            crate::private_fs::restrict_file(&file)?;
         }
         let path = path.to_path_buf();
         Self::spawn(move || Connection::open(&path))
@@ -184,16 +246,34 @@ impl Store {
                     return;
                 }
                 let _ = init_tx.send(Ok(()));
+                let exit_guard = StoreThreadExit;
                 while let Ok(job) = rx.recv() {
-                    job(&mut conn);
+                    run_job(job, &mut conn);
                     worker_depth.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                // Every handle is gone: an orderly shutdown, not a failure.
+                std::mem::forget(exit_guard);
             })
             .map_err(Error::Io)?;
         init_rx
             .recv()
             .map_err(|_| Error::Other("store thread exited during init".into()))??;
-        Ok(Store { tx, depth, running })
+        Ok(Store {
+            tx,
+            depth,
+            running,
+            labels: Default::default(),
+            generated_labels: Default::default(),
+        })
+    }
+
+    /// Run a job on the store thread and wait for it, discarding nothing: used by tests to drive
+    /// the worker with a job that misbehaves.
+    #[cfg(test)]
+    fn run_raw(&self, job: Job) {
+        self.depth
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.tx.send(job).expect("store thread is running");
     }
 
     /// FIRST-CHAT-OPEN INSTRUMENTATION. How many jobs are waiting for the single store worker
@@ -539,6 +619,18 @@ impl Store {
         worktree_path: String,
     ) -> Result<LaneId> {
         self.call(move |c| {
+            // Look first. An insert that conflicts still takes a number from the
+            // AUTOINCREMENT sequence, and this runs for every lane on every fleet read.
+            let existing: Option<LaneId> = c
+                .query_row(
+                    "SELECT id FROM lanes WHERE repo_id = ?1 AND worktree_path = ?2",
+                    params![repo_id, worktree_path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                return Ok(id);
+            }
             c.execute(
                 "INSERT INTO lanes(repo_id, worktree_path, pinned, created_at)
                  VALUES(?1, ?2, 0, ?3)
@@ -623,14 +715,25 @@ impl Store {
         .await
     }
 
-    /// Return an existing named credential or mint a new one, refusing new names at the device cap
-    /// rather than evicting live credentials.
-    pub async fn remote_device_pair(&self, name: &str) -> Result<RemoteDevice> {
+    /// Mint a bridge token for the named device and store only its SHA-256. A new name is refused at
+    /// the device cap rather than evicting a live credential. An existing name cannot have its token
+    /// shown again, because only the hash is kept, so it gets a fresh token that replaces the old
+    /// one (`rotated` is true) and the old token stops authenticating.
+    pub async fn remote_device_pair(&self, name: &str) -> Result<RemotePairing> {
         let name = name.to_string();
         self.call(move |c| {
-            // Existing device: return it as-is (a stable QR for the same phone).
-            if let Some(dev) = remote_device_by_name(c, &name)? {
-                return Ok(dev);
+            let token = generate_remote_token();
+            let token_hash = hash_identity_token(&token);
+            if let Some(device) = remote_device_by_name(c, &name)? {
+                c.execute(
+                    "UPDATE remote_devices SET token_hash = ?2 WHERE name = ?1",
+                    params![name, token_hash],
+                )?;
+                return Ok(RemotePairing {
+                    device,
+                    token,
+                    rotated: true,
+                });
             }
             let count: i64 = c.query_row("SELECT COUNT(*) FROM remote_devices", [], |r| r.get(0))?;
             if count as usize >= MAX_REMOTE_DEVICES {
@@ -639,19 +742,32 @@ impl Store {
                 )));
             }
             let now = Utc::now();
-            let token = generate_remote_token();
             c.execute(
-                "INSERT INTO remote_devices(name, token, role, created_at, last_seen_at)
+                "INSERT INTO remote_devices(name, token_hash, role, created_at, last_seen_at)
                  VALUES(?1, ?2, 'full', ?3, NULL)",
-                params![name, token, to_iso(&now)],
+                params![name, token_hash, to_iso(&now)],
             )?;
-            Ok(RemoteDevice {
-                name,
+            // Read the row back so the returned record matches what later reads see (the stored
+            // timestamp has second precision).
+            let device = remote_device_by_name(c, &name)?
+                .ok_or_else(|| Error::Other("paired device vanished".into()))?;
+            Ok(RemotePairing {
+                device,
                 token,
-                role: "full".into(),
-                created_at: now,
-                last_seen_at: None,
+                rotated: false,
             })
+        })
+        .await
+    }
+
+    /// The SHA-256 (lowercase hex) of every paired device's token with the device's name, for the
+    /// bridge's authentication cache.
+    pub async fn remote_device_token_hashes(&self) -> Result<Vec<(String, String)>> {
+        self.call(|c| {
+            let mut stmt =
+                c.prepare("SELECT token_hash, name FROM remote_devices ORDER BY created_at, id")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            collect(rows)
         })
         .await
     }
@@ -660,7 +776,7 @@ impl Store {
     pub async fn remote_device_list(&self) -> Result<Vec<RemoteDevice>> {
         self.call(|c| {
             let mut stmt = c.prepare(
-                "SELECT name, token, role, created_at, last_seen_at FROM remote_devices \
+                "SELECT name, role, created_at, last_seen_at FROM remote_devices \
                  ORDER BY created_at, id",
             )?;
             let rows = stmt.query_map([], remote_device_from_row)?;
@@ -758,8 +874,9 @@ impl Store {
     /// Transcript-backed external sessions use their session id; managed sessions use a
     /// namespaced tmux-window identity so transcript-less backends can be labelled too.
     pub async fn set_session_label(&self, session_id: String, label: Option<String>) -> Result<()> {
-        self.call(move |c| {
-            match label {
+        let written = self
+            .call(move |c| {
+                match label {
                 Some(l) => c.execute(
                     "INSERT INTO session_labels(session_id, label, updated_at) VALUES(?1, ?2, ?3)
                      ON CONFLICT(session_id) DO UPDATE SET label = ?2, updated_at = ?3",
@@ -770,25 +887,36 @@ impl Store {
                     params![session_id],
                 )?,
             };
-            Ok(())
-        })
-        .await
+                Ok(())
+            })
+            .await;
+        // Invalidated whether or not the write succeeded: a failure says nothing certain about
+        // what the table now holds.
+        self.labels.invalidate();
+        written
     }
 
     /// All session labels, as opaque session identity -> label.
     pub async fn list_session_labels(&self) -> Result<std::collections::HashMap<String, String>> {
-        self.call(|c| {
-            let mut stmt = c.prepare("SELECT session_id, label FROM session_labels")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let mut out = std::collections::HashMap::new();
-            for row in rows {
-                let (k, v) = row?;
-                out.insert(k, v);
-            }
-            Ok(out)
-        })
-        .await
+        let generation = match self.labels.get() {
+            Ok(table) => return Ok(table),
+            Err(generation) => generation,
+        };
+        let table = self
+            .call(|c| {
+                let mut stmt = c.prepare("SELECT session_id, label FROM session_labels")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = std::collections::HashMap::new();
+                for row in rows {
+                    let (k, v) = row?;
+                    out.insert(k, v);
+                }
+                Ok(out)
+            })
+            .await?;
+        self.labels.fill(generation, &table);
+        Ok(table)
     }
 
     /// Persist a lane's manual agent-tab ordering: `ordered_session_ids` are assigned dense
@@ -841,45 +969,59 @@ impl Store {
         session_id: String,
         label: String,
     ) -> Result<()> {
-        self.call(move |c| {
-            c.execute(
-                "INSERT INTO session_generated_labels(session_id, label, created_at) VALUES(?1, ?2, ?3)
-                 ON CONFLICT(session_id) DO UPDATE SET label = ?2, created_at = ?3",
-                params![session_id, label, to_iso(&Utc::now())],
-            )?;
-            Ok(())
-        })
-        .await
+        let written = self
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO session_generated_labels(session_id, label, created_at) VALUES(?1, ?2, ?3)
+                     ON CONFLICT(session_id) DO UPDATE SET label = ?2, created_at = ?3",
+                    params![session_id, label, to_iso(&Utc::now())],
+                )?;
+                Ok(())
+            })
+            .await;
+        self.generated_labels.invalidate();
+        written
     }
 
     /// Clear a generated label before a reused tmux slot is assigned to a new agent.
     pub async fn clear_session_generated_label(&self, session_id: String) -> Result<()> {
-        self.call(move |c| {
-            c.execute(
-                "DELETE FROM session_generated_labels WHERE session_id = ?1",
-                params![session_id],
-            )?;
-            Ok(())
-        })
-        .await
+        let written = self
+            .call(move |c| {
+                c.execute(
+                    "DELETE FROM session_generated_labels WHERE session_id = ?1",
+                    params![session_id],
+                )?;
+                Ok(())
+            })
+            .await;
+        self.generated_labels.invalidate();
+        written
     }
 
     /// All auto-generated session labels, as opaque session identity -> label.
     pub async fn list_session_generated_labels(
         &self,
     ) -> Result<std::collections::HashMap<String, String>> {
-        self.call(|c| {
-            let mut stmt = c.prepare("SELECT session_id, label FROM session_generated_labels")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let mut out = std::collections::HashMap::new();
-            for row in rows {
-                let (k, v) = row?;
-                out.insert(k, v);
-            }
-            Ok(out)
-        })
-        .await
+        let generation = match self.generated_labels.get() {
+            Ok(table) => return Ok(table),
+            Err(generation) => generation,
+        };
+        let table = self
+            .call(|c| {
+                let mut stmt =
+                    c.prepare("SELECT session_id, label FROM session_generated_labels")?;
+                let rows =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                let mut out = std::collections::HashMap::new();
+                for row in rows {
+                    let (k, v) = row?;
+                    out.insert(k, v);
+                }
+                Ok(out)
+            })
+            .await?;
+        self.generated_labels.fill(generation, &table);
+        Ok(table)
     }
 
     /// Mint a restricted MCP token while preserving existing tokens only for a verified matching
@@ -897,7 +1039,7 @@ impl Store {
                 let previous_fingerprint: Option<String> = c
                     .query_row(
                         "SELECT process_fingerprint FROM mcp_identities
-                         WHERE window = ?1 AND revoked_at IS NULL
+                         WHERE window = ?1 AND revoked_at IS NULL AND role = 'agent'
                          ORDER BY created_at DESC LIMIT 1",
                         params![window],
                         |row| row.get::<_, Option<String>>(0),
@@ -909,7 +1051,7 @@ impl Store {
                 if !same_process {
                     c.execute(
                         "UPDATE mcp_identities SET revoked_at = ?2
-                         WHERE window = ?1 AND revoked_at IS NULL",
+                         WHERE window = ?1 AND revoked_at IS NULL AND role = 'agent'",
                         params![window, to_iso(&Utc::now())],
                     )?;
                 }
@@ -963,7 +1105,8 @@ impl Store {
         self.call(move |c| {
             let result = c.query_row(
                 "SELECT address, lane_id, slot, window, session_id, agent_kind
-                 FROM mcp_identities WHERE token_hash = ?1 AND revoked_at IS NULL",
+                 FROM mcp_identities
+                 WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'agent'",
                 params![token_hash],
                 resolved_address_from_row,
             );
@@ -976,6 +1119,132 @@ impl Store {
         .await
     }
 
+    /// Mint a controller credential: the identity a controller's MCP bridge presents so the
+    /// daemon serves it as the controller. Stored hashed beside worker identities, under a role
+    /// of its own, so a controller token never resolves as a worker identity or the reverse.
+    /// Minting for a window revokes that window's earlier controller credentials.
+    pub async fn create_controller_credential(
+        &self,
+        lane_id: Option<LaneId>,
+        window: Option<String>,
+        max_actions: u64,
+        unattended: bool,
+    ) -> Result<String> {
+        let token = random_hex(32);
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            let now = to_iso(&Utc::now());
+            if let Some(window) = &window {
+                c.execute(
+                    "UPDATE mcp_identities SET revoked_at = ?2
+                     WHERE window = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                    params![window, now],
+                )?;
+            }
+            c.execute(
+                "INSERT INTO mcp_identities(
+                    token_hash, address, lane_id, window, role, max_actions, unattended,
+                    created_at
+                 ) VALUES(?1, 'repomind', ?2, ?3, 'controller', ?4, ?5, ?6)",
+                params![
+                    token_hash,
+                    lane_id,
+                    window,
+                    max_actions as i64,
+                    unattended as i64,
+                    now,
+                ],
+            )?;
+            Ok(())
+        })
+        .await?;
+        Ok(token)
+    }
+
+    /// Bind a controller credential to the window it was launched into, once that window
+    /// exists, so stopping the window revokes it. Earlier controller credentials for the same
+    /// window are revoked.
+    pub async fn set_controller_credential_window(
+        &self,
+        token: String,
+        window: String,
+    ) -> Result<()> {
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            c.execute(
+                "UPDATE mcp_identities SET revoked_at = ?3
+                 WHERE window = ?2 AND revoked_at IS NULL AND role = 'controller'
+                   AND token_hash <> ?1",
+                params![token_hash, window, to_iso(&Utc::now())],
+            )?;
+            c.execute(
+                "UPDATE mcp_identities SET window = ?2
+                 WHERE token_hash = ?1 AND role = 'controller'",
+                params![token_hash, window],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Resolve a plaintext controller credential. `None` for an unknown, revoked or worker token.
+    pub async fn resolve_controller_credential(
+        &self,
+        token: String,
+    ) -> Result<Option<ControllerCredential>> {
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            c.query_row(
+                "SELECT token_hash, lane_id, window, max_actions, unattended
+                 FROM mcp_identities
+                 WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                params![token_hash],
+                |row| {
+                    Ok(ControllerCredential {
+                        key: row.get(0)?,
+                        lane_id: row.get(1)?,
+                        window: row.get(2)?,
+                        max_actions: row.get::<_, Option<i64>>(3)?.map(|n| n.max(0) as u64),
+                        unattended: row.get::<_, i64>(4)? != 0,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Revoke one controller credential, e.g. when the headless run it was minted for ends.
+    pub async fn revoke_controller_credential(&self, token: String) -> Result<()> {
+        let token_hash = hash_identity_token(&token);
+        self.call(move |c| {
+            c.execute(
+                "UPDATE mcp_identities SET revoked_at = ?2
+                 WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                params![token_hash, to_iso(&Utc::now())],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Whether a previously resolved controller credential (`token_hash`) is still unrevoked.
+    pub async fn is_controller_credential_active(&self, token_hash: String) -> Result<bool> {
+        self.call(move |c| {
+            let active: Option<i64> = c
+                .query_row(
+                    "SELECT 1 FROM mcp_identities
+                     WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                    params![token_hash],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(active.is_some())
+        })
+        .await
+    }
+
     pub async fn revoke_mcp_identity_for_window(&self, window: String) -> Result<()> {
         self.call(move |c| {
             c.execute(
@@ -983,6 +1252,82 @@ impl Store {
                  WHERE window = ?1 AND revoked_at IS NULL",
                 params![window, to_iso(&Utc::now())],
             )?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn execute_sql_for_test(&self, sql: String) -> Result<()> {
+        self.call(move |c| {
+            c.execute_batch(&sql)?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn active_controller_credential_count_for_test(&self) -> Result<i64> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM mcp_identities
+                 WHERE role = 'controller' AND revoked_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn active_mcp_identity_count_for_test(&self) -> Result<i64> {
+        self.call(move |c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM mcp_identities WHERE revoked_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .await
+    }
+
+    /// Snapshot `(token_hash, window)` for all active window-bound controller credentials.
+    pub async fn active_window_bound_controller_credentials(
+        &self,
+    ) -> Result<Vec<(String, String)>> {
+        self.call(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT token_hash, window FROM mcp_identities
+                 WHERE role = 'controller' AND revoked_at IS NULL AND window IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .filter_map(std::result::Result::ok)
+                .collect();
+            Ok(rows)
+        })
+        .await
+    }
+
+    /// Revoke only the specified active controller credential hashes.
+    pub async fn revoke_controller_credential_hashes(
+        &self,
+        token_hashes: Vec<String>,
+    ) -> Result<()> {
+        if token_hashes.is_empty() {
+            return Ok(());
+        }
+        self.call(move |c| {
+            let now = to_iso(&Utc::now());
+            for token_hash in token_hashes {
+                c.execute(
+                    "UPDATE mcp_identities SET revoked_at = ?2
+                     WHERE token_hash = ?1 AND revoked_at IS NULL AND role = 'controller'",
+                    params![token_hash, now],
+                )?;
+            }
             Ok(())
         })
         .await
@@ -2350,9 +2695,55 @@ impl Store {
     }
 }
 
+/// Runs one job, containing a panic inside it.
+///
+/// Every read and write in the daemon goes through this one thread. A panic that unwound out of
+/// the loop ended the thread, after which every store call failed for the life of the process
+/// while the socket kept accepting connections: a daemon that looks alive and can do nothing.
+/// The job's caller sees its reply channel close and gets an error; everyone else carries on.
+///
+/// A panic part way through a transaction leaves it open on the shared connection, where it
+/// would swallow every later write. It is rolled back before the next job runs.
+fn run_job(job: Job, conn: &mut Connection) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(conn)));
+    if let Err(panic) = outcome {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic payload".to_string());
+        tracing::error!(%message, "store job panicked; the store thread continues");
+        if !conn.is_autocommit() {
+            if let Err(error) = conn.execute_batch("ROLLBACK") {
+                tracing::error!(%error, "could not roll back the panicked job's transaction");
+            }
+        }
+    }
+}
+
+/// Dropped only if the store thread leaves its loop by unwinding, which [`run_job`] is there to
+/// prevent. Without a store the daemon cannot serve anything it holds, and it would not say so:
+/// the socket stays up and every request fails. Exit instead, loudly, so whatever supervises the
+/// process starts a working one.
+struct StoreThreadExit;
+
+impl Drop for StoreThreadExit {
+    fn drop(&mut self) {
+        tracing::error!("store thread died; exiting so the daemon can be restarted");
+        eprintln!("repomon: store thread died; exiting so the daemon can be restarted");
+        std::process::exit(70);
+    }
+}
+
 fn init(conn: &mut Connection) -> Result<()> {
+    // `synchronous = NORMAL` under WAL syncs at checkpoints instead of on every commit. A commit
+    // still cannot corrupt the database; a power cut can lose the last few transactions, which
+    // for this store means a cursor or a label written twice. What it buys is that a commit no
+    // longer waits on a disk flush on the one thread that also serves every read: on a machine
+    // whose disk is busy, that flush is what `lane.list` and the liveness probe queued behind.
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA busy_timeout = 5000;",
     )?;
@@ -2360,7 +2751,32 @@ fn init(conn: &mut Connection) -> Result<()> {
 }
 
 fn run_migrations(conn: &mut Connection) -> Result<()> {
+    // Migrations that convert stored secrets call this to hash them in SQL.
+    conn.create_scalar_function(
+        "repomon_sha256_hex",
+        1,
+        rusqlite::functions::FunctionFlags::SQLITE_UTF8
+            | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| Ok(hash_identity_token(&ctx.get::<String>(0)?)),
+    )?;
     let current: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let latest = MIGRATIONS.last().map(|(v, _)| *v).unwrap_or(0);
+    if current > latest {
+        return Err(Error::Other(format!(
+            "database schema version {current} is newer than this repomon binary supports \
+             (max {latest}); upgrade repomon or restore a backup created before upgrading"
+        )));
+    }
+    let scrub = current < REMOTE_TOKEN_HASH_MIGRATION;
+    let secure_delete_before: i64 = if scrub {
+        let before = conn.pragma_query_value(None, "secure_delete", |r| r.get(0))?;
+        // Overwrite the pages the dropped plaintext table frees instead of leaving its bytes in
+        // the free list.
+        conn.pragma_update(None, "secure_delete", true)?;
+        before
+    } else {
+        0
+    };
     for (target, sql) in MIGRATIONS {
         if current < *target {
             let tx = conn.transaction()?;
@@ -2368,6 +2784,26 @@ fn run_migrations(conn: &mut Connection) -> Result<()> {
             tx.pragma_update(None, "user_version", target)?;
             tx.commit()?;
         }
+    }
+    if scrub {
+        conn.pragma_update(None, "secure_delete", secure_delete_before)?;
+        // Older frames of the write-ahead log can still hold the plaintext pages; fold the log
+        // into the database and truncate it. A no-op for a database that is not in WAL mode.
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+    }
+    Ok(())
+}
+
+/// Test support: create a database at `path` migrated only up to schema `version`, the way a
+/// release that stopped there left it, so upgrade tests can seed old-format rows before opening
+/// it with [`Store::open`].
+#[cfg(any(test, feature = "test-support"))]
+pub fn create_at_schema_version(path: &Path, version: i64) -> Result<()> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    for (target, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= version) {
+        conn.execute_batch(sql)?;
+        conn.pragma_update(None, "user_version", target)?;
     }
     Ok(())
 }
@@ -2434,6 +2870,12 @@ fn random_hex(bytes: usize) -> String {
     let mut value = vec![0u8; bytes];
     getrandom::fill(&mut value).expect("OS entropy source");
     value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The SHA-256 (lowercase hex) under which a paired device's bridge token is stored. The bridge
+/// hashes a presented token with this and compares the result against the stored hashes.
+pub fn remote_token_hash(token: &str) -> String {
+    hash_identity_token(token)
 }
 
 fn hash_identity_token(token: &str) -> String {
@@ -2877,17 +3319,16 @@ fn oid_col(row: &Row, idx: usize) -> rusqlite::Result<gix::ObjectId> {
 fn remote_device_from_row(r: &Row) -> rusqlite::Result<RemoteDevice> {
     Ok(RemoteDevice {
         name: r.get(0)?,
-        token: r.get(1)?,
-        role: r.get(2)?,
-        created_at: dt_col(r, 3)?,
-        last_seen_at: opt_dt_col(r, 4)?,
+        role: r.get(1)?,
+        created_at: dt_col(r, 2)?,
+        last_seen_at: opt_dt_col(r, 3)?,
     })
 }
 
 /// Look up a single remote device by its unique name, if present.
 fn remote_device_by_name(c: &Connection, name: &str) -> rusqlite::Result<Option<RemoteDevice>> {
     match c.query_row(
-        "SELECT name, token, role, created_at, last_seen_at FROM remote_devices WHERE name = ?1",
+        "SELECT name, role, created_at, last_seen_at FROM remote_devices WHERE name = ?1",
         params![name],
         remote_device_from_row,
     ) {
@@ -3128,6 +3569,63 @@ mod tests {
         );
     }
     use super::*;
+
+    #[tokio::test]
+    async fn a_panicking_job_does_not_end_the_store_thread() {
+        let s = Store::open_in_memory().unwrap();
+        s.run_raw(Box::new(|_conn| {
+            panic!("a store job panicked (expected in this test)")
+        }));
+        // Every later call used to fail with "store thread closed" for the life of the process.
+        assert!(s.list_repos().await.unwrap().is_empty());
+        s.add_repo(PathBuf::from("/after"), "after".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(s.list_repos().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_job_that_panics_mid_transaction_does_not_leave_it_open() {
+        let s = Store::open_in_memory().unwrap();
+        s.run_raw(Box::new(|conn| {
+            conn.execute_batch("BEGIN").unwrap();
+            conn.execute(
+                "INSERT INTO repos(path, name, added_at) VALUES('/ghost', 'ghost', '2024-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            panic!("a store job panicked inside a transaction (expected in this test)");
+        }));
+
+        // Left open, that transaction would swallow every later write on the one connection.
+        assert!(s.call(|c| Ok(c.is_autocommit())).await.unwrap());
+        s.add_repo(PathBuf::from("/real"), "real".into(), None)
+            .await
+            .unwrap();
+        let repos = s.list_repos().await.unwrap();
+        assert_eq!(
+            repos.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["real"],
+            "the half-finished write is rolled back, the later one commits"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_store_runs_wal_with_normal_synchronous() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("store.db")).unwrap();
+        let (journal, synchronous) = s
+            .call(|c| {
+                let journal: String = c.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+                let synchronous: i64 = c.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+                Ok((journal, synchronous))
+            })
+            .await
+            .unwrap();
+        assert_eq!(journal, "wal");
+        // 1 is NORMAL: commits no longer wait on a disk flush on the thread that serves reads.
+        assert_eq!(synchronous, 1);
+    }
     use crate::agent::supervision::{DialogClass, PolicyAction, PolicySource};
 
     fn oid(n: u8) -> gix::ObjectId {
@@ -3163,21 +3661,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_device_pair_mints_or_returns() {
+    async fn remote_device_pair_mints_then_rotates_and_stores_only_a_hash() {
         let s = store().await;
         let a = s.remote_device_pair("phone").await.unwrap();
-        assert_eq!(a.name, "phone");
-        assert_eq!(a.role, "full");
+        assert_eq!(a.device.name, "phone");
+        assert_eq!(a.device.role, "full");
+        assert!(!a.rotated);
         assert!(a.token.len() >= 32, "token is 32+ bytes of entropy");
-        assert!(a.last_seen_at.is_none());
-        // Re-pairing the SAME name returns the identical row (a stable QR), no new insert.
+        assert!(a.device.last_seen_at.is_none());
+        assert_eq!(
+            s.remote_device_token_hashes().await.unwrap(),
+            vec![(remote_token_hash(&a.token), "phone".to_string())],
+            "only the hash of the token is stored"
+        );
+
+        // Re-pairing the same name cannot re-show the token, so it issues a new one in place: the
+        // old hash is gone, no second row is added, and the device keeps its creation time.
         let again = s.remote_device_pair("phone").await.unwrap();
-        assert_eq!(a.token, again.token);
+        assert!(again.rotated);
+        assert_ne!(a.token, again.token);
+        assert_eq!(again.device.created_at, a.device.created_at);
+        assert_eq!(
+            s.remote_device_token_hashes().await.unwrap(),
+            vec![(remote_token_hash(&again.token), "phone".to_string())]
+        );
         assert_eq!(s.remote_device_list().await.unwrap().len(), 1);
 
         let b = s.remote_device_pair("ipad").await.unwrap();
-        assert_ne!(a.token, b.token);
+        assert!(!b.rotated);
+        assert_ne!(again.token, b.token);
         assert_eq!(s.remote_device_list().await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn remote_token_hash_is_lowercase_hex_sha256() {
+        // The well-known SHA-256 of "abc".
+        assert_eq!(
+            remote_token_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// The owner's already paired phone must keep connecting after an upgrade: a database written
+    /// before the hashing migration, holding a plaintext token, is converted in place and the
+    /// original token still matches.
+    #[tokio::test]
+    async fn plaintext_device_tokens_are_hashed_in_place_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repomon.db");
+        let token = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        {
+            create_at_schema_version(&path, REMOTE_TOKEN_HASH_MIGRATION - 1).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO remote_devices(name, token, role, created_at, last_seen_at)
+                 VALUES('phone', ?1, 'full', '2026-11-01T10:00:00Z', '2026-12-01T09:30:00Z')",
+                params![token],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO remote_devices(name, token, role, created_at, last_seen_at)
+                 VALUES('ipad', 'second-device-token', 'full', '2026-11-02T10:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let s = Store::open(&path).unwrap();
+        let hashes = s.remote_device_token_hashes().await.unwrap();
+        assert_eq!(
+            hashes,
+            vec![
+                (remote_token_hash(token), "phone".to_string()),
+                (remote_token_hash("second-device-token"), "ipad".to_string()),
+            ]
+        );
+        // Authenticating the way the bridge does: hash the presented token, match the stored hash.
+        let presented = remote_token_hash(token);
+        assert_eq!(
+            hashes
+                .iter()
+                .find(|(h, _)| *h == presented)
+                .map(|(_, n)| n.as_str()),
+            Some("phone")
+        );
+        let devices = s.remote_device_list().await.unwrap();
+        assert_eq!(devices[0].name, "phone");
+        assert!(devices[0].last_seen_at.is_some(), "metadata survives");
+        // A rotation after the upgrade still works on the converted row.
+        let rotated = s.remote_device_pair("phone").await.unwrap();
+        assert!(rotated.rotated);
+        // Pairing a new device after the upgrade does not collide with a carried-over id.
+        assert!(!s.remote_device_pair("laptop").await.unwrap().rotated);
+        drop(s);
+
+        let conn = Connection::open(&path).unwrap();
+        let plaintext_column: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('remote_devices') WHERE name = 'token'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(plaintext_column, 0, "the plaintext column is gone");
+        drop(conn);
+        // Neither the database nor its write-ahead log keeps the plaintext bytes.
+        for file in crate::private_fs::database_files(&path) {
+            if let Ok(bytes) = std::fs::read(&file) {
+                for needle in [token, "second-device-token"] {
+                    assert!(
+                        !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                        "{} still holds a plaintext token",
+                        file.display()
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3519,6 +4118,37 @@ mod tests {
         assert_eq!(s2.list_repos().await.unwrap().len(), 1);
     }
 
+    /// The database holds paired devices' bridge tokens: it and the files SQLite keeps beside
+    /// it must not be readable by other accounts, whether created now or by an older release.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_database_and_its_wal_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let path = data.join("repomon.db");
+        let s = Store::open(&path).unwrap();
+        s.add_repo(PathBuf::from("/code/x"), "x".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(mode(&data), 0o700, "a directory created for the database");
+        let [db, wal, shm] = crate::private_fs::database_files(&path);
+        assert_eq!(mode(&db), 0o600);
+        // WAL mode keeps both companions on disk while the connection is open.
+        assert!(wal.exists() && shm.exists(), "expected WAL companions");
+        assert_eq!(mode(&wal), 0o600);
+        assert_eq!(mode(&shm), 0o600);
+        drop(s);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // A database left world-readable by an older release is tightened on the next open.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let s = Store::open(&path).unwrap();
+        assert_eq!(mode(&db), 0o600);
+        assert_eq!(s.list_repos().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn repo_crud() {
         let s = store().await;
@@ -3582,6 +4212,15 @@ mod tests {
                  created_at    TEXT NOT NULL,
                  agent_kind    TEXT,
                  UNIQUE(repo_id, worktree_path)
+             );
+             -- Every version-10 database has this table from migration 6; migration 36 rebuilds it.
+             CREATE TABLE remote_devices (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 name         TEXT NOT NULL UNIQUE,
+                 token        TEXT NOT NULL UNIQUE,
+                 role         TEXT NOT NULL DEFAULT 'full',
+                 created_at   TEXT NOT NULL,
+                 last_seen_at TEXT
              );
              PRAGMA user_version = 10;",
         )
@@ -3752,6 +4391,62 @@ mod tests {
         );
     }
 
+    /// Labels are served from memory between writes, and every write, through any clone of the
+    /// store, is seen by the next read.
+    #[tokio::test]
+    async fn session_labels_are_cached_until_a_write_through_any_handle() {
+        let s = store().await;
+        let other = s.clone();
+        assert!(s.list_session_labels().await.unwrap().is_empty());
+        assert!(s.list_session_generated_labels().await.unwrap().is_empty());
+
+        other
+            .set_session_label("sid-1".into(), Some("first".into()))
+            .await
+            .unwrap();
+        assert_eq!(s.list_session_labels().await.unwrap()["sid-1"], "first");
+        other
+            .set_session_label("sid-1".into(), Some("second".into()))
+            .await
+            .unwrap();
+        assert_eq!(s.list_session_labels().await.unwrap()["sid-1"], "second");
+        other.set_session_label("sid-1".into(), None).await.unwrap();
+        assert!(s.list_session_labels().await.unwrap().is_empty());
+
+        other
+            .set_session_generated_label("win:lane-1".into(), "slug".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            s.list_session_generated_labels().await.unwrap()["win:lane-1"],
+            "slug"
+        );
+        other
+            .clear_session_generated_label("win:lane-1".into())
+            .await
+            .unwrap();
+        assert!(s.list_session_generated_labels().await.unwrap().is_empty());
+    }
+
+    /// A read that began before a write must not put what it read back into the cache.
+    #[test]
+    fn a_label_read_that_raced_a_write_does_not_refill_the_cache() {
+        let cache = LabelCache::default();
+        let started = cache.get().unwrap_err();
+        cache.invalidate();
+        cache.fill(
+            started,
+            &std::collections::HashMap::from([("k".into(), "old".into())]),
+        );
+        assert!(cache.get().is_err(), "the stale read was cached");
+        let current = cache.get().unwrap_err();
+        cache.fill(
+            current,
+            &std::collections::HashMap::from([("k".into(), "new".into())]),
+        );
+        assert_eq!(cache.get().unwrap()["k"], "new");
+    }
+
     #[tokio::test]
     async fn repo_order_and_label_round_trip() {
         let s = store().await;
@@ -3811,6 +4506,28 @@ mod tests {
             s.set_repo_label(9999, Some("x".into())).await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn looking_up_a_known_lane_does_not_use_up_lane_ids() {
+        let s = store().await;
+        let r = s
+            .add_repo(PathBuf::from("/code/a"), "a".into(), None)
+            .await
+            .unwrap();
+        let first = s.get_or_create_lane(r.id, "/code/a".into()).await.unwrap();
+        for _ in 0..50 {
+            s.get_or_create_lane(r.id, "/code/a".into()).await.unwrap();
+        }
+        let next = s
+            .get_or_create_lane(r.id, "/code/a-wt/feat".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            next,
+            first + 1,
+            "fifty lookups of a known lane must not move the id sequence"
+        );
     }
 
     #[tokio::test]

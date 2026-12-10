@@ -19,11 +19,15 @@ vi.mock("../ipc/rpc", async () => {
 /// headroom than the default 1000ms so real timing pressure doesn't read as a false failure.
 const settle = (callback: () => void | Promise<void>) => waitFor(callback, { timeout: 5000 });
 
-beforeAll(() => {
+beforeAll(async () => {
   // jsdom gaps the component hits while rendering panes.
   Element.prototype.scrollIntoView = vi.fn();
   HTMLCanvasElement.prototype.getContext = vi.fn(() => null);
-});
+  // The pane is a lazy chunk (xterm and the chat view with it). Resolve it here, outside any one
+  // test's time budget: on a busy machine the first test otherwise spent its whole five seconds
+  // on the import and timed out before asserting anything.
+  await import("./TerminalPane");
+}, 60_000);
 
 afterEach(() => {
   cleanup();
@@ -242,6 +246,34 @@ describe("TerminalWorkspace multitasking: every selected pane is actually mounte
       expect(visible).toHaveLength(1);
       expect(visible[0].querySelector("section")?.getAttribute("aria-label")).toContain("gemini");
     });
+    dispose();
+  });
+});
+
+describe("TerminalWorkspace: empty layout cells", () => {
+  it("fills the cell a three-pane grid leaves over, and leaves a full grid alone", async () => {
+    const three = mkLane(10, [
+      session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" }),
+      session({ id: 2, agent: "claude-code", tmux_window: "lane-10-2", session_id: "s2" }),
+      session({ id: 3, agent: "opencode", tmux_window: "lane-10-3", session_id: "s3" }),
+    ]);
+    const { dispose } = await mountFleet([three]);
+    await settle(() => expect(visiblePaneWrapperDivs().length).toBe(3));
+    const slot = document.querySelector("[data-testid='workspace-empty-slot']");
+    expect(slot).not.toBeNull();
+    expect(slot?.textContent).toContain("Nothing in this pane");
+    expect(slot?.querySelectorAll("button")).toHaveLength(2);
+    dispose();
+  });
+
+  it("shows no filler when the layout has no empty cell", async () => {
+    const two = mkLane(10, [
+      session({ id: 1, agent: "codex", tmux_window: "lane-10-1", session_id: "s1" }),
+      session({ id: 2, agent: "claude-code", tmux_window: "lane-10-2", session_id: "s2" }),
+    ]);
+    const { dispose } = await mountFleet([two]);
+    await settle(() => expect(visiblePaneWrapperDivs().length).toBe(2));
+    expect(document.querySelector("[data-testid='workspace-empty-slot']")).toBeNull();
     dispose();
   });
 });

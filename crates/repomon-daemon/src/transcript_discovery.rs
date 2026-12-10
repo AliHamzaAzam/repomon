@@ -55,9 +55,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 // Antigravity may record the main checkout while the managed lane lives in a linked worktree.
 // This only widens candidate discovery; it never authorizes a binding without pane evidence.
 fn main_checkout(cwd: &Path) -> Option<PathBuf> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let out = repomon_core::git::read_only_command(cwd)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .output()
         .ok()?;

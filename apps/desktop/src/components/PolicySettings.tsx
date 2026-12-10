@@ -2,6 +2,7 @@ import { For, Show, createSignal, onCleanup, onMount } from "solid-js";
 
 import type { ApprovalRule, PolicyAction, SupervisionConfig } from "../bindings";
 import { daemonCall, subscribeDaemon, type ConfigView } from "../ipc/rpc";
+import { keepDaemonSubscribed } from "../stores/daemonSubscribe";
 import { formatChord } from "../keymap";
 import {
   groupApprovalRules,
@@ -91,26 +92,28 @@ export default function PolicySettings(props: PolicySettingsProps) {
     void loadData();
 
     let active = true;
-    let stopConfig: (() => void) | undefined;
-    void subscribeDaemon((event) => {
-      if (!active) return;
-      if (event.method === "event.config.changed") {
-        const params = event.params as Partial<ConfigView> | null;
-        // Skip while a local edit is still debouncing so we don't clobber unsaved input.
-        if (params?.supervision && !supervisionDebounceTimer) {
-          setSupervision(params.supervision);
+    const subscription = keepDaemonSubscribed(
+      subscribeDaemon,
+      (event) => {
+        if (!active) return;
+        if (event.method === "event.config.changed") {
+          const params = event.params as Partial<ConfigView> | null;
+          // Skip while a local edit is still debouncing so we don't clobber unsaved input.
+          if (params?.supervision && !supervisionDebounceTimer) {
+            setSupervision(params.supervision);
+          }
         }
-      }
-    })
-      .then((unsub) => {
-        if (active) stopConfig = unsub;
-        else unsub();
-      })
-      .catch(() => undefined);
+      },
+      {
+        onRecovered: () => {
+          if (active && !supervisionDebounceTimer) void loadData();
+        },
+      },
+    );
 
     onCleanup(() => {
       active = false;
-      stopConfig?.();
+      subscription.stop();
       if (supervisionSaveTimer) clearTimeout(supervisionSaveTimer);
       if (supervisionDebounceTimer) clearTimeout(supervisionDebounceTimer);
     });
@@ -301,7 +304,7 @@ export default function PolicySettings(props: PolicySettingsProps) {
                   <input
                     type="text"
                     placeholder="Repomon: checking in on this lane."
-                    class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground outline-none placeholder:text-muted/60"
+                    class="focus-ring w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-foreground outline-none placeholder:text-muted"
                     value={sup().nudge_text}
                     onInput={(e) => patchSupervision({ nudge_text: e.currentTarget.value }, true)}
                   />

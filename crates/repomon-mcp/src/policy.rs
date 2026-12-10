@@ -1,12 +1,13 @@
-//! Server-enforced guardrails. These caps are enforced here, in the MCP layer, not merely
-//! requested in the persona prompt - so a confused or runaway orchestrator physically cannot
-//! exceed them. Configured from the environment by the `repomon orchestrate` launcher.
+//! Guardrails the MCP layer enforces in code, not merely requests in the persona prompt:
+//! autonomy, the unattended refusal of merges and deletes, and send dedupe. Configured from the
+//! environment by the launcher.
+//!
+//! Two guardrails moved to the daemon, keyed by the controller's credential so restarting the
+//! bridge resets neither: the action cap, and confirmation of destructive actions, which a human
+//! now gives in Repomon itself rather than by a token this layer handed to the controller.
 
 use std::collections::HashMap;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The `Lane::role` value marking the repomind home lane. Mirrors the daemon's
@@ -51,18 +52,6 @@ impl Autonomy {
     }
 }
 
-/// How long a minted confirmation token remains redeemable before [`Policy::take_confirm`]
-/// refuses it as expired.
-const CONFIRM_TTL: Duration = Duration::from_secs(600);
-
-/// Bind a single-use human confirmation to the exact lane and action flags so approval cannot
-/// authorize another target or variant.
-struct PendingConfirm {
-    lane_id: i64,
-    flags: String,
-    minted: Instant,
-}
-
 /// The runtime guardrails: a fixed configuration plus mutable counters.
 pub struct Policy {
     pub autonomy: Autonomy,
@@ -71,11 +60,7 @@ pub struct Policy {
     /// reports and recommends, never lands or destroys work.
     pub unattended: bool,
     pub max_concurrent_agents: usize,
-    pub max_actions: u64,
-    actions: Mutex<u64>,
     last_send: Mutex<HashMap<i64, (String, Instant)>>,
-    pending_confirms: Mutex<HashMap<String, PendingConfirm>>,
-    confirm_ttl: Duration,
 }
 
 impl Policy {
@@ -85,7 +70,6 @@ impl Policy {
             .map(|s| Autonomy::parse(&s))
             .unwrap_or(Autonomy::Autonomous);
         let max_concurrent_agents = env_usize("REPOMON_MCP_MAX_AGENTS", 4);
-        let max_actions = env_usize("REPOMON_MCP_MAX_ACTIONS", 100) as u64;
         let unattended = std::env::var("REPOMON_MCP_UNATTENDED")
             .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
             .unwrap_or(false);
@@ -93,35 +77,19 @@ impl Policy {
             autonomy,
             unattended,
             max_concurrent_agents,
-            max_actions,
-            actions: Mutex::new(0),
             last_send: Mutex::new(HashMap::new()),
-            pending_confirms: Mutex::new(HashMap::new()),
-            confirm_ttl: CONFIRM_TTL,
         }
     }
 
-    /// Gate a mutating action: refuse in read-only mode, otherwise count it against the
-    /// per-session action cap (a runaway backstop).
-    pub fn record_mutation(&self) -> Result<u64, String> {
+    /// Gate a mutating action: refuse in read-only mode. The action cap is the daemon's, held
+    /// per controller credential, so its refusal arrives as the daemon call's error.
+    pub fn check_mutation(&self) -> Result<(), String> {
         if !self.autonomy.allows_mutation() {
             return Err("autonomy is read-only: this tool only observes. \
                  Report what you see and let the human decide."
                 .into());
         }
-        let mut a = self
-            .actions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *a >= self.max_actions {
-            return Err(format!(
-                "action cap reached ({} actions this session). Pausing for safety: \
-                 summarize progress and check in with the human before continuing.",
-                self.max_actions
-            ));
-        }
-        *a += 1;
-        Ok(*a)
+        Ok(())
     }
 
     /// Rejects destructive controller-lane operations at every autonomy level before confirmation
@@ -154,76 +122,6 @@ impl Policy {
         m.insert(lane, (text.to_string(), Instant::now()));
         Ok(())
     }
-
-    /// Mints a single-use confirmation bound to the exact lane and action flags.
-    pub fn mint_confirm(&self, lane_id: i64, flags: &str) -> String {
-        let token = random_token();
-        let mut m = self
-            .pending_confirms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Prune expired confirmations even when callers only mint tokens, bounding pending state.
-        m.retain(|_, p| p.minted.elapsed() < self.confirm_ttl);
-        m.insert(
-            token.clone(),
-            PendingConfirm {
-                lane_id,
-                flags: flags.to_string(),
-                minted: Instant::now(),
-            },
-        );
-        token
-    }
-
-    /// Redeems an unexpired matching confirmation once, retaining it after mismatched attempts so a
-    /// correct retry remains possible.
-    pub fn take_confirm(&self, token: &str, lane_id: i64, flags: &str) -> Result<(), String> {
-        let mut m = self
-            .pending_confirms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let result = match m.get(token) {
-            None => Err(
-                "confirmation token not recognized (it may already have been used, \
-                 never existed, or the server restarted): re-run without confirm to get a \
-                 fresh impact summary."
-                    .to_string(),
-            ),
-            Some(p) if p.minted.elapsed() >= self.confirm_ttl => Err(
-                "confirmation token expired: re-run without confirm to get a fresh impact \
-                 summary."
-                    .to_string(),
-            ),
-            Some(p) if p.lane_id != lane_id || p.flags != flags => Err(
-                "confirmation token does not match this lane or action: tokens are single-use \
-                 and bound to the exact request that minted them. Re-run without confirm to get \
-                 a fresh impact summary."
-                    .to_string(),
-            ),
-            Some(_) => Ok(()),
-        };
-        if result.is_ok() {
-            m.remove(token);
-        }
-        // Opportunistic cleanup: sweep any other tokens that have expired while we hold the lock,
-        // so a long-lived session's pending-confirm map doesn't grow unbounded.
-        m.retain(|_, p| p.minted.elapsed() < self.confirm_ttl);
-        result
-    }
-}
-
-/// This token prevents accidental confirmation bypass, not adversarial guessing; per-process
-/// entropy and a counter provide distinct inputs.
-fn random_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(nanos ^ counter);
-    format!("{:08x}", hasher.finish() as u32)
 }
 
 fn env_usize(key: &str, default: usize) -> usize {
@@ -237,16 +135,12 @@ fn env_usize(key: &str, default: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn policy(autonomy: Autonomy, max_actions: u64) -> Policy {
+    fn policy(autonomy: Autonomy) -> Policy {
         Policy {
             autonomy,
             unattended: false,
             max_concurrent_agents: 4,
-            max_actions,
-            actions: Mutex::new(0),
             last_send: Mutex::new(HashMap::new()),
-            pending_confirms: Mutex::new(HashMap::new()),
-            confirm_ttl: CONFIRM_TTL,
         }
     }
 
@@ -263,12 +157,12 @@ mod tests {
 
     #[test]
     fn unattended_flag_defaults_off_in_test_policies() {
-        assert!(!policy(Autonomy::Autonomous, 100).unattended);
+        assert!(!policy(Autonomy::Autonomous).unattended);
     }
 
     #[test]
     fn read_only_refuses_mutations() {
-        assert!(policy(Autonomy::ReadOnly, 100).record_mutation().is_err());
+        assert!(policy(Autonomy::ReadOnly).check_mutation().is_err());
     }
 
     /// All structural operations must share the same autonomy gate.
@@ -284,7 +178,7 @@ mod tests {
     /// autonomy level.
     #[test]
     fn controller_lane_refuses_destructive_actions_outright() {
-        let p = policy(Autonomy::Autonomous, 100);
+        let p = policy(Autonomy::Autonomous);
         let err = p
             .refuse_controller_lane(Some("controller"), "deleting")
             .unwrap_err();
@@ -298,117 +192,17 @@ mod tests {
 
     #[test]
     fn an_ordinary_lane_is_not_refused() {
-        let p = policy(Autonomy::Autonomous, 100);
+        let p = policy(Autonomy::Autonomous);
         assert!(p.refuse_controller_lane(None, "deleting").is_ok());
         assert!(p.refuse_controller_lane(Some("worker"), "merging").is_ok());
     }
 
     #[test]
-    fn action_cap_is_a_backstop() {
-        let p = policy(Autonomy::Autonomous, 2);
-        assert!(p.record_mutation().is_ok());
-        assert!(p.record_mutation().is_ok());
-        assert!(p.record_mutation().is_err());
-    }
-
-    #[test]
     fn duplicate_sends_are_suppressed() {
-        let p = policy(Autonomy::Autonomous, 100);
+        let p = policy(Autonomy::Autonomous);
         assert!(p.check_send_dedupe(1, "go").is_ok());
         assert!(p.check_send_dedupe(1, "go").is_err());
         assert!(p.check_send_dedupe(1, "different").is_ok());
         assert!(p.check_send_dedupe(2, "go").is_ok());
-    }
-
-    fn policy_with_ttl(ttl: Duration) -> Policy {
-        Policy {
-            autonomy: Autonomy::Autonomous,
-            unattended: false,
-            max_concurrent_agents: 4,
-            max_actions: 100,
-            actions: Mutex::new(0),
-            last_send: Mutex::new(HashMap::new()),
-            pending_confirms: Mutex::new(HashMap::new()),
-            confirm_ttl: ttl,
-        }
-    }
-
-    #[test]
-    fn confirm_mint_then_take_succeeds_exactly_once() {
-        let p = policy(Autonomy::Autonomous, 100);
-        let token = p.mint_confirm(7, "delete_branch=true");
-        assert_eq!(token.len(), 8);
-        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(p.take_confirm(&token, 7, "delete_branch=true").is_ok());
-        // single-use: redeeming the same token again must fail (no replay).
-        assert!(p.take_confirm(&token, 7, "delete_branch=true").is_err());
-    }
-
-    #[test]
-    fn confirm_rejects_wrong_lane_or_flags_without_consuming_it() {
-        let p = policy(Autonomy::Autonomous, 100);
-        let token = p.mint_confirm(7, "delete_branch=true");
-        // Wrong lane_id: a token minted for lane 7 must not confirm an action on lane 8.
-        assert!(p.take_confirm(&token, 8, "delete_branch=true").is_err());
-        // Wrong flags: a token minted for delete_branch=true must not confirm delete_branch=false.
-        assert!(p.take_confirm(&token, 7, "delete_branch=false").is_err());
-        // A mismatched attempt must not burn the token - the correct binding still works after.
-        assert!(p.take_confirm(&token, 7, "delete_branch=true").is_ok());
-    }
-
-    #[test]
-    fn confirm_rejects_unknown_and_malformed_tokens() {
-        let p = policy(Autonomy::Autonomous, 100);
-        assert!(p.take_confirm("deadbeef", 1, "").is_err());
-        // An empty-string confirm (e.g. a malformed/omitted arg coerced to "") must never match.
-        assert!(p.take_confirm("", 1, "").is_err());
-    }
-
-    #[test]
-    fn confirm_tokens_do_not_cross_lanes() {
-        // A token minted for one lane must never confirm a same-shaped action on another lane,
-        // even with identical flags - this is the cross-lane-reuse bypass the caller must not have.
-        let p = policy(Autonomy::Autonomous, 100);
-        let token_a = p.mint_confirm(1, "delete_branch=false");
-        let token_b = p.mint_confirm(2, "delete_branch=false");
-        assert!(p.take_confirm(&token_a, 2, "delete_branch=false").is_err());
-        assert!(p.take_confirm(&token_b, 1, "delete_branch=false").is_err());
-
-        assert!(p.take_confirm(&token_a, 1, "delete_branch=false").is_ok());
-        assert!(p.take_confirm(&token_b, 2, "delete_branch=false").is_ok());
-    }
-
-    #[test]
-    fn confirm_expires_after_its_ttl() {
-        let p = policy_with_ttl(Duration::from_millis(20));
-        let token = p.mint_confirm(1, "x");
-        std::thread::sleep(Duration::from_millis(60));
-        let err = p.take_confirm(&token, 1, "x").unwrap_err();
-        assert!(
-            err.contains("expired"),
-            "expected an expiry-specific message, got: {err}"
-        );
-    }
-
-    #[test]
-    fn confirm_does_not_expire_before_its_ttl() {
-        let p = policy_with_ttl(Duration::from_secs(600));
-        let token = p.mint_confirm(1, "x");
-        assert!(p.take_confirm(&token, 1, "x").is_ok());
-    }
-
-    #[test]
-    fn mint_confirm_sweeps_expired_entries() {
-        // Mint-only callers must not accumulate expired confirmations indefinitely.
-        let p = policy_with_ttl(Duration::from_millis(20));
-        let _stale = p.mint_confirm(1, "delete_branch=false");
-        std::thread::sleep(Duration::from_millis(60));
-        // This mint should sweep the now-expired entry above rather than let it linger forever.
-        let _fresh = p.mint_confirm(2, "delete_branch=false");
-        let m = p
-            .pending_confirms
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(m.len(), 1, "expired entry should have been swept on mint");
     }
 }

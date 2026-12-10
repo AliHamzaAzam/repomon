@@ -242,6 +242,7 @@ pub fn read_state(path: &Path, worktree_id: WorktreeId) -> Result<WorktreeState>
         prunable: false,
         last_change_at,
         merged: merged_into_default(&repo).unwrap_or(false),
+        last_known: false,
     })
 }
 

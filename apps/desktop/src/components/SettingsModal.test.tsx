@@ -14,6 +14,7 @@ const calls = vi.hoisted(() => ({
 }));
 const state = vi.hoisted(() => ({
   config: null as ConfigView | null,
+  configError: null as string | null,
   doctor: null as SystemDoctorResult | null,
   doctorCalls: 0,
   remoteDevices: [] as Array<{ name: string; role: string; created_at: string; last_seen_at: string | null }>,
@@ -21,7 +22,10 @@ const state = vi.hoisted(() => ({
 
 vi.mock("../ipc/rpc", () => ({
   daemonCall: (method: string, params?: any) => {
-    if (method === "config.get") return Promise.resolve({ ...state.config });
+    if (method === "config.get") {
+      if (state.configError) return Promise.reject(new Error(state.configError));
+      return Promise.resolve({ ...state.config });
+    }
     if (method === "agent.detect") {
       const list = [
         { kind: "claude-code", name: "claude-code", command: "claude", detected: true, custom: false, default: false },
@@ -143,6 +147,7 @@ afterEach(() => {
   cleanup();
   calls.saved = [];
   state.config = { ...config };
+  state.configError = null;
   state.remoteDevices = [];
 });
 
@@ -333,6 +338,8 @@ describe("Settings auto-save persistence", () => {
     expect(screen.getByText("ws://100.121.102.39:7878")).toBeInTheDocument();
     expect(screen.getByText("abcd…wxyz")).toBeInTheDocument();
     expect(screen.getByText("iPhone")).toBeInTheDocument();
+    // Device tokens are stored hashed, so the UI says plainly that they cannot be shown again.
+    expect(screen.getByText(/shown only once, when you pair it, and cannot be shown again/)).toBeInTheDocument();
 
     const toggle = screen.getByRole("switch", { name: "Enable companion bridge" });
     fireEvent.click(toggle);
@@ -689,4 +696,34 @@ it("persists explicit status overrides and can return to detail-driven defaults"
   await waitFor(() => expect(calls.saved[calls.saved.length - 1]).toMatchObject({agent_status_rows:{codex:["rate_limit", "usage_limit", "turn_cost"]}}));
   fireEvent.click(follow);
   await waitFor(() => expect(calls.saved[calls.saved.length - 1]?.agent_status_rows).toEqual({}));
+});
+
+describe("SettingsModal when daemon is unavailable", () => {
+  it("renders SystemHealthView and local General controls even when config.get fails", async () => {
+    state.config = null;
+    state.configError = "NOT_CONNECTED";
+
+    render(() => (
+      <SettingsModal
+        initialTab="system"
+        onClose={() => undefined}
+      />
+    ));
+
+    // System Health must render immediately without getting stuck on "Loading settings…".
+    expect(await screen.findByText("System Health")).toBeInTheDocument();
+    expect(screen.queryByText("Loading settings…")).not.toBeInTheDocument();
+
+    // Switching to Notifications shows the daemon-unavailable fallback with Retry and System Health actions.
+    fireEvent.click(screen.getByRole("tab", { name: "Notifications" }));
+    expect(await screen.findByTestId("daemon-unavailable-settings")).toBeInTheDocument();
+    expect(screen.getByText("Daemon unavailable")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open System Health" })).toBeInTheDocument();
+
+    // Switching to General still exposes local-only Software Updates and Onboarding controls.
+    fireEvent.click(screen.getByRole("tab", { name: "General" }));
+    expect(await screen.findByText("Software Updates")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeInTheDocument();
+    expect(screen.getByTestId("daemon-unavailable-settings")).toBeInTheDocument();
+  });
 });

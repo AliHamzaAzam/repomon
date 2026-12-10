@@ -1,7 +1,6 @@
 import { formatBytes } from "../formatBytes";
 import { Show, createEffect, createMemo, createSignal, onCleanup, onMount, type JSX } from "solid-js";
-import { openPath } from "@tauri-apps/plugin-opener";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 
 import { ensureWorktreeAssetsAllowed } from "../ipc/assets";
 import { daemonCall } from "../ipc/rpc";
@@ -327,11 +326,13 @@ export default function ImageViewer(props: ImageViewerProps): JSX.Element {
     }
   }
 
+  // Opened by the host, not by the opener plugin's webview command: the host checks that the
+  // file is in a lane worktree and is an image or a PDF before handing it to the system.
   async function openExternally() {
     try {
-      await openPath(absolutePath());
+      await invoke("open_worktree_file", { path: absolutePath() });
     } catch (err) {
-      console.warn("openPath failed:", err);
+      console.warn("open_worktree_file failed:", err);
     }
   }
 

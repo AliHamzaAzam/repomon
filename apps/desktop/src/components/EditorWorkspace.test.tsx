@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileEntry, Lane, Repo } from "../bindings";
 import type { FleetStore } from "../stores/fleet";
 import { createEditorStore, EDITOR_STORAGE_KEY } from "../stores/editor";
+import { DaemonRpcError } from "../ipc/rpc";
 import EditorWorkspace from "./EditorWorkspace";
 
 function getView(container: HTMLElement): EditorView {
@@ -748,5 +749,116 @@ describe("EditorWorkspace component", () => {
     fireEvent.click(screen.getByText("small.txt"));
     await waitFor(() => expect(editor.activePath()).toBe("small.txt"));
     expect(screen.queryByText("Large file: read-only")).not.toBeInTheDocument();
+  });
+});
+
+describe("EditorWorkspace root listing states", () => {
+  it("shows a loading row while the root folder is being listed", async () => {
+    daemonCallMock.mockImplementation(() => new Promise(() => {}));
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    expect(await screen.findByText("Loading files...")).toBeInTheDocument();
+  });
+
+  it("shows the daemon's error and a Retry that lists the folder again", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => {
+        if (fail) throw new DaemonRpcError({ code: -32000, message: "This folder is not answering", data: null });
+        return { entries: [entry({ name: "README.md", path: "README.md", is_dir: false })], truncated: false };
+      },
+    });
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This folder is not answering");
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("README.md")).toBeInTheDocument();
+    expect(screen.queryByText("This folder is not answering")).not.toBeInTheDocument();
+    expect(calls.list.filter((c) => c.method === "file.list")).toHaveLength(2);
+  });
+
+  it("says so on the row when an opened subfolder cannot be listed, and retries on click", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": (params) => {
+        const path = (params as { path?: string }).path ?? "";
+        if (path === "") {
+          return { entries: [entry({ name: "src", path: "src", is_dir: true })], truncated: false };
+        }
+        if (fail) throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        return { entries: [entry({ name: "main.rs", path: "src/main.rs", is_dir: false })], truncated: false };
+      },
+    });
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    fireEvent.click(await screen.findByText("src"));
+    expect(await screen.findByText("could not open · retry")).toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByText("src"));
+    expect(await screen.findByText("main.rs")).toBeInTheDocument();
+    expect(screen.queryByText("could not open · retry")).not.toBeInTheDocument();
+  });
+
+  it("shows a working Retry button beside Close tab when opening a file fails", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => ({
+        entries: [entry({ name: "broken.ts", path: "broken.ts", is_dir: false })],
+        truncated: false,
+      }),
+      "file.read": () => {
+        if (fail) throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        return { content: "export const ok = true;", mtime_ms: 1000, size: 23, kind: "text" };
+      },
+    });
+    const fleet = fleetWith(lane());
+    const editor = createEditorStore(fleet);
+    const { container } = render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+    fireEvent.click(await screen.findByText("broken.ts"));
+    expect(await screen.findByText("Cannot open file")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close tab" })).toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(container.querySelector(".cm-content")?.textContent).toContain("export const ok = true;");
+    });
+    expect(screen.queryByText("Cannot open file")).not.toBeInTheDocument();
+  });
+
+  it("surfaces the macOS folder-access privacy hint on subfolder -32012 errors", async () => {
+    const prevPlatform = navigator.platform;
+    Object.defineProperty(navigator, "platform", { value: "MacIntel", configurable: true });
+    try {
+      mockRpc({
+        "file.list": (params) => {
+          const path = (params as { path?: string }).path ?? "";
+          if (path === "") {
+            return { entries: [entry({ name: "src", path: "src", is_dir: true })], truncated: false };
+          }
+          throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        },
+      });
+      const fleet = fleetWith(lane());
+      const editor = createEditorStore(fleet);
+      render(() => <EditorWorkspace fleet={fleet} editor={editor} />);
+
+      fireEvent.click(await screen.findByText("src"));
+      expect(await screen.findByText("could not open · retry")).toBeInTheDocument();
+      expect(await screen.findByText(/Privacy & Security > Files and Folders/)).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(navigator, "platform", { value: prevPlatform, configurable: true });
+    }
   });
 });

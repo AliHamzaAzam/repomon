@@ -23,13 +23,28 @@ fn null_oid() -> gix::ObjectId {
     gix::ObjectId::null(gix::hash::Kind::Sha1)
 }
 
+/// Whether two paths name the same folder. Blocking: never call it on an async worker.
 fn same_path(a: &Path, b: &Path) -> bool {
-    let ca = a.canonicalize();
-    let cb = b.canonicalize();
-    match (ca, cb) {
-        (Ok(x), Ok(y)) => x == y,
-        _ => a == b,
+    if a == b {
+        return true;
     }
+    // Resolving a path on a drive that has stopped answering never returns, so a path whose
+    // folder has not answered yet is compared as it was last resolved.
+    match (
+        crate::fs_health::canonical(a),
+        crate::fs_health::canonical(b),
+    ) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// [`same_path`] on the blocking pool, for async callers.
+async fn same_path_off_runtime(a: &Path, b: &Path) -> Result<bool> {
+    let (a, b) = (a.to_path_buf(), b.to_path_buf());
+    tokio::task::spawn_blocking(move || same_path(&a, &b))
+        .await
+        .map_err(join_err)
 }
 
 /// Refresh clean cached state eventually for changes outside watcher coverage, with per-list caps
@@ -43,6 +58,92 @@ const DIRTY_DEBOUNCE: Duration = Duration::from_millis(2500);
 /// latter while sparing a git subprocess per repo on every overlay.
 const WORKTREES_TTL: Duration = Duration::from_secs(10);
 
+/// How long a fleet listing waits for one repo's `git worktree list`. The call has its own
+/// deadline, but a git stuck reading a hung drive cannot be killed, so the wait is bounded here
+/// as well.
+const LISTING_WAIT: Duration = Duration::from_secs(12);
+/// How long a fleet listing waits for the worktree walks it started. A walk that takes longer
+/// keeps running and fills the cache for the next listing.
+const WALK_WAIT: Duration = Duration::from_secs(5);
+
+/// Blocking reads still running, by path, with when each started and where its answer will
+/// appear. A read that never returns is not started again on every poll, and a caller that
+/// arrives while one is running waits for that one rather than going without.
+type InFlight<T> = Arc<
+    Mutex<
+        HashMap<
+            PathBuf,
+            (
+                tokio::time::Instant,
+                tokio::sync::watch::Receiver<Option<T>>,
+            ),
+        >,
+    >,
+>;
+
+/// A read some caller started: when, and the channel its answer arrives on.
+struct Pending<T> {
+    started: tokio::time::Instant,
+    answer: tokio::sync::watch::Receiver<Option<T>>,
+}
+
+impl<T: Clone> Pending<T> {
+    /// The answer, if it arrives within `wait` of the read's start. The wait runs from the
+    /// start, not from when this caller joined: a read already older than that is stuck, and
+    /// waiting on it again would make every listing as slow as the stuck drive.
+    async fn within(mut self, wait: Duration) -> Option<T> {
+        let seen =
+            tokio::time::timeout_at(self.started + wait, self.answer.wait_for(Option::is_some))
+                .await
+                .ok()?
+                // The sender went away without an answer: the read panicked.
+                .ok()?;
+        seen.clone()
+    }
+}
+
+/// Start `work` for `path` on the blocking pool, or join the one already running for the same
+/// path. The path is released when the work ends, however late that is.
+fn start_or_join<T: Clone + Send + Sync + 'static>(
+    in_flight: &InFlight<T>,
+    path: &Path,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Pending<T> {
+    let mut running = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((started, answer)) = running.get(path) {
+        return Pending {
+            started: *started,
+            answer: answer.clone(),
+        };
+    }
+    let started = tokio::time::Instant::now();
+    let (tx, answer) = tokio::sync::watch::channel(None);
+    running.insert(path.to_path_buf(), (started, answer.clone()));
+    drop(running);
+
+    /// Releases the path however the work ends, a panic included.
+    struct Release<T>(InFlight<T>, PathBuf);
+    impl<T> Drop for Release<T> {
+        fn drop(&mut self) {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.1);
+        }
+    }
+    let release = Release(in_flight.clone(), path.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        let out = work();
+        drop(release);
+        tx.send_replace(Some(out));
+    });
+    Pending { started, answer }
+}
+
+fn no_answer(what: &str, path: &Path) -> Error {
+    Error::Other(format!("{what} of {} has not answered", path.display()))
+}
+
 /// A cached worktree git-state: when it was last walked, whether the watcher has flagged it dirty
 /// since, and the state itself.
 struct StateEntry {
@@ -51,8 +152,82 @@ struct StateEntry {
     state: WorktreeState,
 }
 
+/// One repo's `git worktree list` as last read successfully.
+#[derive(Clone)]
+struct CachedListing {
+    at: Instant,
+    /// Cleared when a lane was created or deleted elsewhere: the listing must be read again, but
+    /// it is still the best answer if that read fails.
+    fresh: bool,
+    /// A failed re-read is already logged; say it once per outage, not once per poll.
+    failing: bool,
+    entries: Vec<worktree::WorktreeEntry>,
+}
+
 /// Per-repo cache of `git worktree list` results, keyed by repo path.
-type WorktreeCache = Arc<Mutex<HashMap<PathBuf, (Instant, Vec<worktree::WorktreeEntry>)>>>;
+type WorktreeCache = Arc<Mutex<HashMap<PathBuf, CachedListing>>>;
+
+/// What one repo contributes to a fleet listing.
+#[derive(Debug, PartialEq, Eq)]
+enum Listing {
+    /// Read from git just now, or from the cache inside its TTL. Authoritative.
+    Current(Vec<worktree::WorktreeEntry>),
+    /// The read failed, so this is the previous listing. Good enough to keep the repo's lanes on
+    /// screen, never good enough to delete anything on.
+    LastKnown(Vec<worktree::WorktreeEntry>),
+    /// The read failed and there is no previous listing.
+    Unknown,
+}
+
+/// Whether a worktree whose state could not be read is offered for pruning. Only when the lane
+/// is current: one shown from memory may sit on a drive that was unplugged, and pruning it would
+/// throw away a worktree that is still there.
+fn placeholder_is_prunable(shown_from_memory: bool) -> bool {
+    !shown_from_memory
+}
+
+/// True only for a path that answered and is not there. Blocking.
+fn worktree_is_gone(path: &Path) -> bool {
+    crate::fs_health::responsive(path) && !path.exists()
+}
+
+/// Of the cached worktrees of repos whose listing failed, the ones still to be shown. Blocking.
+///
+/// A repo whose own folder is gone while its listing fails is far more likely on a drive that was
+/// removed than deleted, and the two cannot be told apart. All its lanes stay, shown as last
+/// known, so the agents in them do not drop off every screen until the drive is back. Otherwise
+/// only a worktree that answered and is not there is dropped.
+fn worktrees_still_shown(repos: Vec<(PathBuf, Vec<PathBuf>)>) -> Vec<PathBuf> {
+    repos
+        .into_iter()
+        .flat_map(|(repo, paths)| {
+            let repo_gone = worktree_is_gone(&repo);
+            paths
+                .into_iter()
+                .filter(move |p| repo_gone || !worktree_is_gone(p))
+        })
+        .collect()
+}
+
+/// A failed `git worktree list` is not an empty repo. Fall back to the last listing that
+/// succeeded, minus worktrees whose directory has since gone, so a removed lane cannot return.
+fn listing_after_read(
+    read: Result<Vec<worktree::WorktreeEntry>>,
+    last_known: Option<&[worktree::WorktreeEntry]>,
+    exists: impl Fn(&Path) -> bool,
+) -> Listing {
+    match (read, last_known) {
+        (Ok(entries), _) => Listing::Current(entries),
+        (Err(_), Some(entries)) => Listing::LastKnown(
+            entries
+                .iter()
+                .filter(|entry| exists(&entry.path))
+                .cloned()
+                .collect(),
+        ),
+        (Err(_), None) => Listing::Unknown,
+    }
+}
 
 /// Cache the persisted worktree signature to avoid redundant writes during polling.
 type WtSig = (RepoId, Option<String>, gix::ObjectId, bool, String);
@@ -76,6 +251,10 @@ pub struct Lanes {
     /// Last-pruned keep-set per repo, so the store only checks for removed worktrees when
     /// the repo's worktree set changes.
     prune_cache: Arc<Mutex<HashMap<RepoId, Vec<String>>>>,
+    /// Repos whose `git worktree list` is still running.
+    listing_in_flight: InFlight<std::result::Result<Vec<worktree::WorktreeEntry>, String>>,
+    /// Worktrees whose state walk is still running.
+    walk_in_flight: InFlight<std::result::Result<WorktreeState, String>>,
 }
 
 impl Lanes {
@@ -87,6 +266,8 @@ impl Lanes {
             worktrees_cache: Arc::new(Mutex::new(HashMap::new())),
             wt_cache: Arc::new(Mutex::new(HashMap::new())),
             prune_cache: Arc::new(Mutex::new(HashMap::new())),
+            listing_in_flight: Default::default(),
+            walk_in_flight: Default::default(),
         }
     }
 
@@ -96,8 +277,8 @@ impl Lanes {
         let metas = self.store.list_lane_meta().await?;
 
         // Cache worktree listings to avoid forking git for every overlay; run cache misses in
-        // parallel.
-        let mut repo_entries: Vec<(Repo, Vec<worktree::WorktreeEntry>)> = Vec::new();
+        // parallel. The flag says whether the listing is authoritative (see `Listing`).
+        let mut repo_entries: Vec<(Repo, Vec<worktree::WorktreeEntry>, bool)> = Vec::new();
         let mut wt_misses: Vec<Repo> = Vec::new();
         {
             let cache = self
@@ -106,8 +287,8 @@ impl Lanes {
                 .unwrap_or_else(|e| e.into_inner());
             for repo in repos {
                 match cache.get(&repo.path) {
-                    Some((t, entries)) if t.elapsed() < WORKTREES_TTL => {
-                        repo_entries.push((repo, entries.clone()));
+                    Some(cached) if cached.fresh && cached.at.elapsed() < WORKTREES_TTL => {
+                        repo_entries.push((repo, cached.entries.clone(), true));
                     }
                     _ => wt_misses.push(repo),
                 }
@@ -117,29 +298,155 @@ impl Lanes {
             .iter()
             .map(|repo| {
                 let rp = repo.path.clone();
-                tokio::task::spawn_blocking(move || worktree::list(&rp))
+                let cache = self.worktrees_cache.clone();
+                start_or_join(&self.listing_in_flight, &repo.path, move || {
+                    let read = worktree::list(&rp);
+                    // Recorded here as well, so a listing that answers after this call stopped
+                    // waiting is still there for the next one.
+                    if let Ok(entries) = &read {
+                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            rp,
+                            CachedListing {
+                                at: Instant::now(),
+                                fresh: true,
+                                failing: false,
+                                entries: entries.clone(),
+                            },
+                        );
+                    }
+                    read.map_err(|e| e.to_string())
+                })
             })
             .collect();
+        // One repo on a drive that stopped answering must not hold up every other repo's lanes:
+        // past the deadline it is treated like any other failed read.
         let mut wt_fresh = Vec::with_capacity(wt_handles.len());
-        for h in wt_handles {
-            wt_fresh.push(h.await.map_err(join_err)?);
+        for (repo, pending) in wt_misses.iter().zip(wt_handles) {
+            wt_fresh.push(match pending.within(LISTING_WAIT).await {
+                Some(read) => read.map_err(Error::Other),
+                None => Err(no_answer("the worktree listing", &repo.path)),
+            });
         }
+        // Pre-probe existence for failed reads off the async runtime and outside `worktrees_cache`
+        // so a hung drive never blocks a Tokio worker or holds the cache mutex across a 1.5 s probe.
+        let probe_paths: Vec<(PathBuf, Vec<PathBuf>)> = {
+            let cache = self
+                .worktrees_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            wt_misses
+                .iter()
+                .zip(wt_fresh.iter())
+                .filter_map(|(repo, read)| {
+                    if read.is_err() {
+                        cache.get(&repo.path).map(|c| {
+                            (
+                                repo.path.clone(),
+                                c.entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+                            )
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let alive_paths: std::collections::HashSet<PathBuf> = if probe_paths.is_empty() {
+            std::collections::HashSet::new()
+        } else {
+            tokio::task::spawn_blocking(move || {
+                // Only a path that answered may be looked at; one that has not answered yet, or
+                // has stopped answering, is not known to be gone.
+                worktrees_still_shown(probe_paths).into_iter().collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
         {
             let mut cache = self
                 .worktrees_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (repo, entries_res) in wt_misses.into_iter().zip(wt_fresh) {
-                // A repo that's gone missing on disk shouldn't sink the whole fleet view.
-                if let Ok(entries) = entries_res {
-                    cache.insert(repo.path.clone(), (Instant::now(), entries.clone()));
-                    repo_entries.push((repo, entries));
+            for (repo, read) in wt_misses.into_iter().zip(wt_fresh) {
+                let failure = read.as_ref().err().map(ToString::to_string);
+                let cached = cache.get(&repo.path);
+                let already_reported = cached.is_some_and(|c| c.failing);
+                // A worktree on a drive that stopped answering is not known to be gone.
+                let listing = listing_after_read(read, cached.map(|c| c.entries.as_slice()), |p| {
+                    alive_paths.contains(p)
+                });
+                match listing {
+                    Listing::Current(entries) => {
+                        cache.insert(
+                            repo.path.clone(),
+                            CachedListing {
+                                at: Instant::now(),
+                                fresh: true,
+                                failing: false,
+                                entries: entries.clone(),
+                            },
+                        );
+                        repo_entries.push((repo, entries, true));
+                    }
+                    // One failed git call (a timeout on a starved machine, no process slot) must
+                    // not take the repo's lanes, and every agent in them, off the screen. The
+                    // cache entry keeps its age, so the next call reads again.
+                    Listing::LastKnown(entries) => {
+                        if !already_reported {
+                            tracing::warn!(
+                                repo = %repo.path.display(),
+                                error = failure.as_deref().unwrap_or_default(),
+                                "git worktree list failed; showing this repo's last known lanes"
+                            );
+                        }
+                        if let Some(cached) = cache.get_mut(&repo.path) {
+                            cached.failing = true;
+                        }
+                        repo_entries.push((repo, entries, false));
+                    }
+                    // A repo that's gone missing on disk shouldn't sink the whole fleet view.
+                    Listing::Unknown => {
+                        tracing::debug!(
+                            repo = %repo.path.display(),
+                            error = failure.as_deref().unwrap_or_default(),
+                            "git worktree list failed and no earlier listing exists"
+                        );
+                    }
                 }
             }
         }
 
+        // Pre-compute `is_main` (`same_path`) off the async runtime because it calls
+        // `fs_health::responsive` and `canonicalize()`.
+        let main_pairs: Vec<(PathBuf, PathBuf)> = repo_entries
+            .iter()
+            .flat_map(|(repo, entries, _)| {
+                entries
+                    .iter()
+                    .filter(|e| !e.bare)
+                    .map(|e| (e.path.clone(), repo.path.clone()))
+            })
+            .collect();
+        let is_main_map: std::collections::HashMap<(PathBuf, PathBuf), bool> =
+            tokio::task::spawn_blocking(move || {
+                main_pairs
+                    .into_iter()
+                    .map(|(entry_path, repo_path)| {
+                        let same = same_path(&entry_path, &repo_path);
+                        ((entry_path, repo_path), same)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+
         let mut pending = Vec::new();
-        for (repo, entries) in repo_entries {
+        // Repos whose lanes come from an earlier listing because this one failed.
+        let mut not_current = std::collections::HashSet::new();
+        for (repo, entries, authoritative) in repo_entries {
+            if !authoritative {
+                not_current.insert(repo.id);
+            }
             let mut keep = Vec::new();
             for entry in entries {
                 if entry.bare {
@@ -147,7 +454,10 @@ impl Lanes {
                 }
                 keep.push(entry.path.to_string_lossy().into_owned());
 
-                let is_main = same_path(&entry.path, &repo.path);
+                let is_main = is_main_map
+                    .get(&(entry.path.clone(), repo.path.clone()))
+                    .copied()
+                    .unwrap_or_else(|| entry.path == repo.path);
                 let name = entry
                     .path
                     .file_name()
@@ -194,6 +504,11 @@ impl Lanes {
                 pending.push((repo.clone(), entry, wt, lane_id, head));
             }
 
+            // Never prune on a last-known listing: a failed probe is not evidence that a worktree
+            // was removed, and a pruned row is gone from the store for good.
+            if !authoritative {
+                continue;
+            }
             // Only prune when this repo's worktree set changed; an unchanged DELETE still commits.
             let prune_needed = {
                 let mut cache = self.prune_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -255,33 +570,45 @@ impl Lanes {
                 let (_, entry, wt, _, _) = &pending[i];
                 let p = entry.path.clone();
                 let wid = wt.id;
-                tokio::task::spawn_blocking(move || reader::read_state(&p, wid))
+                let cache = self.state_cache.clone();
+                // The walk records its own result, so one that outlives this listing's patience
+                // still lands in the cache for the next.
+                start_or_join(&self.walk_in_flight, &entry.path, move || {
+                    let state = reader::read_state(&p, wid);
+                    if let Ok(s) = &state {
+                        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                            p,
+                            StateEntry {
+                                walked_at: Instant::now(),
+                                dirty: false,
+                                state: s.clone(),
+                            },
+                        );
+                    }
+                    state.map_err(|e| e.to_string())
+                })
             })
             .collect();
-        let mut fresh = Vec::with_capacity(handles.len());
-        for h in handles {
-            fresh.push(h.await.map_err(join_err)?);
-        }
-        {
-            let mut cache = self.state_cache.lock().unwrap_or_else(|e| e.into_inner());
-            for (&i, st) in walk.iter().zip(fresh) {
-                if let Ok(s) = &st {
-                    cache.insert(
-                        pending[i].1.path.clone(),
-                        StateEntry {
-                            walked_at: Instant::now(),
-                            dirty: false,
-                            state: s.clone(),
-                        },
-                    );
+        // Worktrees whose walk has not answered: on a drive that hangs, or just slow. They keep
+        // their last known state, and are never mistaken for worktrees that were removed.
+        let mut unanswered = std::collections::HashSet::new();
+        for (&i, walking) in walk.iter().zip(handles) {
+            match walking.within(WALK_WAIT).await {
+                Some(st) => states[i] = Some(st.map_err(Error::Other)),
+                None => {
+                    unanswered.insert(i);
                 }
-                states[i] = Some(st);
             }
         }
 
         let mut lanes = Vec::with_capacity(pending.len());
-        for ((repo, entry, wt, lane_id, head), st) in pending.into_iter().zip(states) {
-            // Fall back to a prunable placeholder if the worktree dir is gone.
+        for (i, ((repo, entry, wt, lane_id, head), st)) in
+            pending.into_iter().zip(states).enumerate()
+        {
+            // Fall back to a prunable placeholder if the worktree dir is gone. A lane shown from
+            // memory is not offered for pruning: its folder may only be on a drive that is away.
+            let waiting = unanswered.contains(&i);
+            let from_memory = waiting || not_current.contains(&repo.id);
             let mut state = match st {
                 Some(Ok(s)) => s,
                 _ => WorktreeState {
@@ -294,12 +621,15 @@ impl Lanes {
                     dirty: Default::default(),
                     last_commit_at: None,
                     locked: entry.locked.is_some(),
-                    prunable: true,
+                    prunable: placeholder_is_prunable(from_memory),
                     last_change_at: None,
                     merged: false,
+                    last_known: false,
                 },
             };
             state.locked = entry.locked.is_some();
+            // Told to clients, so a lane shown from memory is not read as the lane's state now.
+            state.last_known = from_memory;
             if entry.prunable.is_some() {
                 state.prunable = true;
             }
@@ -330,20 +660,37 @@ impl Lanes {
     /// Invalidates the single worktree whose canonical path is the longest prefix of the changed
     /// path.
     pub fn invalidate_state(&self, root: &Path) {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // Resolving a path on a drive that has stopped answering never returns, so a path that
+        // has not answered yet is taken as it was last resolved, or as given.
+        let resolve = |p: &Path| crate::fs_health::canonical(p).unwrap_or_else(|| p.to_path_buf());
+        let root = resolve(root);
         let mut cache = self.state_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(e) = cache
             .iter_mut()
             .filter(|(p, _)| {
                 // Canonicalize both sides so Windows verbatim prefixes and short paths do not break
                 // worktree ownership checks.
-                let key = p.canonicalize().unwrap_or_else(|_| (*p).clone());
+                let key = resolve(p);
                 root.starts_with(key)
             })
             .max_by_key(|(p, _)| p.as_os_str().len())
             .map(|(_, e)| e)
         {
             e.dirty = true;
+        }
+    }
+
+    /// Forces every repo's worktrees to be read again. The repo that changed loses its listing
+    /// outright, because the old one is now known to be wrong; the others keep theirs as a
+    /// fallback in case that read fails.
+    fn expire_worktree_listings(&self, changed_repo: &Path) {
+        let mut cache = self
+            .worktrees_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.remove(changed_repo);
+        for cached in cache.values_mut() {
+            cached.fresh = false;
         }
     }
 
@@ -396,10 +743,7 @@ impl Lanes {
             .await?;
 
         // A worktree was added - drop the cached enumeration so list() picks it up at once.
-        self.worktrees_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.expire_worktree_listings(&repo.path);
         self.wt_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -409,10 +753,18 @@ impl Lanes {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
 
-        self.list()
-            .await?
-            .into_iter()
-            .find(|l| same_path(&l.worktree.path, &path))
+        let lanes = self.list().await?;
+        let candidates: Vec<PathBuf> = lanes.iter().map(|l| l.worktree.path.clone()).collect();
+        let found = tokio::task::spawn_blocking(move || {
+            // A folder just written to answers at once on a machine with CPU to spare; on a busy
+            // one, give its probe the time to run rather than miss the lane just made.
+            crate::fs_health::settle(&path, WALK_WAIT);
+            candidates.iter().position(|p| same_path(p, &path))
+        })
+        .await
+        .map_err(join_err)?;
+        found
+            .and_then(|i| lanes.into_iter().nth(i))
             .ok_or_else(|| Error::Other("created lane not found after worktree add".into()))
     }
 
@@ -428,7 +780,7 @@ impl Lanes {
         let repo = self.store.get_repo(meta.repo_id).await?;
         let wt_path = meta.worktree_path.clone();
 
-        if same_path(&wt_path, &repo.path) {
+        if same_path_off_runtime(&wt_path, &repo.path).await? {
             return Err(Error::Other("cannot delete the main worktree".into()));
         }
 
@@ -455,10 +807,7 @@ impl Lanes {
                 .map_err(join_err)??;
         }
         // A worktree was removed - drop the cached enumeration and its stale state entry.
-        self.worktrees_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.expire_worktree_listings(&repo.path);
         self.state_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -487,7 +836,7 @@ impl Lanes {
         let repo = self.store.get_repo(meta.repo_id).await?;
         let wt_path = meta.worktree_path.clone();
 
-        if same_path(&wt_path, &repo.path) {
+        if same_path_off_runtime(&wt_path, &repo.path).await? {
             return Err(Error::Other("this lane is the main worktree".into()));
         }
         let branch = {
@@ -567,9 +916,7 @@ fn worktree_branch(repo_path: &Path, wt_path: &Path) -> Option<String> {
 fn merge_branch(repo_path: &Path, branch: &str, into: Option<&str>) -> Result<String> {
     if let Some(target) = into {
         // Best-effort: ensure the main worktree is on the requested target branch.
-        let out = background_command("git")
-            .arg("-C")
-            .arg(repo_path)
+        let out = crate::git::read_only_command(repo_path)
             .args(["symbolic-ref", "--short", "HEAD"])
             .output()
             .map_err(Error::Io)?;
@@ -666,6 +1013,47 @@ fn copy_matching(repo_root: &Path, dest_root: &Path, patterns: &[String]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lane_shown_from_memory_is_not_offered_for_pruning() {
+        assert!(placeholder_is_prunable(false));
+        assert!(!placeholder_is_prunable(true));
+    }
+
+    #[test]
+    fn a_repo_whose_folder_vanished_keeps_all_its_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        std::fs::create_dir_all(here.join("kept")).unwrap();
+        let removed_drive = dir.path().join("removed-drive");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+
+        let shown = worktrees_still_shown(vec![
+            // The repo folder is still there: only the worktree that is gone is dropped.
+            (here.clone(), vec![here.join("kept"), here.join("deleted")]),
+            // The repo folder itself is gone, as after a drive is removed: every lane stays,
+            // the main one on the drive and one that lives elsewhere.
+            (
+                removed_drive.clone(),
+                vec![
+                    removed_drive.clone(),
+                    removed_drive.join("wt"),
+                    elsewhere.clone(),
+                ],
+            ),
+        ]);
+
+        assert_eq!(
+            shown,
+            vec![
+                here.join("kept"),
+                removed_drive.clone(),
+                removed_drive.join("wt"),
+                elsewhere,
+            ]
+        );
+    }
     use crate::registry::Registry;
 
     fn git(dir: &Path, args: &[&str]) {
@@ -732,6 +1120,212 @@ mod tests {
                 "main"
             ))
         );
+    }
+
+    fn entry(path: &str) -> worktree::WorktreeEntry {
+        worktree::WorktreeEntry {
+            path: PathBuf::from(path),
+            head: None,
+            branch: Some("main".into()),
+            detached: false,
+            bare: false,
+            locked: None,
+            prunable: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_read_falls_back_to_the_last_known_listing_and_never_to_empty() {
+        let known = vec![entry("/repo"), entry("/repo-wt/a"), entry("/repo-wt/gone")];
+        let failed = || Err(Error::Timeout("git worktree did not finish".into()));
+        let all_exist = |_: &Path| true;
+
+        // A successful read always wins, including a genuinely empty one.
+        assert_eq!(
+            listing_after_read(Ok(vec![entry("/repo")]), Some(&known), all_exist),
+            Listing::Current(vec![entry("/repo")])
+        );
+        assert_eq!(
+            listing_after_read(Ok(vec![]), Some(&known), all_exist),
+            Listing::Current(vec![])
+        );
+        // A failed read keeps what was last seen.
+        assert_eq!(
+            listing_after_read(failed(), Some(&known), all_exist),
+            Listing::LastKnown(known.clone())
+        );
+        // A worktree whose directory has gone since is not brought back.
+        assert_eq!(
+            listing_after_read(failed(), Some(&known), |p: &Path| !p.ends_with("gone")),
+            Listing::LastKnown(vec![entry("/repo"), entry("/repo-wt/a")])
+        );
+        // With nothing to fall back on, the answer is unknown rather than a guess.
+        assert_eq!(
+            listing_after_read(failed(), None, all_exist),
+            Listing::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repo_keeps_its_lanes_while_git_worktree_list_is_failing() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        let lanes = Lanes::new(store.clone(), cfg);
+        let before = lanes.list().await.unwrap();
+        assert_eq!(before.len(), 1);
+
+        // Break git for this repo, then force a re-read the way a lane change elsewhere does.
+        let git_dir = dir.path().join(".git");
+        let hidden = dir.path().join(".git-hidden");
+        std::fs::rename(&git_dir, &hidden).unwrap();
+        assert!(worktree::list(dir.path()).is_err());
+        lanes.expire_worktree_listings(Path::new("/some/other/repo"));
+
+        let during = lanes.list().await.unwrap();
+        assert_eq!(
+            during.iter().map(|l| l.id).collect::<Vec<_>>(),
+            before.iter().map(|l| l.id).collect::<Vec<_>>(),
+            "a failed listing must not take the repo's lanes off the fleet"
+        );
+        // The failed probe deleted nothing from the store either.
+        assert_eq!(store.list_lane_meta().await.unwrap().len(), 1);
+
+        // Once git answers again the listing is authoritative again.
+        std::fs::rename(&hidden, &git_dir).unwrap();
+        let after = lanes.list().await.unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, before[0].id);
+    }
+
+    /// A daemon start has several jobs asking for the fleet at once. Each must get the lanes: one
+    /// that arrives while another's `git worktree list` is running waits for it. It used to get
+    /// no lanes at all, which the daemon then showed as an empty fleet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn listings_asked_for_at_once_all_see_the_lanes() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        for round in 0..5 {
+            let lanes = Lanes::new(store.clone(), cfg.clone());
+            let asks: Vec<_> = (0..16)
+                .map(|_| {
+                    let lanes = lanes.clone();
+                    tokio::spawn(async move { lanes.list().await.unwrap().len() })
+                })
+                .collect();
+            for ask in asks {
+                assert_eq!(
+                    ask.await.unwrap(),
+                    1,
+                    "round {round}: a listing saw no lanes"
+                );
+            }
+        }
+    }
+
+    /// A worktree on a drive that has stopped answering: reads of it never return. A named pipe
+    /// with no writer stands in for the drive, since opening one blocks the same way.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_worktree_that_never_answers_does_not_hang_the_fleet() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("hung");
+        let added = Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["worktree", "add", "-q", "-b", "hung"])
+            .arg(&wt_path)
+            .status()
+            .unwrap();
+        assert!(added.success());
+        // The linked worktree's index lives under the repo's git directory. Reading the
+        // worktree's state opens it; listing worktrees does not.
+        let index = dir.path().join(".git/worktrees/hung/index");
+        let contents = std::fs::read(&index).unwrap();
+        std::fs::remove_file(&index).unwrap();
+        let c_path = std::ffi::CString::new(index.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let lanes = Lanes::new(store, cfg);
+        let started = Instant::now();
+        let listed = lanes.list().await.unwrap();
+        assert!(
+            started.elapsed() < WALK_WAIT + Duration::from_secs(10),
+            "the listing waited {:?} on a worktree that never answers",
+            started.elapsed()
+        );
+        assert_eq!(listed.len(), 2, "both lanes are listed");
+        let hung = listed.iter().find(|l| !l.worktree.is_main).unwrap();
+        assert!(
+            !hung.state.prunable,
+            "a worktree that has not answered is not one that was removed"
+        );
+        assert_eq!(
+            listed
+                .iter()
+                .find(|l| l.worktree.is_main)
+                .unwrap()
+                .state
+                .branch
+                .as_deref(),
+            Some("main"),
+            "the healthy lane is read as usual"
+        );
+        assert!(
+            hung.state.last_known,
+            "the lane that has not answered says so"
+        );
+        assert!(
+            !listed
+                .iter()
+                .find(|l| l.worktree.is_main)
+                .unwrap()
+                .state
+                .last_known,
+            "a lane that was just read is current"
+        );
+
+        // Later listings do not wait again, and start no second read of the hung worktree.
+        let started = Instant::now();
+        for _ in 0..5 {
+            lanes.expire_worktree_listings(Path::new("/some/other/repo"));
+            assert_eq!(lanes.list().await.unwrap().len(), 2);
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "later listings took {:?}",
+            started.elapsed()
+        );
+
+        // The drive comes back: every parked read returns, and the lane reads normally again.
+        let writer = std::thread::spawn(move || {
+            for _ in 0..200 {
+                use std::os::unix::fs::OpenOptionsExt;
+                if let Ok(mut pipe) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&index)
+                {
+                    use std::io::Write;
+                    let _ = pipe.write_all(&contents);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let _ = tokio::task::spawn_blocking(move || writer.join()).await;
+    }
+
+    #[tokio::test]
+    async fn a_repo_that_never_listed_is_left_out_without_sinking_the_fleet() {
+        let (dir, store, cfg) = repo_with_commit().await;
+        let reg = Registry::new(store.clone());
+        reg.add(dir.path()).await.unwrap();
+        std::fs::rename(dir.path().join(".git"), dir.path().join(".git-hidden")).unwrap();
+        assert!(Lanes::new(store, cfg).list().await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -827,6 +1421,7 @@ mod tests {
                 prunable: false,
                 last_change_at: None,
                 merged: false,
+                last_known: false,
             },
         };
         {

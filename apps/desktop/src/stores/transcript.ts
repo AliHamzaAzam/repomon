@@ -1,9 +1,27 @@
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createSignal, on, onCleanup } from "solid-js";
 import { createStore, reconcile } from "solid-js/store";
 import type { TranscriptItem } from "../bindings";
-import { daemonCall, subscribeDaemon, type ActivitySnapshot, type TranscriptTarget, type TranscriptUpdate } from "../ipc/rpc";
+import { daemonCall, subscribeDaemon, type ActivitySnapshot, type DaemonEvent, type TranscriptPage, type TranscriptTarget, type TranscriptUpdate } from "../ipc/rpc";
 import { getCachedTranscriptPage, setCachedTranscriptPage } from "./transcriptCache";
+import { connectionEpoch } from "./connectionEpoch";
 import { markChatLatency } from "../ipc/chatLatency";
+
+/// JSON-RPC "invalid params": how the daemon says this window's transcript identity cannot be
+/// resolved (a session id that no longer matches the window, a window outside the lane). It is
+/// the one failure the live-pane excerpt below is the right answer to. Read off the error's
+/// `code` rather than its class, so a rejection that crossed the IPC boundary as a plain object
+/// is recognised too.
+const INVALID_PARAMS = -32602;
+export function isUnresolvedIdentity(cause: unknown): boolean {
+  return typeof cause === "object" && cause !== null && (cause as { code?: unknown }).code === INVALID_PARAMS;
+}
+
+/// The watch answered, but with no page at all. Not a transport failure, so not retried.
+class MissingPageError extends Error {}
+
+/// How long to wait before asking for the watch again after a failure that says nothing about
+/// the conversation itself: a timeout, a dropped connection, a daemon still starting.
+export const WATCH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 
 export interface ConversationRow { key: string; item: TranscriptItem; fallback: boolean; paneExcerpt?: boolean }
 const KINDS = new Set(["user", "assistant", "tool_call", "dialog", "status", "terminal_block", "mail"]);
@@ -71,6 +89,14 @@ export function createTranscript(target: () => TranscriptTarget | null) {
   const [pagedOnce, setPagedOnce] = createSignal(false);
   const [activity, setActivity] = createSignal<ActivitySnapshot | null>(null);
   const [inputStates, setInputStates] = createSignal<Record<string, "sent" | "queued" | "consumed" | "delivered">>({});
+  // True while the watch is being re-established after a transient failure. The rows already
+  // loaded stay on screen through it.
+  const [retrying, setRetrying] = createSignal(false);
+  // False while the rows are the live-pane excerpt standing in for an unresolvable identity: that
+  // stand-in must never replace the real page cached for this identity.
+  let cacheable = true;
+  // Re-establishes the active pane's watch; set by the effect below while a pane is subscribed.
+  let rewatchActive: (() => void) | undefined;
   let epoch = 0;
   let paged = false;
   let historyTarget = "";
@@ -89,8 +115,12 @@ export function createTranscript(target: () => TranscriptTarget | null) {
   // param. Reset alongside lastOrderKey whenever the pane identity changes.
   let seenInOrder = new Set<string>();
 
+  // Whether the last `apply` added, removed or moved a row, as opposed to rewriting the text of
+  // rows already seated. Read by the caller that decides whether the cached page needs rewriting.
+  let lastApplyStructural = false;
   const apply = (rows: ConversationRow[], removed: string[] = [], prepend = false, order?: string[]): boolean => {
     const structural = prepend || removed.length > 0 || rows.some((row) => !indexByKey.has(row.key));
+    lastApplyStructural = structural;
     // A metadata-only push (activity or input_states ticking with no row content changed) calls
     // apply([]) with an unchanged order; skip the revision bump so the follow-scroll effect below
     // does not run on updates that changed nothing visible - it depends on revision alone.
@@ -113,6 +143,7 @@ export function createTranscript(target: () => TranscriptTarget | null) {
           setState("rows", reconcile(orderRows([...state.rows], order, seenInOrder), { key: "key" }));
           rebuildIndex();
           changed = true;
+          lastApplyStructural = true;
         }
         lastOrderKey = key;
       }
@@ -124,7 +155,7 @@ export function createTranscript(target: () => TranscriptTarget | null) {
   // exact (lane, window, session, kind) can paint from it immediately instead of blanking out
   // while its own watch re-attaches. Read by `getCachedTranscriptPage` on the next fresh mount.
   const persistPage = () => {
-    if (!historyTarget) return;
+    if (!historyTarget || !cacheable) return;
     // Plain copies, not the store's own reactive proxies: this snapshot outlives the store that
     // produced it (read back by a future, unrelated `createTranscript` instance), so it must not
     // carry a reference into this one's reactivity graph.
@@ -156,6 +187,9 @@ export function createTranscript(target: () => TranscriptTarget | null) {
     let disposed = false;
     let unsubscribe: (() => void) | undefined;
     let initialized = false;
+    let attempt = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let rewatchQueued = false;
     const buffered: TranscriptUpdate[] = [];
     const identity = JSON.stringify(params);
     const retained = historyTarget === identity;
@@ -165,6 +199,7 @@ export function createTranscript(target: () => TranscriptTarget | null) {
       markChatLatency("pane_mount", params);
       historyTarget = identity;
       paged = false;
+      cacheable = true;
       // A pane opened for the first time this mount still might not be the first time this exact
       // identity was ever watched this session - paint from what it last showed while the watch
       // re-attaches, instead of the blank "Opening conversation…" wait.
@@ -181,75 +216,124 @@ export function createTranscript(target: () => TranscriptTarget | null) {
     }
     setLoading(true);
     setError(null);
+    setRetrying(false);
+    const stale = () => disposed || run !== epoch;
+    const queue = (step: () => Promise<void>) => { lifecycle = lifecycle.catch(() => undefined).then(step); };
     const update = (value: TranscriptUpdate) => {
       const changed = apply(value.items.map((item, index) => transcriptRow(item, `event:${run}:${index}`)), value.removed_ids, false, value.order);
       if (!paged) { setNextBefore(value.next_before); setRemaining(value.older_message_count ?? null); }
       if (value.activity !== undefined) setActivity(value.activity);
       if (value.input_states !== undefined) setInputStates(value.input_states);
-      if (changed) persistPage();
+      // A streamed reply upserts one row per token. Copying every loaded row into the cache
+      // each time made a long conversation cost a full pass per token; the cache is rewritten
+      // when the set or order of rows changes, and once more when this watch is torn down.
+      if (changed && lastApplyStructural) persistPage();
     };
-    lifecycle = lifecycle.catch(() => undefined).then(async () => {
+    const flushBuffered = () => {
+      initialized = true;
+      buffered.splice(0).forEach(update);
+    };
+    // Seat the page a watch (first, retried or re-established) answered with.
+    const seat = (page: TranscriptPage) => {
+      const incoming = page.items.map((item, index) => transcriptRow(item, `page:latest:${index}`));
+      const present = new Set(incoming.map((row) => row.key));
+      // Rows this re-attached watch no longer carries. `live:` is the daemon's namespace for
+      // rows that exist only while a watch is attached (pane previews, turn/working status,
+      // dialogs) and its serial is per-stream, so a watch can never reconcile one it did not
+      // issue. Testing `partial` and the transient kinds alone missed a preview whose turn
+      // ended without a durable row - a usage limit, interrupt or crash all leave `partial`
+      // cleared - which then sat beside the durable row the next watch seated for that turn.
+      const staleLive = state.rows.filter((row) => !present.has(row.key) && (row.key.startsWith("live:") || row.item.partial || ["status", "dialog", "terminal_block"].includes(row.item.kind ?? ""))).map((row) => row.key);
+      cacheable = true;
+      apply(incoming, staleLive, false, page.order);
+      if (!paged) { setNextBefore(page.next_before); setRemaining(page.older_message_count ?? null); }
+      if (page.activity !== undefined) setActivity(page.activity);
+      if (page.input_states !== undefined) setInputStates(page.input_states);
+      flushBuffered();
+      persistPage();
+      setRevision((n) => n + 1);
+    };
+    // A failure that says nothing about the conversation (a timeout, a dropped connection, a
+    // daemon still starting): keep every loaded row, say why only when there is nothing to
+    // read, and ask again later. The loaded page and its cache entry are left exactly as they
+    // are.
+    const retryLater = (cause: unknown) => {
+      attempt += 1;
+      const empty = state.rows.length === 0;
+      setError(empty ? (cause instanceof Error ? cause.message : String(cause)) : null);
+      setLoading(empty);
+      setRetrying(true);
+      const delay = WATCH_RETRY_DELAYS_MS[Math.min(attempt, WATCH_RETRY_DELAYS_MS.length) - 1];
+      retryTimer = setTimeout(() => { retryTimer = undefined; queue(open); }, delay);
+    };
+    const onEvent = (event: DaemonEvent) => {
       if (disposed) return;
+      // The native forwarder dropped events for this webview: deltas may be missing, so take a
+      // fresh page rather than trust the rows on screen.
+      if (event.method === "event.client.lagged") { rewatch(); return; }
+      if (event.method !== "event.agent.transcript") return;
+      const value = event.params as TranscriptUpdate;
+      if (!value || value.lane_id !== params.lane_id || value.window !== params.window || !Array.isArray(value.items)) return;
+      if (!initialized) buffered.push(value); else update(value);
+    };
+    const open = async (): Promise<void> => {
+      if (stale()) return;
       try {
-        // Chat-mode first-open latency breakdown (round 9): timestamps either side of the two
-        // calls this pane's first content is gated behind, plus the moment each resolves.
-        const subscribeStart = performance.now();
-        unsubscribe = await subscribeDaemon((event) => {
-          if (disposed || event.method !== "event.agent.transcript") return;
-          const value = event.params as TranscriptUpdate;
-          if (!value || value.lane_id !== params.lane_id || value.window !== params.window || !Array.isArray(value.items)) return;
-          if (!initialized) buffered.push(value); else update(value);
-        });
-        markChatLatency("subscribe_daemon_resolved", params, performance.now() - subscribeStart);
-        if (disposed) { unsubscribe(); return; }
-        try {
-          markChatLatency("transcript_watch_issued", params);
-          const watchStart = performance.now();
-          const page = await daemonCall("agent.transcript_watch", { ...params, on: true });
-          markChatLatency("transcript_watch_resolved", params, performance.now() - watchStart);
-          if (disposed || run !== epoch) return;
-          if (!page) throw new Error("The transcript watch returned no page. Open terminal or retry.");
-          const incoming = page.items.map((item, index) => transcriptRow(item, `page:latest:${index}`));
-          const present = new Set(incoming.map((row) => row.key));
-          // Rows this re-attached watch no longer carries. `live:` is the daemon's namespace for
-          // rows that exist only while a watch is attached (pane previews, turn/working status,
-          // dialogs) and its serial is per-stream, so a watch can never reconcile one it did not
-          // issue. Testing `partial` and the transient kinds alone missed a preview whose turn
-          // ended without a durable row - a usage limit, interrupt or crash all leave `partial`
-          // cleared - which then sat beside the durable row the next watch seated for that turn.
-          const staleLive = state.rows.filter((row) => !present.has(row.key) && (row.key.startsWith("live:") || row.item.partial || ["status", "dialog", "terminal_block"].includes(row.item.kind ?? ""))).map((row) => row.key);
-          apply(incoming, staleLive, false, page.order);
-          if (!paged) { setNextBefore(page.next_before); setRemaining(page.older_message_count ?? null); }
-          if (page.activity !== undefined) setActivity(page.activity);
-          if (page.input_states !== undefined) setInputStates(page.input_states);
-          initialized = true;
-          buffered.forEach(update);
-          persistPage();
-          setRevision((n) => n + 1);
-        } catch (cause) {
-          if (disposed || run !== epoch) return;
-          // The daemon could not resolve this window's identity (e.g. a stale session id). Show
-          // this window's own live pane content instead of a hard error or another agent's
-          // cached history, and never surface the error banner when that fallback succeeds.
-          const fallback = await captureFallbackRow(params);
-          if (disposed || run !== epoch) return;
-          if (!fallback) throw cause;
-          apply([fallback], state.rows.map((row) => row.key), false);
-          setNextBefore(null);
-          setRemaining(null);
-          initialized = true;
-          buffered.forEach(update);
-          persistPage();
-          setRevision((n) => n + 1);
+        if (!unsubscribe) {
+          // Chat-mode first-open latency breakdown (round 9): timestamps either side of the two
+          // calls this pane's first content is gated behind, plus the moment each resolves.
+          const subscribeStart = performance.now();
+          const stop = await subscribeDaemon(onEvent);
+          markChatLatency("subscribe_daemon_resolved", params, performance.now() - subscribeStart);
+          if (disposed) { stop(); return; }
+          unsubscribe = stop;
         }
+        markChatLatency("transcript_watch_issued", params);
+        const watchStart = performance.now();
+        const page = await daemonCall("agent.transcript_watch", { ...params, on: true });
+        markChatLatency("transcript_watch_resolved", params, performance.now() - watchStart);
+        if (stale()) return;
+        if (!page) throw new MissingPageError("The transcript watch returned no page. Open terminal or retry.");
+        seat(page);
+        attempt = 0;
+        setError(null);
+        setRetrying(false);
+        setLoading(false);
       } catch (cause) {
-        if (!disposed) setError(cause instanceof Error ? cause.message : String(cause));
-      } finally {
-        if (!disposed) setLoading(false);
+        if (stale()) return;
+        if (!isUnresolvedIdentity(cause) && !(cause instanceof MissingPageError)) { retryLater(cause); return; }
+        // The daemon could not resolve this window's identity (e.g. a stale session id). Show
+        // this window's own live pane content instead of a hard error or another agent's
+        // cached history, and never surface the error banner when that fallback succeeds.
+        const fallback = await captureFallbackRow(params);
+        if (stale()) return;
+        setRetrying(false);
+        setLoading(false);
+        if (!fallback) { setError(cause instanceof Error ? cause.message : String(cause)); return; }
+        cacheable = false;
+        apply([fallback], state.rows.map((row) => row.key), false);
+        setNextBefore(null);
+        setRemaining(null);
+        flushBuffered();
+        setRevision((n) => n + 1);
       }
-    });
+    };
+    // Ask the daemon for the watch again without dropping anything: used when events were lost
+    // or the connection was re-established underneath a pane that is already showing rows.
+    const rewatch = () => {
+      if (stale() || rewatchQueued || retryTimer !== undefined) return;
+      rewatchQueued = true;
+      queue(async () => { rewatchQueued = false; await open(); });
+    };
+    rewatchActive = rewatch;
+    queue(open);
     onCleanup(() => {
+      // The text streamed since the last structural change is only in the store: save it so the
+      // next mount of this identity paints what was last on screen.
+      if (initialized && run === epoch) persistPage();
       disposed = true;
+      if (rewatchActive === rewatch) rewatchActive = undefined;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
       unsubscribe?.();
       // Queue stop after a pending start, before the next activation of this same pane.
       lifecycle = lifecycle.catch(() => undefined).then(async () => {
@@ -258,6 +342,13 @@ export function createTranscript(target: () => TranscriptTarget | null) {
       });
     });
   });
+
+  // The shared daemon connection was re-established: the native client replayed this watch
+  // without reading its reply, so whatever was written in the gap is not on screen yet.
+  // The first epoch seen is only a baseline.
+  createEffect(on(connectionEpoch, (current, previous) => {
+    if (previous !== undefined && current !== previous) rewatchActive?.();
+  }, { defer: true }));
 
   async function loadOlder() {
     const params = target();
@@ -284,5 +375,5 @@ export function createTranscript(target: () => TranscriptTarget | null) {
       if (run === epoch) setLoading(false);
     }
   }
-  return { rows: () => state.rows, nextBefore, remaining, loading, error, revision, pagedOnce, activity, inputStates, loadOlder };
+  return { rows: () => state.rows, nextBefore, remaining, loading, error, retrying, revision, pagedOnce, activity, inputStates, loadOlder };
 }

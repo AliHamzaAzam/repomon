@@ -1,14 +1,19 @@
 import {
+  createEffect,
   createMemo,
   createRenderEffect,
   createSignal,
+  on,
   onCleanup,
   onMount,
+  untrack,
 } from "solid-js";
 
 import type { FileEntry, FileReadResult, Lane } from "../bindings";
 import { translateError, type TranslatedError } from "../ipc/errors";
-import { DaemonRpcError, daemonCall, subscribeDaemon } from "../ipc/rpc";
+import { DaemonRpcError, daemonCall, subscribeDaemon, type DaemonEvent } from "../ipc/rpc";
+import { connectionEpoch } from "./connectionEpoch";
+import { keepDaemonSubscribed, type DaemonSubscriptionHandle } from "./daemonSubscribe";
 import type { FleetStore } from "./fleet";
 
 function readFileState(result: FileReadResult) {
@@ -102,8 +107,14 @@ function writePersistedStorage(data: PersistedEditorStorage) {
   } catch {}
 }
 
-export function createEditorStore(fleet: FleetStore) {
+export interface EditorStoreOptions {
+  /// Whether an Editor surface is on screen. Defaults to always visible.
+  visible?: () => boolean;
+}
+
+export function createEditorStore(fleet: FleetStore, options: EditorStoreOptions = {}) {
   const persisted = readPersistedStorage();
+  const isVisible = options.visible ?? (() => true);
 
   const [treeColumnWidth, setTreeColumnWidthSignal] = createSignal<number>(
     typeof persisted.treeColumnWidth === "number" && persisted.treeColumnWidth >= MIN_TREE_WIDTH_PX
@@ -352,6 +363,12 @@ export function createEditorStore(fleet: FleetStore) {
       return next;
     });
     persistCurrentLane();
+  }
+
+  function retryDir(path: string) {
+    const laneId = currentLaneId();
+    if (laneId == null) return;
+    void loadDir(laneId, path);
   }
 
   function refreshTree() {
@@ -665,6 +682,8 @@ export function createEditorStore(fleet: FleetStore) {
       setActivePathSignal(cached.activePath);
       setExpandedDirs(new Set<string>(cached.expandedDirs));
       setDirCache(new Map(cached.dirCache));
+      // A lane visited while the Editor was hidden still owes its first load.
+      hydrateIfShown();
       return;
     }
 
@@ -695,11 +714,26 @@ export function createEditorStore(fleet: FleetStore) {
     setExpandedDirs(restoredExpanded);
     setDirCache(new Map());
 
-    void loadDir(newLaneId, "");
+    pendingHydration.set(newLaneId, restoredActive);
+    hydrateIfShown();
+  }
+
+  // Lanes whose root listing and restored tab have not been fetched yet, with the tab to read.
+  // Selecting a lane must not touch its drive while no Editor is on screen: a worktree whose
+  // drive stopped answering held the whole daemon connection on that file.list.
+  const pendingHydration = new Map<number, string | null>();
+
+  function hydrateIfShown() {
+    const laneId = activeLaneId;
+    if (laneId == null || !pendingHydration.has(laneId) || !untrack(isVisible)) return;
+    const restoredActive = pendingHydration.get(laneId) ?? null;
+    pendingHydration.delete(laneId);
+
+    void loadDir(laneId, "");
     if (restoredActive) {
       void (async () => {
         try {
-          const result = await daemonCall("file.read", { lane_id: newLaneId, path: restoredActive });
+          const result = await daemonCall("file.read", { lane_id: laneId, path: restoredActive });
           updateOpenFile(restoredActive, (f) => ({
             ...f,
             ...readFileState(result),
@@ -717,6 +751,10 @@ export function createEditorStore(fleet: FleetStore) {
     const lane = selectedLane();
     const newLaneId = lane?.id ?? null;
     switchLane(newLaneId);
+  });
+
+  createRenderEffect(() => {
+    if (isVisible()) hydrateIfShown();
   });
 
   const [finderOpen, setFinderOpen] = createSignal(false);
@@ -856,11 +894,29 @@ export function createEditorStore(fleet: FleetStore) {
     indexCacheByLane.set(laneId, new Set(paths));
   }
 
+  let subscription: DaemonSubscriptionHandle | undefined;
+
+  function resyncActiveLane() {
+    indexCacheByLane.clear();
+    const laneId = activeLaneId;
+    if (laneId == null) return;
+    if (isVisible()) {
+      queueDirReload(laneId, "");
+      for (const dir of expandedDirs()) queueDirReload(laneId, dir);
+    }
+    for (const file of openFiles()) void syncExternalChange(file.path, laneId);
+  }
+
   onMount(() => {
     let active = true;
-    let stop: (() => void) | undefined;
-    void subscribeDaemon((event) => {
-      if (!active || event.method !== "event.file.changed") return;
+
+    const onDaemonEvent = (event: DaemonEvent) => {
+      if (!active) return;
+      if (event.method === "event.client.lagged") {
+        resyncActiveLane();
+        return;
+      }
+      if (event.method !== "event.file.changed") return;
       const params = event.params as {
         lane_id?: number;
         path?: string;
@@ -873,6 +929,18 @@ export function createEditorStore(fleet: FleetStore) {
       const path = params.path;
       const op = params.op;
       const from = params.from;
+
+      if ((params as { bulk?: boolean }).bulk === true) {
+        // Too many files changed to name them (a checkout, a build, an install). Nothing shown
+        // can be trusted: refetch the index, every listed directory and every open file.
+        indexCacheByLane.delete(laneId);
+        queueDirReload(laneId, "");
+        if (laneId === activeLaneId) {
+          for (const dir of expandedDirs()) queueDirReload(laneId, dir);
+          for (const file of openFiles()) void syncExternalChange(file.path, laneId);
+        }
+        return;
+      }
 
       const parentDir = path.split("/").slice(0, -1).join("/");
       queueDirReload(laneId, parentDir);
@@ -902,19 +970,39 @@ export function createEditorStore(fleet: FleetStore) {
         }
         void syncExternalChange(path, laneId);
       }
-    })
-      .then((unsub) => {
-        if (active) stop = unsub;
-        else unsub();
-      })
-      .catch(() => undefined);
+    };
+
+    subscription = keepDaemonSubscribed(subscribeDaemon, onDaemonEvent, {
+      onRecovered: resyncActiveLane,
+    });
 
     onCleanup(() => {
       active = false;
-      if (debounceTimer) clearTimeout(debounceTimer);
-      stop?.();
+      if (debounceTimer) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      subscription?.stop();
+      subscription = undefined;
     });
   });
+
+  // Wake any pending startup retry immediately once the fleet connects, and resync open
+  // buffers/directories whenever the shared daemon connection re-establishes.
+  createEffect(() => {
+    if (typeof fleet.synced === "function" && fleet.synced()) {
+      subscription?.retryNow();
+    }
+  });
+
+  createEffect(
+    on(connectionEpoch, (current, previous) => {
+      subscription?.retryNow();
+      if (previous !== undefined && current !== previous) {
+        resyncActiveLane();
+      }
+    }),
+  );
 
   const activeFile = createMemo(() => {
     const p = activePath();
@@ -962,6 +1050,7 @@ export function createEditorStore(fleet: FleetStore) {
     expandDir,
     collapseDir,
     refreshTree,
+    retryDir,
     revealFile,
     languageOverrides,
     setLanguageOverride,

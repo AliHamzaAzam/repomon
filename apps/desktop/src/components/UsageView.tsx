@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 
 import type { UsageBucket, UsageFinding, UsageGroupBy, UsageSessionRow } from "../bindings";
 import type { FleetStore } from "../stores/fleet";
+import { keepDaemonSubscribed } from "../stores/daemonSubscribe";
 import { sessionDurationMs, type SessionSort, type UsageStore } from "../stores/usage";
 import {
   IconCheck,
@@ -193,17 +194,19 @@ export default function UsageView(props: UsageViewProps) {
 
   onMount(() => {
     void store.refresh();
-    let stop: (() => void) | undefined;
-    let active = true;
-    void store.subscribe?.((event) => {
-      if (event.method === "event.usage.changed") void store.refresh();
-    }).then((off) => {
-      if (active) stop = off;
-      else off();
-    });
+    const subscribe = store.subscribe;
+    if (!subscribe) return;
+    const subscription = keepDaemonSubscribed(
+      subscribe,
+      (event) => {
+        if (event.method === "event.usage.changed" || event.method === "event.client.lagged") {
+          void store.refresh();
+        }
+      },
+      { onRecovered: () => void store.refresh() },
+    );
     onCleanup(() => {
-      active = false;
-      stop?.();
+      subscription.stop();
     });
   });
 
@@ -280,7 +283,7 @@ export default function UsageView(props: UsageViewProps) {
               >
                 {previous.label}
               </button>
-              <IconChevronRight size={10} class="text-muted/70" aria-hidden="true" />
+              <IconChevronRight size={10} class="text-muted" aria-hidden="true" />
             </>
           )}
         </For>
@@ -291,7 +294,11 @@ export default function UsageView(props: UsageViewProps) {
 
       <Show when={(store.status()?.stale_sources ?? 0) > 0}><p role="status" class="px-4 py-1.5 text-xs text-muted">Recounting {Math.max(0, (store.status()?.sources ?? 0) - (store.status()?.stale_sources ?? 0))} of {store.status()?.sources} transcripts, totals will settle shortly</p></Show>
       <Show when={store.error()}>
-        <p class="border-b border-line px-4 py-2 text-xs text-fault">{store.error()}</p>
+        {/* A sentence a person can act on, with the daemon's own words kept beside it. */}
+        <p class="border-b border-line px-4 py-2 text-xs text-fault" role="alert">
+          <span class="font-medium">Couldn't load usage.</span>{" "}
+          <span class="font-mono text-[11px] text-muted">{store.error()}</span>
+        </p>
       </Show>
       <Show when={store.lastExport()}>
         <p class="border-b border-line px-4 py-2 text-xs text-muted">
@@ -580,7 +587,7 @@ function SortButton(props: {
       onClick={() => props.onSelect(props.column.id)}
     >
       {props.column.label}
-      <span class={props.active ? "text-foreground" : "text-muted/60"} aria-hidden="true">
+      <span class={props.active ? "text-foreground" : "text-muted"} aria-hidden="true">
         <IconChevronDown size={10} />
       </span>
     </button>

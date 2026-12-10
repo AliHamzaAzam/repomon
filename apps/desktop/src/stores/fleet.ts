@@ -1,6 +1,6 @@
 import { isForeground, startVisibilityPolling } from "./visibilityPolling";
 import { createMemo, createSignal } from "solid-js";
-import { createStore, reconcile } from "solid-js/store";
+import { createStore, reconcile, unwrap } from "solid-js/store";
 
 import type { AccountUsage, UsageRefreshResult, UsageRefreshed, AgentSession, Lane, Repo } from "../bindings";
 import type { UsageRefreshedReason } from "../bindings/UsageRefreshedReason";
@@ -14,12 +14,39 @@ const REFRESHED_REASONS: readonly UsageRefreshedReason[] = [
   "error",
 ];
 import { daemonCall, subscribeDaemon, type DaemonEvent } from "../ipc/rpc";
+import {
+  createRetentionState,
+  expectGone,
+  isUnconfirmed,
+  laneKey,
+  retainLanes,
+  retainTerminals,
+  windowKey,
+  type TerminalEntry,
+} from "./fleetRetention";
+
+export { isUnconfirmed, type TerminalEntry, type Unconfirmed } from "./fleetRetention";
+
+/// What one load reads. `full` reads everything. `fast` reads only what moves by the second:
+/// the lanes with their agents, and the open shells. The repo list, the sidebar settings, the
+/// quota reports and today's cost change rarely, are announced by daemon events when they do,
+/// and were being fetched again on every heartbeat.
+export type FleetLoadScope = "full" | "fast";
+
+/// How long the slow-changing parts may go unread when no event has announced a change. A
+/// safety net for a missed event, not the way changes are expected to arrive.
+export const SLOW_REFRESH_MS = 60_000;
 
 export interface FleetSnapshot {
-  repos: Repo[];
+  /// Null when this load did not read the repo list (a `fast` load); the store keeps what it has.
+  repos: Repo[] | null;
   lanes: Lane[];
-  usage: AccountUsage[];
-  terminals: Array<{ lane_id: number; id: string }>;
+  /// Null when `usage.get` failed. The store keeps the last good reports rather than blanking
+  /// the rate-limits card on one slow call.
+  usage: AccountUsage[] | null;
+  /// Null when `terminal.list_all` failed. An empty list here would close every shell tab, so a
+  /// failure must stay distinguishable from "there are no shells".
+  terminals: Array<{ lane_id: number; id: string }> | null;
   /// Sidebar-affecting settings, read from the daemon rather than cached locally so a change made
   /// in the TUI shows up here without a restart. Null when the call failed; the store keeps the
   /// last good value in that case.
@@ -29,23 +56,35 @@ export interface FleetSnapshot {
   /// Resolved per-lane agent tab sort mode ("activity" | "manual"). Null when config.get failed.
   tabSortMode: string | null;
   /// Today's equivalent API cost from the usage ledger, for the sidebar's rate-limits card.
-  /// Optional: a source that does not read the ledger simply leaves the line off.
+  /// Omitted when it was not read this time (the call failed, or the source does not read the
+  /// ledger): the store then keeps the figure it has. Null says the ledger has no figure.
   costToday?: number | null;
 }
 
+/// Waits between attempts to subscribe to daemon events after a refusal. The last one repeats.
+const SUBSCRIBE_RETRY_MS = [1000, 3000, 10_000];
+
 export interface FleetSource {
-  load(): Promise<FleetSnapshot>;
+  /// `scope` is advice: a source that always returns everything is correct, only wasteful.
+  load(scope?: FleetLoadScope): Promise<FleetSnapshot>;
   refreshUsage(): Promise<UsageRefreshResult | void>;
   subscribe(onEvent: (event: DaemonEvent) => void): Promise<() => void>;
 }
 
 export const daemonFleetSource: FleetSource = {
-  async load() {
+  async load(scope: FleetLoadScope = "full") {
+    if (scope === "fast") {
+      const [lanes, terminals] = await Promise.all([
+        daemonCall("lane.list"),
+        daemonCall("terminal.list_all").catch(() => null),
+      ]);
+      return { repos: null, lanes, usage: null, terminals, sortReposByActivity: null, sortMode: null, tabSortMode: null };
+    }
     const [repos, lanes, usage, terminals, config, today] = await Promise.all([
       daemonCall("repo.list"),
       daemonCall("lane.list"),
-      daemonCall("usage.get").catch(() => []),
-      daemonCall("terminal.list_all").catch(() => []),
+      daemonCall("usage.get").catch(() => null),
+      daemonCall("terminal.list_all").catch(() => null),
       daemonCall("config.get").catch(() => null),
       daemonCall("usage.summary", { range: "today", group_by: "kind" }).catch(() => null),
     ]);
@@ -58,7 +97,7 @@ export const daemonFleetSource: FleetSource = {
       sortMode: config && typeof config.sort_mode === "string" ? config.sort_mode : null,
       tabSortMode:
         config && typeof config.tab_sort_mode === "string" ? config.tab_sort_mode : null,
-      costToday: today ? today.totals.cost_usd : null,
+      costToday: today ? today.totals.cost_usd : undefined,
     };
   },
   refreshUsage: async () => {
@@ -398,6 +437,15 @@ export function matchesLane(lane: Lane, query: string): boolean {
 export function withSessionKeys(lanes: Lane[]): Lane[] {
   return lanes.map((lane) => ({
     ...lane,
+    // Wire payloads omit `last_known` and `merged` when false; normalizing them explicitly ensures
+    // Solid's keyed reconcile always clears stale flags immediately when a fresh probe succeeds.
+    state: lane.state
+      ? {
+          ...lane.state,
+          last_known: Boolean(lane.state.last_known),
+          merged: Boolean(lane.state.merged),
+        }
+      : lane.state,
     agent_sessions: lane.agent_sessions.map((agent, index) => {
       if (agent.id !== 0) return agent;
       const seed = agent.session_id ?? agent.tmux_window ?? `idx-${index}`;
@@ -408,11 +456,95 @@ export function withSessionKeys(lanes: Lane[]): Lane[] {
   }));
 }
 
-function byPriority(a: Lane, b: Lane): number {
-  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-  const urgent = Number(laneIndicator(b).urgent) - Number(laneIndicator(a).urgent);
-  if (urgent) return urgent;
-  return Date.parse(b.last_activity_at) - Date.parse(a.last_activity_at);
+/// Pinned lanes first, then lanes that need the operator, then most recent activity. Each lane's
+/// sort key is worked out once: comparing through `laneIndicator` rebuilt every lane's agent
+/// states and re-parsed its timestamp on every comparison, on every fleet update.
+export function sortByPriority(lanes: readonly Lane[]): Lane[] {
+  return lanes
+    .map((lane) => ({ lane, pinned: lane.pinned, urgent: laneIndicator(lane).urgent, at: Date.parse(lane.last_activity_at) }))
+    .sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      const urgent = Number(b.urgent) - Number(a.urgent);
+      if (urgent) return urgent;
+      return b.at - a.at;
+    })
+    .map((entry) => entry.lane);
+}
+
+/// How soon an event that changes fleet data is reflected.
+const EVENT_DEBOUNCE_MS = 60;
+/// The least time between two loads when the only reason for the second is a hint that something
+/// on disk moved. Those hints arrive several times a second while any agent is writing.
+export const HINT_FLOOR_MS = 1_000;
+/// How long automatic loads wait after one, two, three... consecutive failed loads. A daemon that
+/// is failing because it is busy is not helped by being asked again at once.
+export const LOAD_BACKOFF_MS = [1_200, 2_500, 5_000, 10_000, 15_000];
+
+/// What a daemon event means for the fleet snapshot:
+/// - `ignore`: it carries nothing the snapshot holds (terminal bytes, transcript deltas).
+/// - `prompt`: fleet data changed; reload within the event debounce.
+/// - `hint`: something on disk moved and the snapshot may be a little behind; reload, but no more
+///   often than the hint floor. The heartbeat would pick it up anyway.
+/// - `resync`: events were lost or the daemon moved; reload now, whatever else is pending.
+export type FleetEventWeight = "ignore" | "prompt" | "hint" | "resync";
+
+const IGNORED_EVENTS: ReadonlySet<string> = new Set([
+  "event.agent.bytes",
+  "event.agent.output",
+  "event.agent.grid",
+  // A streaming conversation fires this once per token; reloading the fleet on each reconciled
+  // the whole lane store many times a second and starved every mounted pane.
+  "event.agent.transcript",
+  "event.orchestrator.output",
+  "event.ext.changed",
+  "event.message.stored",
+]);
+
+const PROMPT_EVENTS: ReadonlySet<string> = new Set([
+  "event.agent.status",
+  "event.agent.stream_closed",
+  "event.lane.created",
+  "event.lane.deleted",
+  "event.lane.changed",
+  "event.repo.added",
+  "event.repo.removed",
+  "event.config.changed",
+  "event.usage.changed",
+  "event.usage.refreshed",
+  "event.notification",
+  "event.orchestrator.status",
+]);
+
+/// Events that announce a change to something only a `full` load reads.
+const SLOW_PART_EVENTS: ReadonlySet<string> = new Set([
+  "event.repo.added",
+  "event.repo.removed",
+  "event.config.changed",
+  "event.usage.changed",
+  "event.usage.refreshed",
+  "event.agent.changed",
+]);
+
+export function changesSlowParts(event: DaemonEvent): boolean {
+  if (SLOW_PART_EVENTS.has(event.method)) return true;
+  // The structural form of `event.repo.changed` (hide, rename, reorder): no path named.
+  return event.method === "event.repo.changed" && fleetEventWeight(event) === "prompt";
+}
+
+export function fleetEventWeight(event: DaemonEvent): FleetEventWeight {
+  if (IGNORED_EVENTS.has(event.method)) return "ignore";
+  // The native event forwarder dropped events for this window, or the daemon rebound its socket.
+  if (event.method === "event.client.lagged" || event.method === "event.daemon.rebound") return "resync";
+  if (PROMPT_EVENTS.has(event.method)) return "prompt";
+  if (event.method === "event.repo.changed") {
+    // The daemon uses this one name for two things: a file under a watched root changed (it
+    // names the path, and fires for every write any agent makes), and a structural change to
+    // the repo list or the open shells (no path).
+    const path = (event.params as { path?: unknown } | null | undefined)?.path;
+    return typeof path === "string" && path !== "" ? "hint" : "prompt";
+  }
+  // `event.file.changed` and anything this client does not know yet: never missed, never urgent.
+  return "hint";
 }
 
 export function createFleetStore(source: FleetSource = daemonFleetSource) {
@@ -422,7 +554,10 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   const repos = () => repoStore;
   const lanes = () => laneStore;
   const [usage, setUsage] = createSignal<AccountUsage[]>([]);
-  const [terminals, setTerminals] = createSignal<Array<{ lane_id: number; id: string }>>([]);
+  const [terminals, setTerminals] = createSignal<TerminalEntry[]>([]);
+  // Which lanes, agent windows and shells the latest snapshots omitted, and which removals are
+  // already known to be real. See fleetRetention.ts for the rule.
+  const retention = createRetentionState();
   const [selectedLaneId, setSelectedLaneIdRaw] = createSignal<number | null>(null);
   // Whether the operator explicitly asked for the home screen, as opposed to no lane being
   // selected yet. Without this, the auto-select fallback below would pull the operator back
@@ -446,6 +581,14 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   const [loading, setLoading] = createSignal(false);
   const [synced, setSynced] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  // When the fleet on screen was last confirmed by the daemon, and how many loads in a row have
+  // failed since. Together they let the shell say "showing the fleet as of 14:32" instead of
+  // presenting an old snapshot as live.
+  const [lastSyncedAt, setLastSyncedAt] = createSignal<number | null>(null);
+  const [loadFailures, setLoadFailures] = createSignal(0);
+  // One line for the shell to show when the selected lane stopped being reported and its hold
+  // ran out. The selection goes Home, never to another lane, and this says why.
+  const [laneNotice, setLaneNotice] = createSignal<string | null>(null);
 
   let active = false;
   let stopPolling: (() => void) | undefined;
@@ -481,14 +624,15 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   // Every filter reads the same `agentState` the rows and chips do, so a chip can never select a
   // set the rows disagree with.
   const visibleLanes = createMemo(() =>
-    fleetLanes()
-      .filter((lane) => matchesLane(lane, query()))
-      .filter((lane) => !urgentOnly() || laneIndicator(lane).urgent)
-      .filter(
-        (lane) =>
-          !runningOnly() || lane.agent_sessions.some((agent) => agentState(agent) === "running"),
-      )
-      .sort(byPriority),
+    sortByPriority(
+      fleetLanes()
+        .filter((lane) => matchesLane(lane, query()))
+        .filter((lane) => !urgentOnly() || laneIndicator(lane).urgent)
+        .filter(
+          (lane) =>
+            !runningOnly() || lane.agent_sessions.some((agent) => agentState(agent) === "running"),
+        ),
+    ),
   );
 
   const selectedLane = createMemo(() =>
@@ -506,37 +650,84 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   let loadToken = 0;
   let loadPromise: Promise<void> | undefined;
   let followupPromise: Promise<void> | undefined;
+  // Whether the queued follow-up was asked for explicitly (see `requestLoad`).
+  let followupExplicit = false;
+  // Consecutive failed loads, and the time before which automatic loads stay away.
+  let failedLoads = 0;
+  let retryNotBefore = 0;
+  let lastLoadStartedAt = 0;
+  // Whether something only a full load reads is known (or assumed) to have changed, and when a
+  // full load last started.
+  let slowDirty = true;
+  let lastFullStartedAt = 0;
 
-  function refresh(): Promise<void> {
+  /// One load at a time, with at most one queued behind it. `explicit` is a load someone asked
+  /// for (the operator, or an action that just changed something); the heartbeat and daemon
+  /// events are not, and those wait out the backoff that follows a failed load.
+  function requestLoad(explicit: boolean): Promise<void> {
     if (!active) return Promise.resolve();
     if (loadPromise) {
+      if (explicit) followupExplicit = true;
       if (!followupPromise) {
         const token = loadToken;
         const next = loadPromise.then(() => {
           if (followupPromise === next) followupPromise = undefined;
-          if (active && token === loadToken) return refresh();
+          const wanted = followupExplicit;
+          followupExplicit = false;
+          if (!active || token !== loadToken) return;
+          if (!wanted && Date.now() < retryNotBefore) return;
+          return requestLoad(wanted);
         });
         followupPromise = next;
       }
       return followupPromise;
     }
-    const pending = load(loadToken).finally(() => {
+    if (!explicit && Date.now() < retryNotBefore) return Promise.resolve();
+    const now = Date.now();
+    lastLoadStartedAt = now;
+    // An explicit load always reads everything: it usually follows an action that changed it.
+    const scope: FleetLoadScope = explicit || slowDirty || now - lastFullStartedAt >= SLOW_REFRESH_MS ? "full" : "fast";
+    if (scope === "full") {
+      // Cleared at the start, so an event that lands while this load runs marks it dirty again.
+      slowDirty = false;
+      lastFullStartedAt = now;
+    }
+    const pending = load(loadToken, scope).finally(() => {
       if (loadPromise === pending) loadPromise = undefined;
     });
     loadPromise = pending;
     return pending;
   }
 
-  async function load(token: number) {
+  function refresh(): Promise<void> {
+    return requestLoad(true);
+  }
+
+  /// The heartbeat's and the event stream's load: skipped while backing off.
+  function autoRefresh(): void {
+    void requestLoad(false);
+  }
+
+  async function load(token: number, scope: FleetLoadScope) {
     setLoading(true);
     try {
-      const snapshot = await source.load();
+      const snapshot = await source.load(scope);
       if (!active || token !== loadToken) return;
-      setRepoStore(reconcile(snapshot.repos, { key: "id" }));
-      setLaneStore(reconcile(withSessionKeys(snapshot.lanes), { key: "id" }));
-      setUsage(snapshot.usage);
-      setCostToday(snapshot.costToday ?? null);
-      setTerminals(snapshot.terminals);
+      const now = Date.now();
+      // Hold what one snapshot merely failed to mention. Everything below, the selection
+      // fallback included, works from the merged list so a brief gap moves nothing.
+      const firstSync = !synced();
+      const selectedBefore = unwrap(laneStore).find((lane) => lane.id === selectedLaneId());
+      const lanes = retainLanes(unwrap(laneStore), snapshot.lanes, retention, now);
+      if (snapshot.repos !== null) setRepoStore(reconcile(snapshot.repos, { key: "id" }));
+      setLaneStore(reconcile(withSessionKeys(lanes), { key: "id" }));
+      // A failed optional call keeps the previous value: blanking the shell list on one timeout
+      // would close every shell pane.
+      if (snapshot.usage !== null) setUsage(snapshot.usage);
+      if (snapshot.costToday !== undefined) setCostToday(snapshot.costToday);
+      if (snapshot.terminals !== null) {
+        setTerminals(retainTerminals(terminals(), snapshot.terminals, retention, now));
+      }
       if (snapshot.sortMode !== null && isRepoSortMode(snapshot.sortMode)) {
         setSortMode(snapshot.sortMode);
       } else if (snapshot.sortReposByActivity !== null) {
@@ -547,24 +738,85 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
       }
       setSynced(true);
       setError(null);
+      setLastSyncedAt(now);
+      setLoadFailures(0);
+      failedLoads = 0;
+      retryNotBefore = 0;
       const current = selectedLaneId();
       // Never auto-select into a repo the user hid, and drop the selection if the repo it lives
       // in was just hidden.
-      const selectable = snapshot.lanes.filter((lane) => !lane.repo.hidden);
+      const selectable = lanes.filter((lane) => !lane.repo.hidden);
       if (!homeSelected() && (current === null || !selectable.some((lane) => lane.id === current))) {
-        // The repomind home is selectable (the pinned row selects it) but never the default:
-        // landing there on first sync would leave every repo group unhighlighted.
-        const ordinary = selectable.filter((lane) => !isControllerLane(lane));
-        setSelectedLaneIdRaw([...ordinary].sort(byPriority)[0]?.id ?? null);
+        if (firstSync) {
+          // The repomind home is selectable (the pinned row selects it) but never the default:
+          // landing there on first sync would leave every repo group unhighlighted.
+          const ordinary = selectable.filter((lane) => !isControllerLane(lane));
+          setSelectedLaneIdRaw(sortByPriority(ordinary)[0]?.id ?? null);
+        } else if (current !== null) {
+          // The lane in view is gone. Moving the operator into some other lane, possibly in
+          // another repository, reads as the app losing their place, so the only fallback after
+          // the first sync is Home. A lane that was being held (the daemon stopped reporting it
+          // and the hold ran out) gets one line saying so; a removal the operator asked for
+          // needs no explanation.
+          if (selectedBefore && isUnconfirmed(selectedBefore)) {
+            const name = selectedBefore.worktree.branch ?? selectedBefore.worktree.name;
+            setLaneNotice(`${selectedBefore.repo.label ?? selectedBefore.repo.name} / ${name} is no longer reported by the daemon.`);
+          }
+          selectHome();
+        }
       }
     } catch (cause) {
-      if (active && token === loadToken) setError(cause instanceof Error ? cause.message : String(cause));
+      if (active && token === loadToken) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+        failedLoads += 1;
+        setLoadFailures(failedLoads);
+        retryNotBefore = Date.now() + LOAD_BACKOFF_MS[Math.min(failedLoads, LOAD_BACKOFF_MS.length) - 1];
+        // Whatever a failed full load was meant to pick up is still outstanding.
+        if (scope === "full") slowDirty = true;
+      }
     } finally {
       if (active && token === loadToken) setLoading(false);
     }
   }
 
+  /// Tell the store a removal is real, so the next snapshot that omits it drops it at once
+  /// instead of holding it through the grace period. Called by the actions that delete a lane,
+  /// stop an agent, close a shell or remove a repo, and by the daemon's own removal events.
+  /// Naming something that then stays present is harmless: the mark simply expires.
+  function forget(target: { laneId?: number; repoId?: number; window?: string }) {
+    const keys: string[] = [];
+    if (target.window !== undefined) keys.push(windowKey(target.window));
+    if (target.laneId !== undefined) keys.push(laneKey(target.laneId));
+    if (target.laneId !== undefined || target.repoId !== undefined) {
+      for (const lane of unwrap(laneStore)) {
+        if (lane.id !== target.laneId && lane.repo.id !== target.repoId) continue;
+        keys.push(laneKey(lane.id));
+        for (const session of lane.agent_sessions) {
+          if (session.tmux_window) keys.push(windowKey(session.tmux_window));
+        }
+        for (const terminal of terminals()) {
+          if (terminal.lane_id === lane.id) keys.push(windowKey(terminal.id));
+        }
+      }
+    }
+    expectGone(retention, keys, Date.now());
+  }
+
+  /// The daemon's own word that something is gone. `event.agent.stream_closed` is only sent once
+  /// the daemon has failed to reopen the window's byte stream, so it is as good as a local stop.
+  function noteRemovalEvent(event: DaemonEvent) {
+    const params = (event.params ?? {}) as { window?: unknown; lane_id?: unknown; repo_id?: unknown };
+    if (event.method === "event.agent.stream_closed" && typeof params.window === "string") {
+      forget({ window: params.window });
+    } else if (event.method === "event.lane.deleted" && typeof params.lane_id === "number") {
+      forget({ laneId: params.lane_id });
+    } else if (event.method === "event.repo.removed" && typeof params.repo_id === "number") {
+      forget({ repoId: params.repo_id });
+    }
+  }
+
   let subscriptionReady: Promise<void> = Promise.resolve();
+  let subscribeRetry: ReturnType<typeof setTimeout> | undefined;
   type UsageWait = {
     requestId?: number;
     early: Map<number, UsageRefreshed>;
@@ -583,12 +835,12 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
   }
 
   function usageEvent(event: DaemonEvent) {
-    // Terminal frames and transcript deltas do not change fleet-level metadata (repos, lanes,
-    // usage). A streaming conversation fires event.agent.transcript once per token; treating that
-    // as a fleet-wide refresh trigger reconciled the whole lane store many times a second and
-    // starved every other mounted pane, terminals included. The 1.2s heartbeat poll still picks
-    // up whatever this misses (headline, last_activity_at).
-    if (["event.agent.bytes", "event.agent.output", "event.agent.grid", "event.agent.transcript"].includes(event.method)) return;
+    // Not every event is a reason to reload six RPCs' worth of fleet. The heartbeat still picks
+    // up whatever an ignored or throttled event would have shown (headline, last_activity_at).
+    const weight = fleetEventWeight(event);
+    if (weight === "ignore") return;
+    if (changesSlowParts(event)) slowDirty = true;
+    noteRemovalEvent(event);
     if (event.method === "event.usage.refreshed") {
       const result = event.params as UsageRefreshed | undefined;
       if (result && Number.isFinite(result.request_id) && Array.isArray(result.snapshot)
@@ -602,7 +854,9 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
         }
       }
     }
-    queueRefresh();
+    if (weight === "resync") resync();
+    else if (weight === "prompt") scheduleRefresh(EVENT_DEBOUNCE_MS);
+    else scheduleRefresh(Math.max(EVENT_DEBOUNCE_MS, HINT_FLOOR_MS - (Date.now() - lastLoadStartedAt)));
   }
 
   async function refreshUsage() {
@@ -640,12 +894,32 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     return result;
   }
 
-  function queueRefresh() {
-    if (!active || !isForeground() || refreshTimer !== undefined) return;
+  let refreshDueAt = 0;
+
+  /// Reload after `delay`, keeping whichever pending reload is due sooner. Event-driven reloads
+  /// are a foreground courtesy: a background window is served by the slow poll alone, and a
+  /// reload queued in the foreground does not run if focus has left by the time it is due.
+  function scheduleRefresh(delay: number) {
+    if (!active || !isForeground()) return;
+    const due = Date.now() + delay;
+    if (refreshTimer !== undefined) {
+      if (refreshDueAt <= due) return;
+      clearTimeout(refreshTimer);
+    }
+    refreshDueAt = due;
     refreshTimer = setTimeout(() => {
       refreshTimer = undefined;
-      if (active && isForeground()) void refresh();
-    }, 60);
+      if (active && isForeground()) autoRefresh();
+    }, delay);
+  }
+
+  /// Reload everything now: events were lost, or the connection to the daemon was re-established
+  /// and whatever happened in between was never announced. Not subject to the hint floor, the
+  /// foreground policy or the failure backoff.
+  function resync(): Promise<void> {
+    if (refreshTimer !== undefined) clearTimeout(refreshTimer);
+    refreshTimer = undefined;
+    return refresh();
   }
 
   function start() {
@@ -654,26 +928,49 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     const token = loadToken;
     void refresh();
     // Heartbeat poll at 1.2s cadence to ensure fast UI updates without excessive overhead.
-    stopPolling = startVisibilityPolling(() => void refresh(), 1200);
-    subscriptionReady = source
+    stopPolling = startVisibilityPolling(autoRefresh, 1200);
+    subscriptionReady = subscribe(token);
+  }
+
+  /// Listen for daemon events, trying again for as long as the store runs. A subscription the
+  /// host refused once (its daemon connection was still coming up) used to be dropped for good,
+  /// which left the store on its heartbeat poll alone until the next reconnect.
+  function subscribe(token: number, attempt = 0): Promise<void> {
+    return source
       .subscribe(usageEvent)
       .then((stop) => {
-        if (active && token === loadToken) unsubscribe = stop;
-        else stop();
+        if (!active || token !== loadToken) return stop();
+        unsubscribe = stop;
+        // Whatever was announced while nobody was listening was missed: read it instead.
+        if (attempt > 0) void resync();
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (!active || token !== loadToken) return;
+        const delay = SUBSCRIBE_RETRY_MS[Math.min(attempt, SUBSCRIBE_RETRY_MS.length - 1)];
+        subscribeRetry = setTimeout(() => {
+          subscribeRetry = undefined;
+          if (active && token === loadToken) subscriptionReady = subscribe(token, attempt + 1);
+        }, delay);
+      });
   }
 
   function stop() {
     active = false;
     loadToken += 1;
     followupPromise = undefined;
+    followupExplicit = false;
+    failedLoads = 0;
+    retryNotBefore = 0;
+    // A restart follows a gap in which nothing was heard: read everything again.
+    slowDirty = true;
     if (refreshTimer !== undefined) clearTimeout(refreshTimer);
     refreshTimer = undefined;
     setLoading(false);
     if (usageWait) settleUsage(usageWait, undefined);
     stopPolling?.();
     stopPolling = undefined;
+    if (subscribeRetry !== undefined) clearTimeout(subscribeRetry);
+    subscribeRetry = undefined;
     unsubscribe?.();
     unsubscribe = undefined;
   }
@@ -719,12 +1016,18 @@ export function createFleetStore(source: FleetSource = daemonFleetSource) {
     loading,
     synced,
     error,
+    lastSyncedAt,
+    loadFailures,
+    laneNotice,
+    dismissLaneNotice: () => setLaneNotice(null),
     sortMode,
     tabSortMode,
     dismissError: () => setError(null),
     visibleLanes,
     counts,
     refresh,
+    resync,
+    forget,
     refreshUsage,
     start,
     stop,

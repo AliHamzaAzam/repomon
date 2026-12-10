@@ -184,6 +184,28 @@ describe("FileEditorPanel file tree", () => {
   });
 });
 
+describe("FileEditorPanel file tree failures", () => {
+  it("shows the daemon's error for a folder with a Retry that lists it again", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => {
+        if (fail) throw new DaemonRpcError({ code: -32000, message: "This folder is not answering", data: null });
+        return { entries: [entry({ name: "README.md", path: "README.md", is_dir: false })], truncated: false };
+      },
+    });
+
+    render(() => <FileEditorPanel fleet={fleetWith(lane())} />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("This folder is not answering");
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("README.md")).toBeInTheDocument();
+    expect(calls.list.filter((c) => c.method === "file.list")).toHaveLength(2);
+  });
+});
+
 describe("FileEditorPanel open/edit/save", () => {
   it("opens a file into a tab with its content, on the click that lazily loads it via file.read", async () => {
     mockRpc({
@@ -533,5 +555,32 @@ describe("FileEditorPanel lane switching", () => {
     setId(7);
     expect(await screen.findByTitle("a.ts")).toBeInTheDocument();
     expect(screen.getByTitle("Unsaved changes")).toBeInTheDocument();
+  });
+
+  it("offers a working Retry button beside Close tab when file.read fails", async () => {
+    let fail = true;
+    mockRpc({
+      "file.list": () => ({
+        entries: [entry({ name: "a.ts", path: "a.ts", is_dir: false, size: 12 })],
+        truncated: false,
+      }),
+      "file.read": () => {
+        if (fail) throw new DaemonRpcError({ code: -32012, message: "This folder is not answering", data: null });
+        return { content: "const recovered = 1;", mtime_ms: 1000, size: 20, truncated: false };
+      },
+    });
+
+    const { container } = render(() => <FileEditorPanel fleet={fleetWith(lane())} />);
+    fireEvent.click(await screen.findByText("a.ts"));
+
+    expect(await screen.findByText("Can't open this file")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close tab" })).toBeInTheDocument();
+
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(container.querySelector(".cm-content")?.textContent).toContain("const recovered = 1;");
+    });
+    expect(screen.queryByText("Can't open this file")).not.toBeInTheDocument();
   });
 });

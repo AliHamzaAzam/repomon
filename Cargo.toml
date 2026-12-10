@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Ali Hamza Azam"]
@@ -20,7 +20,7 @@ repository = "https://github.com/AliHamzaAzam/repomon"
 [workspace.dependencies]
 
 gix = "0.84"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.40", features = ["bundled", "functions"] }
 chrono = { version = "0.4", features = ["serde", "clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,7 +40,8 @@ ts-rs = { version = "12", features = ["chrono-impl", "serde-compat", "serde-json
 candle-core = "0.8"
 candle-transformers = "0.8"
 tokenizers = "0.21"
-hf-hub = "0.4"
+# Only the blocking API is used. The defaults add an async client and a second, system TLS stack.
+hf-hub = { version = "0.4", default-features = false, features = ["ureq"] }
 
 tokio = { version = "1", features = [
     "rt-multi-thread",

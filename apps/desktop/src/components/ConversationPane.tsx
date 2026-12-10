@@ -4,7 +4,7 @@ import { daemonCall, type ActivitySnapshot, type TranscriptTarget } from "../ipc
 import { createTranscript, type ConversationRow } from "../stores/transcript";
 import DiffView, { parseDiff } from "./DiffView";
 import { MarkdownRenderer, parseMarkdown } from "./markdown";
-import { IconChevronDown, IconChevronRight } from "./icons";
+import { AgentIcon, IconCheck, IconChevronDown, IconChevronRight } from "./icons";
 import type { TranscriptDetail } from "./controls/TranscriptDetailToggle";
 import AttachmentComposer from "./controls/AttachmentComposer";
 import ConversationContext from "./ConversationContext";
@@ -17,6 +17,11 @@ import { isAgentCommand, resolveCommand } from "./agentCommands";
 import { createCommandCatalog } from "../stores/commandCatalog";
 import { createInputHistory } from "../stores/inputHistory";
 import { markChatLatency } from "../ipc/chatLatency";
+import { composerDraftKey } from "../stores/composerDrafts";
+import { isForeground } from "../stores/visibilityPolling";
+import { agentStateIn, isUrgentState } from "../stores/fleet";
+import { attentionQueue } from "../stores/home";
+import { plural } from "../plural";
 import "./conversation.css";
 
 // Session-level activity ("Whisking... (33s, 1.1k tokens)"), distinct from the per-message
@@ -45,19 +50,41 @@ export function activityLabel(activity: ActivitySnapshot): string | null {
   return parts.length ? `${activity.verb}… (${parts.join(", ")})` : `${activity.verb}…`;
 }
 
+// Must produce exactly what the daemon's `PendingDialog::summary()` produces
+// (crates/repomon-core/src/agent/prompt.rs): "{title}: {question}" when the dialog has a title,
+// else the question alone, cut to 120 characters as the first 119 plus an ellipsis. `agent.answer`
+// compares this string for equality with the daemon's own, as its guard against answering a
+// dialog that changed underneath the operator, so any drift here refuses every titled dialog
+// with "dialog changed".
 export function dialogSummary(dialog: PendingDialog): string {
-  const text = dialog.title != null ? `${dialog.title} \u2014 ${dialog.question}` : dialog.question;
+  const text = dialog.title != null ? `${dialog.title}: ${dialog.question}` : dialog.question;
   const chars = [...text];
   return chars.length > 120 ? chars.slice(0, 119).join("") + "…" : text;
 }
-function validDialog(value: unknown): value is PendingDialog {
+export function validDialog(value: unknown): value is PendingDialog {
   if (!value || typeof value !== "object") return false;
   const dialog = value as PendingDialog;
   return typeof dialog.question === "string" && Array.isArray(dialog.options) && dialog.options.every((option) => typeof option.text === "string");
 }
 
-function optionLabel(option: PendingDialog["options"][number]): string {
+export function optionLabel(option: PendingDialog["options"][number]): string {
   return option.text.replace(/\.\s*$/, "");
+}
+// What a failed action shows: a plain sentence about what did not happen, with whatever the
+// daemon or the browser said kept underneath it for whoever needs the exact words.
+interface PaneProblem { title: string; detail?: string }
+function problem(title: string, cause: unknown): PaneProblem {
+  const detail = (cause instanceof Error ? cause.message : String(cause ?? "")).trim();
+  return detail ? { title, detail } : { title };
+}
+// How long the line that follows an answer stays up, and how long it waits again when the
+// operator is still on it (pointer over it, or focus inside it) once that time is up.
+const ANSWERED_NOTE_MS = 8000;
+const ANSWERED_NOTE_GRACE_MS = 2000;
+// A long choice is quoted back in full only as far as it stays one glance long.
+function quoteAnswer(label: string): string {
+  const chars = [...label.trim()];
+  return chars.length > 48 ? `${chars.slice(0, 47).join("")}…` : chars.join("");
 }
 function PendingDecision(props: { dialog: PendingDialog; busy: boolean; onAnswer: (index: number) => void }) {
   const optionRefs: (HTMLButtonElement | undefined)[] = [];
@@ -132,7 +159,9 @@ function useThrottledText(source: () => string): () => string {
 function MessageBody(props: { row: ConversationRow; laneId: number; onResize?: () => void; clampWhenTall?: boolean }) {
   const [expanded, setExpanded] = createSignal(false);
   const throttledText = useThrottledText(() => props.row.item.text);
-  const parts = createMemo(() => attachmentTextParts(throttledText()));
+  // Only the operator's own rows can carry the composer's "Attached file:" lines; an agent reply
+  // or fleet mail that prints one gets plain text, not a preview of a local file it named.
+  const parts = createMemo(() => attachmentTextParts(throttledText(), props.row.item));
   const pane = () => props.row.paneExcerpt;
   const images = createMemo(() => parts().flatMap((part) => "attachment" in part && isImageAttachment(part.attachment) ? [part.attachment] : []));
   // Pending-row content sizes to itself up to --pending-message-max-height rather than a fixed
@@ -171,7 +200,7 @@ function MessageBody(props: { row: ConversationRow; laneId: number; onResize?: (
     <button type="button" class="conversation-excerpt-toggle focus-ring" aria-expanded={expanded()} onClick={() => setExpanded(!expanded())}>
       {expanded() ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
       <span>{pane() ? "Terminal excerpt" : "Unformatted entry"}</span>
-      <span class="text-muted">{props.row.item.text.split("\n").length} {props.row.item.text.includes("\n") ? "lines" : "line"}</span>
+      <span class="text-muted">{plural(props.row.item.text.split("\n").length, "line")}</span>
     </button>
     <Show when={expanded()}><pre class="conversation-raw conversation-excerpt focus-ring" tabindex="0" aria-label={pane() ? "Terminal excerpt content" : "Unformatted entry content"}>{props.row.item.text || "No text in this entry."}</pre></Show>
   </Show>;
@@ -254,7 +283,7 @@ function TurnWork(props: { rows: ConversationRow[]; detail: string; kind: string
   return <Show when={tools().length || notices().length}><div class="conversation-work">
     <button type="button" class="work-summary focus-ring" aria-expanded={open()} onClick={() => setExpanded(!open())}>
       {open() ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
-      <span>{tools().length ? `${running() ? "Using" : "Used"} ${tools().length} ${tools().length === 1 ? "tool" : "tools"}` : "Turn details"}</span>
+      <span>{tools().length ? `${running() ? "Using" : "Used"} ${plural(tools().length, "tool")}` : "Turn details"}</span>
       <Show when={failed()}><span class="text-fault">{failed()} failed</span></Show><Show when={notices().some((row) => row.item.status_kind === "error")}><span class="text-fault">Agent error</span></Show>
       <Show when={notices().some((row) => row.item.status_kind === "rate_limit" || row.item.status_kind === "usage_limit")}><span class="text-attention">Limit reached</span></Show>
     </button>
@@ -316,9 +345,9 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
   const olderLabel = () => {
     if (transcript.loading()) return "Loading earlier messages…";
     const hidden = hiddenLoaded();
-    if (hidden > 0) return `Load ${hidden} earlier message${hidden === 1 ? "" : "s"}`;
+    if (hidden > 0) return `Load ${plural(hidden, "earlier message")}`;
     const remaining = transcript.remaining();
-    return remaining ? `Load ${remaining} earlier message${remaining === 1 ? "" : "s"}` : "Load earlier messages";
+    return remaining ? `Load ${plural(remaining, "earlier message")}` : "Load earlier messages";
   };
   const sourceNote = createMemo(() => transcript.rows().find((row) => row.item.status_kind === "source_unavailable")?.item.text);
   const ledgerRows = createMemo(() => visibleRows().filter((row) => !pendingKeys().has(row.key) && row.item.status_kind !== "source_unavailable"));
@@ -332,11 +361,27 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     markedFirstContent = true;
     markChatLatency("first_content_visible", props.target);
   });
-  const model = () => [...transcript.rows()].reverse().find((row) => row.item.model)?.item.model;
+  // The newest row that names a model. Scanned from the end and memoised: this used to copy and
+  // reverse every loaded row each time the composer read it.
+  const model = createMemo(() => {
+    const rows = transcript.rows();
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const named = rows[i].item.model;
+      if (named) return named;
+    }
+    return undefined;
+  });
   const [busy, setBusy] = createSignal(false);
-  const [error, setError] = createSignal<string | null>(null);
+  const [error, setError] = createSignal<PaneProblem | null>(null);
   const [following, setFollowing] = createSignal(true);
+  // Whether the ledger is taller than its viewport, and whether its last line is in view. Both
+  // are read from the element, never assumed: the Latest output pill and the rule above the
+  // footer are statements about what is off screen, and neither belongs on a ledger that fits.
+  const [overflowing, setOverflowing] = createSignal(false);
+  const [atEnd, setAtEnd] = createSignal(true);
+  let root!: HTMLElement;
   let scroll!: HTMLDivElement;
+  let ledger!: HTMLDivElement;
   let pendingScroll = 0;
   let refreshPrompt: (() => Promise<void>) | undefined;
   // The daemon already folds a synthesized "dialog" item into this same transcript watch (see
@@ -356,6 +401,9 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
   // one - that stays the poll's job (and `answer()`'s own optimistic clear), since a scan pass
   // that has not run yet is not evidence the prompt is gone.
   createEffect(() => { const found = transcriptDialog(); if (found) setDialog(found); });
+  // Moves every time the operator answers a dialog. A poll that left before the answer describes
+  // the pane as it was then, so its reply must not put the answered dialog back.
+  let dialogEpoch = 0;
   createEffect(() => {
     // Only a pane that is both visible and actually on the chat view is worth a live RPC poll; a
     // mounted-but-backgrounded Terminal-view or off-screen pane relies on the transcript-derived
@@ -366,29 +414,44 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     let polling = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
-      if (disposed) return;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      // A window that is hidden or not focused stops here: each poll costs the daemon a pane
+      // capture, and nobody can answer a dialog in a window they are not in. The transcript's
+      // own dialog item still latches above, and the poll resumes the moment focus returns.
+      if (disposed || !isForeground()) return;
       // Nothing running means a new dialog can only appear alongside transcript activity this
       // effect will already react to; back off to an occasional safety-net poll instead of once
       // a second so a quiet, fully idle pane stops costing the daemon's single connection.
       timer = setTimeout(() => void poll(), transcript.activity() ? 1000 : 8000);
     };
     const poll = async () => {
-      if (polling || disposed) return;
+      if (polling || disposed || !isForeground()) return;
       polling = true;
+      const issued = dialogEpoch;
       try {
         // The transcript already has an authoritative answer; do not let a slower RPC's result
         // land afterwards and clobber it back to null.
         if (!transcriptDialog()) {
           const result = await daemonCall("agent.prompt", target);
-          if (!disposed && !transcriptDialog()) setDialog(validDialog(result.dialog) ? result.dialog : null);
+          if (!disposed && issued === dialogEpoch && !transcriptDialog()) setDialog(validDialog(result.dialog) ? result.dialog : null);
         }
       } catch { /* Keep the last known prompt until the next refresh. */ }
       polling = false;
       schedule();
     };
+    const onForeground = () => { if (isForeground()) void poll(); };
+    window.addEventListener("focus", onForeground);
+    document.addEventListener("visibilitychange", onForeground);
     refreshPrompt = poll;
     void poll();
-    onCleanup(() => { disposed = true; if (timer !== undefined) clearTimeout(timer); refreshPrompt = undefined; });
+    onCleanup(() => {
+      disposed = true;
+      if (timer !== undefined) clearTimeout(timer);
+      window.removeEventListener("focus", onForeground);
+      document.removeEventListener("visibilitychange", onForeground);
+      refreshPrompt = undefined;
+    });
   });
   const followLatest = () => {
     if (!displayed() || !following()) return;
@@ -400,8 +463,37 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
       if (scroll && displayed() && following()) scroll.scrollTop = scroll.scrollHeight;
     });
   };
-  createEffect(() => { transcript.revision(); followLatest(); });
-  onCleanup(() => cancelAnimationFrame(pendingScroll));
+  const measure = () => {
+    if (!scroll) return;
+    const hidden = scroll.scrollHeight - scroll.clientHeight;
+    const overflows = hidden > 8;
+    setOverflowing(overflows);
+    setAtEnd(hidden - scroll.scrollTop < 2);
+    // A ledger that fits has no bottom to scroll away from. Paging in older rows parks
+    // `following` at false to hold the reading position; left there on a ledger that still fits,
+    // the next reply long enough to overflow would arrive unfollowed, behind a pill.
+    if (!overflows && !loadingOlder) setFollowing(true);
+  };
+  let pendingMeasure = 0;
+  // The rows are in the DOM by the time an effect runs, but an image or a disclosure can still
+  // change their height afterwards: measure now, and once more when the frame has settled.
+  // A pane that is not on screen has no layout to measure, and asks for no frame.
+  const measureSoon = () => {
+    if (!displayed()) return;
+    measure();
+    cancelAnimationFrame(pendingMeasure);
+    pendingMeasure = requestAnimationFrame(measure);
+  };
+  // Runs again when the pane is shown, which is also the first moment it can be measured.
+  createEffect(() => { transcript.revision(); followLatest(); measureSoon(); });
+  onMount(() => {
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroll);
+    observer.observe(ledger);
+    onCleanup(() => observer.disconnect());
+  });
+  onCleanup(() => { cancelAnimationFrame(pendingScroll); cancelAnimationFrame(pendingMeasure); });
   // A short, freshly opened ledger can never become scrollable, so the near-top scroll gesture in
   // onLedgerScroll below can never fire - "loading messages" then requires a manual click every
   // time instead of the same auto-load a longer conversation gets for free. Back it in eagerly
@@ -473,7 +565,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     if (!inScope(selection.anchorNode) && !inScope(selection.focusNode)) return;
     // A permissions or focus failure here was previously invisible (.catch(() => undefined)); it
     // now surfaces through the same error banner other footer actions use.
-    void navigator.clipboard.writeText(text).catch((cause) => setError(`Could not copy selection: ${String(cause)}`));
+    void navigator.clipboard.writeText(text).catch((cause) => setError(problem("Couldn't copy the selection", cause)));
   }
   async function older() {
     const height = scroll.scrollHeight;
@@ -492,6 +584,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     // - a real, visible one-frame jump to unrelated content, confirmed with a real browser (this
     // sequence is invisible in jsdom, which never paints).
     scroll.scrollTop = top + scroll.scrollHeight - height;
+    measure();
   }
   // Re-armed only by leaving the near-top zone (older()'s own anchor-preserving scroll jump does
   // this on a successful load, since the newly prepended content pushes scrollTop back down) - so
@@ -517,20 +610,79 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     else setFollowing(scroll.scrollHeight - top - scroll.clientHeight < 48);
     const scrollable = scroll.scrollHeight > scroll.clientHeight;
     const nearTop = scrollable && top < NEAR_TOP_PX;
+    measure();
     if (!nearTop) { autoLoadArmed = true; return; }
     if (!autoLoadArmed || transcript.loading() || !hasOlder()) return;
     autoLoadArmed = false;
     void older();
   }
+  // What follows an answer: a few seconds that say it went through and offer the next lane that
+  // needs the operator, in the place the question just left.
+  const [answeredNote, setAnsweredNote] = createSignal<{ label: string } | null>(null);
+  let noteRef: HTMLDivElement | undefined;
+  let noteTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearNote = () => {
+    if (noteTimer !== undefined) clearTimeout(noteTimer);
+    noteTimer = undefined;
+    setAnsweredNote(null);
+  };
+  const armNoteTimer = (ms: number) => {
+    if (noteTimer !== undefined) clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => {
+      noteTimer = undefined;
+      // Never take a control out from under the pointer or the keyboard.
+      if (noteRef && (noteRef.matches(":hover") || noteRef.contains(document.activeElement))) { armNoteTimer(ANSWERED_NOTE_GRACE_MS); return; }
+      setAnsweredNote(null);
+    }, ms);
+  };
+  function showAnswered(label: string, moveFocus: boolean) {
+    setAnsweredNote({ label });
+    armNoteTimer(ANSWERED_NOTE_MS);
+    // The option that had focus is gone. Put the keyboard on the next step when there is one,
+    // otherwise back in the reply field.
+    if (!moveFocus) return;
+    const next = noteRef?.querySelector<HTMLButtonElement>("button[data-next-lane]");
+    (next ?? root?.querySelector<HTMLTextAreaElement>(".conversation-compose textarea"))?.focus();
+  }
+  onCleanup(() => { if (noteTimer !== undefined) clearTimeout(noteTimer); });
+  // A new question takes the line's place, and a pane that is no longer shown has nobody to tell.
+  createEffect(() => { if (dialog() || !displayed()) clearNote(); });
+  // Lanes other than this one that still need the operator. Read only while the line is up, and
+  // absent when no fleet has been shared with this pane.
+  const waitingElsewhere = createMemo(() => {
+    if (!answeredNote()) return null;
+    const queue = attentionQueue();
+    return queue ? { queue, rows: queue.rows().filter((row) => row.lane.id !== props.target.lane_id) } : null;
+  });
+  // Another agent in this same lane that is waiting on the operator. It is the nearest thing
+  // left to do, so it is offered before any other lane, and "nothing else" is never said over it.
+  const waitingBeside = createMemo(() => {
+    const lane = props.lane;
+    if (!answeredNote() || !lane) return undefined;
+    return lane.agent_sessions.find((session) => !!session.tmux_window && session.tmux_window !== props.target.window && isUrgentState(agentStateIn(lane, session)));
+  });
+  // No shortcut is shown on Next. The jump-to-urgent chord walks the sidebar's order from the
+  // selected lane, and this opens the first lane in Home's order, so the two can differ.
+  function focusComposer() {
+    root?.querySelector<HTMLTextAreaElement>(".conversation-compose textarea")?.focus();
+  }
   async function answer(choice: number) {
     const current = dialog();
     if (!current || busy()) return;
     setBusy(true); setError(null);
+    // A poll already on its way describes the dialog being answered here.
+    dialogEpoch += 1;
+    const hadFocus = !!root?.querySelector(".conversation-dialog")?.contains(document.activeElement);
+    let answered: string | null = null;
     try {
-      await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current) });
+      const result = await daemonCall("agent.answer", { lane_id: props.target.lane_id, window: props.target.window, choice, expect_summary: dialogSummary(current), expect_fingerprint: current.fingerprint });
+      dialogEpoch += 1;
       setDialog(null);
-    } catch (cause) { setError(String(cause)); await refreshPrompt?.(); }
+      const option = current.options[choice];
+      answered = result?.answered?.trim() || (option ? optionLabel(option) : "");
+    } catch (cause) { setError(problem("Couldn't send your answer", cause)); await refreshPrompt?.(); }
     finally { setBusy(false); }
+    if (answered !== null) showAnswered(answered, hadFocus);
   }
   async function send(text: string): Promise<boolean> {
     if (!text.trim() || busy() || dialog()) return false;
@@ -554,7 +706,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
       }
       setFollowing(true); return true;
     }
-    catch (cause) { setError(String(cause)); return false; }
+    catch (cause) { setError(problem("Couldn't send the message", cause)); return false; }
     finally { setBusy(false); }
   }
   // Model selection is always a one-shot line too: `model_command` only ever appears in the
@@ -566,7 +718,7 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     try {
       await daemonCall("agent.send_input", { lane_id: props.target.lane_id, window: props.target.window, text: `${command} ${id}`, enter: true });
       setFollowing(true);
-    } catch (cause) { setError(String(cause)); }
+    } catch (cause) { setError(problem("Couldn't change the model", cause)); }
     finally { setBusy(false); }
   }
   // Same one-shot rule as the model: `effort_command` only appears when the daemon has a form it
@@ -578,38 +730,53 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
     try {
       await daemonCall("agent.send_input", { lane_id: props.target.lane_id, window: props.target.window, text: `${command} ${id}`, enter: true });
       setFollowing(true);
-    } catch (cause) { setError(String(cause)); }
+    } catch (cause) { setError(problem("Couldn't change the effort level", cause)); }
     finally { setBusy(false); }
   }
   async function controls(text?: string) {
     setError(null);
     try { await props.onCommand?.(text); }
-    catch (cause) { setError(String(cause)); }
+    catch (cause) { setError(problem("Couldn't open the agent controls", cause)); }
   }
-  return <section class="conversation" aria-label="Conversation" onMouseUp={copySelectionToClipboard} onKeyUp={copySelectionToClipboard}>
+  // Nothing loaded, nothing loading and nothing wrong: the one state with a block of its own.
+  const zeroState = () => !transcript.rows().length && !transcript.loading() && !transcript.error();
+  return <section ref={root} class="conversation" aria-label="Conversation" onMouseUp={copySelectionToClipboard} onKeyUp={copySelectionToClipboard}>
     <div class="conversation-layout">
     <div class="conversation-main">
-    <div class="conversation-scroll-area">
+    <div class="conversation-scroll-area" classList={{ "is-clipped": overflowing() && !atEnd() }}>
     <div class="conversation-scroll" ref={scroll} onScroll={onLedgerScroll}>
-      <div class="conversation-ledger">
+      <div class="conversation-ledger" ref={ledger} classList={{ "is-empty": zeroState() }}>
         <Show when={sourceNote()}>{(note) => <p class="conversation-source-note">{note()}</p>}</Show>
         <Show when={hasOlder()} fallback={<Show when={transcript.pagedOnce() && !sourceNote()}><p class="conversation-history-boundary">Beginning of conversation</p></Show>}>
           <button class="focus-ring conversation-older" disabled={transcript.loading()} onClick={() => void older()}>{olderLabel()}</button>
         </Show>
-        <Show when={transcript.error()}><p class="text-fault text-xs" role="alert">{transcript.error()} <button class="underline focus-ring" onClick={props.onTerminal}>Open terminal</button></p></Show>
-        <Show when={!transcript.rows().length}>
-          <Show when={transcript.loading()} fallback={<div class="conversation-empty"><p>No conversation yet</p><p class="text-xs text-muted">Replies will appear here as the agent writes. The terminal is available below.</p></div>}>
-            <div class="conversation-skeleton" role="status" aria-label="Opening conversation">
-              <For each={[0, 1, 2]}>{() => <div class="conversation-skeleton-row"><div class="conversation-skeleton-line" style={{ width: "35%" }} /><div class="conversation-skeleton-line" style={{ width: "88%" }} /><div class="conversation-skeleton-line" style={{ width: "62%" }} /></div>}</For>
+        <Show when={transcript.error()}>{(raw) => <div class="conversation-problem conversation-problem-ledger" role="alert">
+          <p class="conversation-problem-title">{transcript.rows().length ? "Couldn't load earlier messages" : transcript.retrying() ? "Couldn't load this conversation yet. Trying again." : "Couldn't load this conversation"}</p>
+          <p class="conversation-problem-detail">{raw()}</p>
+          <button type="button" class="conversation-problem-action focus-ring" onClick={props.onTerminal}>Open live terminal</button>
+        </div>}</Show>
+        <Show when={!transcript.rows().length && transcript.loading()}>
+          <div class="conversation-skeleton" role="status" aria-label="Opening conversation">
+            <For each={[0, 1, 2]}>{() => <div class="conversation-skeleton-row"><div class="conversation-skeleton-line" style={{ width: "35%" }} /><div class="conversation-skeleton-line" style={{ width: "88%" }} /><div class="conversation-skeleton-line" style={{ width: "62%" }} /></div>}</For>
+          </div>
+        </Show>
+        <Show when={zeroState()}>
+          <div class="conversation-empty empty-block">
+            <span class="empty-block-tile"><AgentIcon agent={props.kind} size={16} /></span>
+            <p class="empty-block-title">No conversation yet</p>
+            <p class="empty-block-text">Replies appear here as the agent writes.</p>
+            <div class="empty-block-actions">
+              <button type="button" class="block-action is-primary focus-ring" disabled={!!dialog()} onClick={focusComposer}>Write a message</button>
+              <button type="button" class="block-action focus-ring" onClick={props.onTerminal}>Open live terminal</button>
             </div>
-          </Show>
+          </div>
         </Show>
         <For each={ledgerRows().filter((row) => !work().hidden.has(row.key))}>
           {(row) => <Show when={work().groups.has(row.key)} fallback={<LedgerRow row={row} laneId={props.target.lane_id} detail={detail()} kind={props.kind} delivered={transcript.inputStates()[row.key] === "delivered"} onResize={followLatest} />}><TurnWork rows={work().groups.get(row.key) ?? []} laneId={props.target.lane_id} detail={detail()} kind={props.kind} /></Show>}
         </For>
       </div>
     </div>
-    <Show when={!following()}>
+    <Show when={!following() && overflowing()}>
       <div class="conversation-latest-anchor">
         <button class="conversation-latest focus-ring" onClick={() => { setFollowing(true); scroll.scrollTop = scroll.scrollHeight; }}>
           <IconChevronDown size={12} />
@@ -630,11 +797,24 @@ export default function ConversationPane(props: { target: TranscriptTarget; visi
       </div>
     </Show>
     <footer class="conversation-footer" classList={{"is-pending": !!dialog()}}>
-      <Show when={dialog()} fallback={<div class="conversation-terminal-line"><Show when={transcript.activity() && activityLabel(transcript.activity()!)}>{(label) => <span class="conversation-activity">{label()}</span>}</Show><Show when={props.lane}><span class="conversation-compact-context"><strong>{props.lane!.repo.label ?? props.lane!.repo.name}</strong><span>{props.lane!.worktree.branch ?? "Detached HEAD"}</span><Show when={props.lane!.state?.dirty}><span>{props.lane!.state.dirty.staged} staged · {props.lane!.state.dirty.unstaged} unstaged</span></Show></span></Show><Show when={props.onCommand}><button class="conversation-controls focus-ring" onClick={() => void controls()}>Agent controls</button></Show><button class="conversation-tail focus-ring" onClick={props.onTerminal} aria-label="Expand terminal">Open live terminal <IconChevronRight size={12} /></button></div>}>{(pending) => <PendingDecision dialog={pending()} busy={busy()} onAnswer={(index) => void answer(index)} />}</Show>
-      <Show when={error()}><p class="text-xs text-fault px-5 py-2" role="alert">{error()}</p></Show>
+      <Show when={dialog()} fallback={<div class="conversation-terminal-line"><Show when={transcript.activity() && activityLabel(transcript.activity()!)}>{(label) => <span class="conversation-activity">{label()}</span>}</Show><Show when={props.lane}><span class="conversation-compact-context"><strong>{props.lane!.repo.label ?? props.lane!.repo.name}</strong><span>{props.lane!.worktree.branch ?? "Detached HEAD"}</span><Show when={props.lane!.state?.dirty}><span>{props.lane!.state.dirty.staged} staged · {props.lane!.state.dirty.unstaged} unstaged</span></Show></span></Show><Show when={props.onCommand}><button class="conversation-controls focus-ring" onClick={() => void controls()}>Agent controls</button></Show><button class="conversation-tail focus-ring" onClick={props.onTerminal}>Open live terminal <IconChevronRight size={12} /></button></div>}>{(pending) => <PendingDecision dialog={pending()} busy={busy()} onAnswer={(index) => void answer(index)} />}</Show>
+      <Show when={answeredNote()}>{(note) => <div class="conversation-answered" ref={noteRef}>
+        <span class="conversation-answered-mark"><IconCheck size={14} /></span>
+        <p role="status">{note().label ? `Answered ${quoteAnswer(note().label)}.` : "Answered."}<Show when={waitingBeside()} fallback={<Show when={waitingElsewhere()}>{(elsewhere) => <>{" "}{elsewhere().rows.length ? `${plural(elsewhere().rows.length, "more lane")} ${elsewhere().rows.length === 1 ? "needs" : "need"} you.` : "Nothing else needs you."}</>}</Show>}>{" "}Another agent in this lane needs you.</Show></p>
+        <Show when={waitingBeside()} fallback={<Show when={waitingElsewhere()}>{(elsewhere) => <Show when={elsewhere().rows[0]} fallback={<button type="button" class="conversation-answered-action focus-ring" onClick={() => elsewhere().queue.home()}>Back to Home</button>}>
+          {(next) => <button type="button" data-next-lane class="conversation-answered-action focus-ring" aria-label="Next lane that needs you" title={`Open ${next().lane.repo.label ?? next().lane.repo.name}: ${next().lane.worktree.branch ?? next().lane.worktree.name}`} onClick={() => elsewhere().queue.open(next().lane.id)}>Next</button>}
+        </Show>}</Show>}>
+          {(beside) => <Show when={props.onFocusAgent}><button type="button" data-next-lane class="conversation-answered-action focus-ring" onClick={() => props.onFocusAgent?.(beside().tmux_window!)}>Show it</button></Show>}
+        </Show>
+      </div>}</Show>
+      <Show when={error()}>{(failed) => <div class="conversation-problem" role="alert"><p class="conversation-problem-title">{failed().title}</p><Show when={failed().detail}><p class="conversation-problem-detail">{failed().detail}</p></Show></div>}</Show>
+      {/* The watch is being re-established after a timeout or a dropped connection. The loaded
+          rows stay; say that they may be behind rather than presenting them as live. */}
+      <Show when={transcript.retrying() && transcript.rows().length > 0}><p class="conversation-notice" role="status">Reconnecting to this conversation. Newer messages may be missing.</p></Show>
       <AttachmentComposer kind={props.kind} model={transcript.activity()?.model ?? model()} disabled={!!dialog()} busy={busy()} onSelectEffort={(id) => void selectEffort(id)} onSend={send}
         catalog={catalog()} catalogError={!!catalogError()} catalogLoading={catalogLoading()} onSelectModel={(id) => void selectModel(id)}
         displayed={displayed}
+        draftKey={composerDraftKey(props.target.lane_id, props.target.window)}
         history={inputHistory().entries.map((entry) => entry.text)} historyUnavailable={inputHistory().source === "none"} historyError={inputHistoryError()} />
     </footer>
     </div>

@@ -883,6 +883,7 @@ mod tests {
                 locked: false,
                 prunable: false,
                 merged: false,
+                last_known: false,
                 last_change_at: None,
             },
             agent_sessions: sessions,
@@ -1006,6 +1007,7 @@ mod tests {
             options: Vec::new(),
             selected: None,
             context: Vec::new(),
+            fingerprint: String::new(),
         });
         let lanes = [test_lane(7, "repomind", Some("main"), vec![busy])];
 

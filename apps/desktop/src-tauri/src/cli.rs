@@ -137,6 +137,39 @@ fn bundled_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "this app has no containing directory".to_string())
 }
 
+/// Why tools must not be linked from where the app is running, if there is a reason.
+///
+/// A link in `~/.local/bin` outlives the place it points at. From a mounted disk image or a
+/// Gatekeeper-translocated path it points into `/Volumes/...` or a temporary folder: once that is
+/// gone, whatever is mounted under the same name later is what `repomon` runs. So on macOS the
+/// app has to be installed in an Applications folder before its tools can be linked.
+pub fn link_source_problem(macos: bool, bundled: &Path, home: Option<&Path>) -> Option<String> {
+    use std::path::Component;
+
+    const NEXT: &str = "open it from there, then install the tools again.";
+    if bundled.starts_with("/Volumes") {
+        return Some(format!(
+            "Repomon is running from a disk image or an external volume. Move it to the Applications folder, {NEXT}"
+        ));
+    }
+    let translocated = bundled
+        .components()
+        .any(|part| matches!(part, Component::Normal(name) if name == "AppTranslocation"));
+    if translocated {
+        return Some(format!(
+            "macOS is running Repomon from a temporary location. Move it to the Applications folder, {NEXT}"
+        ));
+    }
+    let installed = bundled.starts_with("/Applications")
+        || home.is_some_and(|home| bundled.starts_with(home.join("Applications")));
+    if macos && !installed {
+        return Some(format!(
+            "Repomon is not in the Applications folder. Move it there, {NEXT}"
+        ));
+    }
+    None
+}
+
 /// The install directory for this platform.
 pub fn install_dir() -> Result<PathBuf, String> {
     #[cfg(windows)]
@@ -298,6 +331,17 @@ pub async fn cli_install() -> Result<CliStatus, String> {
 fn install_tools() -> Result<CliStatus, String> {
     let dir = install_dir()?;
     let source = bundled_dir()?;
+
+    // Copies stand on their own. Links do not, so where they would point has to be somewhere
+    // that stays put.
+    if !copy_install() {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(problem) =
+            link_source_problem(cfg!(target_os = "macos"), &source, home.as_deref())
+        {
+            return Err(problem);
+        }
+    }
 
     let absent: Vec<String> = tools()
         .iter()
@@ -706,6 +750,85 @@ mod tests {
             Some("/usr/bin")
         );
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn tools_are_not_linked_from_a_disk_image_a_translocated_app_or_outside_applications() {
+        use std::path::Path;
+
+        let home = Path::new("/Users/me");
+        let problem = |macos: bool, bundled: &str| {
+            super::link_source_problem(macos, Path::new(bundled), Some(home))
+        };
+
+        // Installed where macOS apps live, system wide or for one user.
+        assert_eq!(
+            problem(true, "/Applications/Repomon.app/Contents/MacOS"),
+            None
+        );
+        assert_eq!(
+            problem(true, "/Users/me/Applications/Repomon.app/Contents/MacOS"),
+            None
+        );
+
+        // Opened straight from the mounted disk image.
+        let image = problem(true, "/Volumes/Repomon/Repomon.app/Contents/MacOS").unwrap();
+        assert!(image.contains("disk image"), "{image}");
+        // A volume that copies the Applications layout is still a volume.
+        assert!(
+            problem(
+                true,
+                "/Volumes/Backup/Applications/Repomon.app/Contents/MacOS"
+            )
+            .unwrap()
+            .contains("disk image")
+        );
+
+        // Run by Gatekeeper from a randomized read-only copy.
+        let translocated = problem(
+            true,
+            "/private/var/folders/zz/abc/T/AppTranslocation/9F1C/d/Repomon.app/Contents/MacOS",
+        )
+        .unwrap();
+        assert!(
+            translocated.contains("temporary location"),
+            "{translocated}"
+        );
+
+        // Anywhere else on a Mac: Downloads, the Desktop, a build directory.
+        for elsewhere in [
+            "/Users/me/Downloads/Repomon.app/Contents/MacOS",
+            "/Users/me/Desktop/Repomon.app/Contents/MacOS",
+            "/Users/me/src/repomon/target/release",
+            "/Users/other/Applications/Repomon.app/Contents/MacOS",
+            "/Applications-old/Repomon.app/Contents/MacOS",
+            "/Users/me/ApplicationsBackup/Repomon.app/Contents/MacOS",
+        ] {
+            let message = problem(true, elsewhere).unwrap();
+            assert!(
+                message.contains("not in the Applications folder"),
+                "{elsewhere}: {message}"
+            );
+        }
+        // Without a home directory only the system folder counts.
+        assert!(
+            super::link_source_problem(
+                true,
+                Path::new("/Users/me/Applications/Repomon.app/Contents/MacOS"),
+                None
+            )
+            .is_some()
+        );
+
+        // Linux packages install outside any Applications folder; that rule is macOS only.
+        assert_eq!(problem(false, "/usr/bin"), None);
+        assert_eq!(problem(false, "/opt/repomon/bin"), None);
+        assert_eq!(problem(false, "/home/me/src/repomon/target/debug"), None);
+
+        // Every refusal says what to do next.
+        for message in [image, translocated] {
+            assert!(message.ends_with("install the tools again."), "{message}");
+        }
     }
 
     #[test]

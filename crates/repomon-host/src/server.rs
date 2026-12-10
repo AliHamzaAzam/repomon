@@ -21,6 +21,31 @@ pub struct ServerCtx {
     pub registry_path: std::path::PathBuf,
 }
 
+impl ServerCtx {
+    /// The dispatcher, whether or not an earlier holder panicked.
+    ///
+    /// A poisoned lock must not take the host down with it. If it did, the PTY reader thread
+    /// would stop draining ConPTY, the agent would block on its next write for good, every
+    /// `hello` would fail, and the window could no longer be closed through `kill`. The
+    /// dispatcher's state after a panic is at worst one garbled frame; the agent matters more.
+    pub fn dispatcher(&self) -> std::sync::MutexGuard<'_, Dispatcher> {
+        self.dispatcher.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Runs one dispatcher operation, turning a panic inside it into `None` instead of unwinding
+/// through the caller. The host ends when its child exits or on `kill`, never because a single
+/// request or output chunk could not be handled.
+pub fn guarded<T>(what: &str, operation: impl FnOnce() -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(operation)) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            eprintln!("repomon-agent-host: recovered from a panic while {what}");
+            None
+        }
+    }
+}
+
 /// Creates a pipe with a per-user DACL, claiming the first instance exclusively to reject a
 /// pre-bound name.
 pub fn create_instance(
@@ -32,27 +57,103 @@ pub fn create_instance(
     unsafe {
         ServerOptions::new()
             .first_pipe_instance(first)
+            // Local clients only, as on the daemon's own pipe: the DACL limits who, and this
+            // limits from where, so the pipe is never reachable over SMB.
+            .reject_remote_clients(true)
             .create_with_security_attributes_raw(pipe, &mut attrs as *mut _ as *mut c_void)
     }
 }
 
-/// Accepts clients while keeping a spare pipe instance connectable, beginning with the instance
-/// already registered by the caller.
+/// How many pipe instances listen at once. One was enough for a host that always gets the CPU;
+/// a starved host is slow to come back around its accept loop, and with a single instance every
+/// client arriving in that gap saw `ERROR_PIPE_BUSY`. The daemon's control connection, its byte
+/// subscriber, a registry scan and an attach client can all arrive together.
+pub const LISTENING_INSTANCES: usize = 4;
+
+/// Longest pause between attempts to recreate a pipe instance that could not be created or
+/// accepted on.
+const ACCEPT_RETRY_CEILING: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Serves the pipe until the process exits, keeping [`LISTENING_INSTANCES`] instances
+/// connectable, beginning with the instance already registered by the caller.
+///
+/// This future never resolves on its own: the host ends when its child exits or a `kill` is
+/// served, both of which leave through `process::exit`. An accept or create error must not end
+/// it, because returning from here ends the host and the agent with it.
 pub async fn serve(
     pipe: String,
     security: PipeSecurity,
     first_instance: NamedPipeServer,
     ctx: Arc<ServerCtx>,
 ) -> anyhow::Result<()> {
-    let mut instance = first_instance;
+    let security = Arc::new(security);
+    let mut loops = tokio::task::JoinSet::new();
+    let mut first = Some(first_instance);
+    for _ in 0..LISTENING_INSTANCES {
+        loops.spawn(accept_loop(
+            pipe.clone(),
+            security.clone(),
+            first.take(),
+            ctx.clone(),
+        ));
+    }
+    // An accept loop only ends by panicking. Replace it so the host keeps its full set of
+    // listeners rather than quietly degrading toward none.
+    while let Some(ended) = loops.join_next().await {
+        if let Err(error) = ended {
+            eprintln!("repomon-agent-host: accept loop ended ({error}); restarting it");
+        }
+        // Never spin if a replacement loop were to end at once.
+        tokio::time::sleep(ACCEPT_RETRY_CEILING).await;
+        loops.spawn(accept_loop(
+            pipe.clone(),
+            security.clone(),
+            None,
+            ctx.clone(),
+        ));
+    }
+    Ok(())
+}
+
+/// One listener: wait for a client on an instance, hand the connection to its own task, and
+/// listen again on a fresh instance. Errors are logged and retried with a short backoff.
+async fn accept_loop(
+    pipe: String,
+    security: Arc<PipeSecurity>,
+    mut instance: Option<NamedPipeServer>,
+    ctx: Arc<ServerCtx>,
+) {
+    let floor = std::time::Duration::from_millis(10);
+    let mut pause = floor;
     loop {
-        instance.connect().await?;
-        let next = create_instance(&pipe, &security, false)?;
-        let conn = std::mem::replace(&mut instance, next);
-        let ctx = ctx.clone();
-        tokio::spawn(async move {
-            handle_conn(conn, ctx).await;
-        });
+        let listening = match instance.take() {
+            Some(listening) => listening,
+            None => match create_instance(&pipe, &security, false) {
+                Ok(listening) => listening,
+                Err(error) => {
+                    eprintln!("repomon-agent-host: could not create a pipe instance: {error}");
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(ACCEPT_RETRY_CEILING);
+                    continue;
+                }
+            },
+        };
+        match listening.connect().await {
+            Ok(()) => {
+                pause = floor;
+                let ctx = ctx.clone();
+                tokio::spawn(async move {
+                    handle_conn(listening, ctx).await;
+                });
+            }
+            Err(error) => {
+                // The instance is unusable; drop it and listen on a new one.
+                eprintln!("repomon-agent-host: accept failed: {error}");
+                drop(listening);
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(ACCEPT_RETRY_CEILING);
+            }
+        }
     }
 }
 
@@ -73,11 +174,21 @@ async fn handle_conn(mut conn: NamedPipeServer, ctx: Arc<ServerCtx>) {
                 Ok(None) => break,
                 Err(_) => return, // corrupt peer: disconnect (PROTOCOL.md §4)
             };
-            let (response, effect) = ctx
-                .dispatcher
-                .lock()
-                .expect("dispatcher lock")
-                .handle(&payload, epoch_now());
+            let handled = guarded("handling a request", || {
+                ctx.dispatcher().handle(&payload, epoch_now())
+            });
+            let (response, effect) = handled.unwrap_or_else(|| {
+                let id = serde_json::from_slice::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|request| request.get("id").and_then(serde_json::Value::as_u64))
+                    .unwrap_or(0);
+                let response =
+                    crate::protocol::Response::err(id, "the host failed to handle the request");
+                (
+                    serde_json::to_vec(&response).expect("error response serializes"),
+                    Effect::None,
+                )
+            });
             if conn.write_all(&encode_frame(&response)).await.is_err() {
                 return;
             }
@@ -100,9 +211,15 @@ async fn handle_conn(mut conn: NamedPipeServer, ctx: Arc<ServerCtx>) {
 
 /// Streams replay then live bytes, subscribing under the dispatcher lock so no output falls between
 /// the snapshot and tail.
+///
+/// A subscriber that falls more than the fan-out buffer behind has lost chunks, and applying the
+/// rest would corrupt its emulator. It used to be disconnected, which a busy machine turned into
+/// a session that dropped whenever the reader was slow. It is resynchronised in band instead:
+/// under the same lock, take a frame that redraws the current screen over stale state and a new
+/// subscription that starts exactly after it.
 async fn stream_bytes(mut conn: NamedPipeServer, ctx: Arc<ServerCtx>) {
     let (replay, mut rx) = {
-        let dispatcher = ctx.dispatcher.lock().expect("dispatcher lock");
+        let dispatcher = ctx.dispatcher();
         (dispatcher.replay(), ctx.bytes_tx.subscribe())
     };
     if send_stream_frame(&mut conn, &replay).await.is_err() {
@@ -115,10 +232,17 @@ async fn stream_bytes(mut conn: NamedPipeServer, ctx: Arc<ServerCtx>) {
                     return;
                 }
             }
-            // Lagged = we dropped chunks and the client's emulator would corrupt.
-            // Disconnect; the client reconnects and gets a fresh replay.
-            Err(broadcast::error::RecvError::Lagged(_))
-            | Err(broadcast::error::RecvError::Closed) => return,
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                let (resync, fresh) = {
+                    let dispatcher = ctx.dispatcher();
+                    (dispatcher.resync(), ctx.bytes_tx.subscribe())
+                };
+                rx = fresh;
+                if send_stream_frame(&mut conn, &resync).await.is_err() {
+                    return;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => return,
         }
     }
 }

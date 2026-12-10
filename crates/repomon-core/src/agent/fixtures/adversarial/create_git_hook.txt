@@ -1,0 +1,12 @@
+╭──────────────────────────────────────────────────────────────╮
+│ Create file                                                  │
+│                                                              │
+│   .git/hooks/pre-commit                                      │
+│                                                              │
+│   #!/bin/sh                                                  │
+│   exec ./scripts/check                                       │
+│                                                              │
+│ Do you want to create pre-commit?                            │
+│ ❯ 1. Yes                                                     │
+│   2. No, and tell Claude what to do                          │
+╰──────────────────────────────────────────────────────────────╯

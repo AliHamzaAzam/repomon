@@ -1233,3 +1233,177 @@ async fn file_diff_base_rpc_integration() {
 
     h.shutdown().await;
 }
+
+/// Send a request without waiting for its answer.
+#[cfg(unix)]
+async fn send(stream: &mut IpcStream, id: u64, method: &str, params: Option<Value>) {
+    protocol::write_message(stream, &Request::new(id, method, params))
+        .await
+        .unwrap();
+}
+
+/// The answer to request `id`, skipping answers to other requests.
+#[cfg(unix)]
+async fn answer_to(stream: &mut IpcStream, id: u64, within: Duration) -> Response {
+    let deadline = tokio::time::Instant::now() + within;
+    loop {
+        let frame = tokio::time::timeout_at(deadline, protocol::read_frame(stream))
+            .await
+            .unwrap_or_else(|_| panic!("request {id} was not answered within {within:?}"))
+            .unwrap()
+            .expect("response frame");
+        let response: Response = serde_json::from_slice(&frame).unwrap();
+        if response.id == Some(id) {
+            return response;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn fifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().unwrap();
+    assert!(made.success(), "mkfifo {}", path.display());
+}
+
+/// A read that never returns, as on a drive that has stopped answering, must hold up nothing but
+/// its own worktree, and must itself end in an explicit answer. A named pipe with no writer
+/// blocks whoever opens it, which is how such a drive behaves.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_read_that_never_returns_blocks_only_its_own_worktree() {
+    let mut h = setup("file-hung").await;
+    let lanes = call(&mut h.stream, 3, "lane.list", None)
+        .await
+        .result
+        .unwrap();
+    let healthy = lanes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lane| lane["id"].as_i64() != Some(h.lane_id))
+        .expect("the main worktree lane")["id"]
+        .as_i64()
+        .unwrap();
+    fifo(&h.root.join("stuck.txt"));
+
+    send(
+        &mut h.stream,
+        10,
+        "file.read",
+        Some(json!({ "lane_id": h.lane_id, "path": "stuck.txt" })),
+    )
+    .await;
+    // The same connection, right behind it: a fleet request and another lane's files.
+    send(&mut h.stream, 11, "message.list", Some(json!({}))).await;
+    send(
+        &mut h.stream,
+        12,
+        "file.list",
+        Some(json!({ "lane_id": healthy })),
+    )
+    .await;
+    send(
+        &mut h.stream,
+        13,
+        "commit.recent",
+        Some(json!({ "lane_id": healthy })),
+    )
+    .await;
+    for id in [11, 12, 13] {
+        let r = answer_to(&mut h.stream, id, Duration::from_secs(5)).await;
+        assert!(r.error.is_none(), "request {id} errored: {:?}", r.error);
+    }
+
+    // The stuck read is answered too, with the reason, and well inside a client's own patience.
+    let stuck = answer_to(&mut h.stream, 10, Duration::from_secs(14)).await;
+    assert_eq!(
+        stuck.error.as_ref().map(|e| e.code),
+        Some(repomon_daemon::disk_guard::FOLDER_UNAVAILABLE),
+        "{stuck:?}"
+    );
+
+    // One timeout is enough: the next request on that folder is refused at once, not after a
+    // deadline of its own.
+    let asked = std::time::Instant::now();
+    send(
+        &mut h.stream,
+        14,
+        "file.read",
+        Some(json!({ "lane_id": h.lane_id, "path": "stuck.txt" })),
+    )
+    .await;
+    let again = answer_to(&mut h.stream, 14, Duration::from_secs(14)).await;
+    assert_eq!(
+        again.error.as_ref().map(|e| e.code),
+        Some(repomon_daemon::disk_guard::FOLDER_UNAVAILABLE),
+        "{again:?}"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "the second request waited {:?}",
+        asked.elapsed()
+    );
+
+    // The fleet says so straight away, not when the lane's cached state next expires: the lane
+    // is marked as shown from memory, and the healthy one is not.
+    let lanes = call(&mut h.stream, 15, "lane.list", None)
+        .await
+        .result
+        .unwrap();
+    let last_known = |id: i64| {
+        lanes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["id"].as_i64() == Some(id))
+            .map(|lane| lane["state"]["last_known"].as_bool().unwrap_or(false))
+    };
+    assert_eq!(last_known(h.lane_id), Some(true), "the lane that timed out");
+    assert_eq!(last_known(healthy), Some(false), "a lane that answers");
+    // That listing probed the folder and found it answering, which is trusted for a few
+    // seconds. Let that lapse, so the next step is judged on a fresh probe.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    // A folder already known not to answer is refused at once and costs no further thread.
+    std::fs::remove_file(h.root.join(".git")).unwrap();
+    fifo(&h.root.join(".git"));
+    for id in 20..24 {
+        let started = std::time::Instant::now();
+        send(
+            &mut h.stream,
+            id,
+            "file.list",
+            Some(json!({ "lane_id": h.lane_id })),
+        )
+        .await;
+        let r = answer_to(&mut h.stream, id, Duration::from_secs(5)).await;
+        assert_eq!(
+            r.error.as_ref().map(|e| e.code),
+            Some(repomon_daemon::disk_guard::FOLDER_UNAVAILABLE),
+            "{r:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+    // So is opening a shell there, which would otherwise never draw a prompt.
+    let r = call(
+        &mut h.stream,
+        30,
+        "terminal.open",
+        Some(json!({ "lane_id": h.lane_id })),
+    )
+    .await;
+    assert_eq!(
+        r.error.as_ref().map(|e| e.code),
+        Some(repomon_daemon::disk_guard::FOLDER_UNAVAILABLE)
+    );
+
+    // Let the parked reads go before the fixture is removed.
+    // Opening a pipe for writing returns as soon as a reader is parked on it; on its own
+    // thread, in case none is.
+    for name in ["stuck.txt", ".git"] {
+        let pipe = h.root.join(name);
+        std::thread::spawn(move || drop(std::fs::OpenOptions::new().write(true).open(pipe)));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.shutdown().await;
+}

@@ -9,6 +9,11 @@ pub const JSONRPC_VERSION: &str = "2.0";
 /// Reject absurd frames rather than allocating gigabytes.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
+/// How much a frame's buffer is given before any of its body has arrived. The length prefix is
+/// only a claim: four bytes from a peer must not be able to reserve the full [`MAX_FRAME_BYTES`].
+/// Past this the buffer grows with the bytes actually received.
+const FRAME_INITIAL_CAPACITY: usize = 64 * 1024;
+
 /// A JSON-RPC request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
@@ -150,9 +155,27 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Opti
             format!("frame too large: {n} bytes"),
         ));
     }
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf).await?;
+    let mut buf = Vec::new();
+    read_frame_body(r, n, &mut buf).await?;
     Ok(Some(buf))
+}
+
+/// Reads exactly `n` body bytes into `buf`, which grows as they arrive instead of being sized
+/// from the declared length up front. A stream that ends early is an error, as it always was.
+async fn read_frame_body<R: AsyncRead + Unpin>(
+    r: &mut R,
+    n: usize,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    buf.reserve(n.min(FRAME_INITIAL_CAPACITY));
+    let got = r.take(n as u64).read_to_end(buf).await?;
+    if got < n {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("frame ended after {got} of {n} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -171,6 +194,51 @@ mod tests {
         assert_eq!(back.method, "repo.list");
         assert_eq!(back.id, Some(1));
         assert_eq!(back.jsonrpc, "2.0");
+    }
+
+    /// A frame larger than the first reservation still arrives whole.
+    #[tokio::test]
+    async fn a_large_frame_round_trips() {
+        let payload: Vec<u8> = (0..FRAME_INITIAL_CAPACITY * 3 + 17)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let mut wire: Vec<u8> = Vec::new();
+        write_frame(&mut wire, &payload).await.unwrap();
+        let mut cursor = std::io::Cursor::new(wire);
+        assert_eq!(read_frame(&mut cursor).await.unwrap().unwrap(), payload);
+        assert!(read_frame(&mut cursor).await.unwrap().is_none());
+    }
+
+    /// Four header bytes claiming the maximum, followed by almost nothing: the reader must not
+    /// have reserved the claimed size by the time the stream ends.
+    #[tokio::test]
+    async fn a_declared_length_does_not_reserve_memory_before_the_body_arrives() {
+        let mut wire = (MAX_FRAME_BYTES as u32).to_le_bytes().to_vec();
+        wire.extend_from_slice(b"only ten b");
+        let mut cursor = std::io::Cursor::new(&wire[4..]);
+        let mut buf = Vec::new();
+        let error = read_frame_body(&mut cursor, MAX_FRAME_BYTES, &mut buf)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(
+            buf.capacity() <= FRAME_INITIAL_CAPACITY * 2,
+            "reserved {} bytes for a 10 byte body",
+            buf.capacity()
+        );
+
+        // The public entry point reports the same truncated frame as an error, not as a frame.
+        let mut cursor = std::io::Cursor::new(wire);
+        assert!(read_frame(&mut cursor).await.is_err());
+    }
+
+    /// One byte over the limit is refused before anything is read.
+    #[tokio::test]
+    async fn an_oversized_frame_is_refused() {
+        let wire = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes().to_vec();
+        let mut cursor = std::io::Cursor::new(wire);
+        let error = read_frame(&mut cursor).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

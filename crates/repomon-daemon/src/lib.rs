@@ -1,12 +1,14 @@
 //! Exposes shared daemon state, JSON-RPC dispatch, IPC serving, and event delivery for the binary
 //! and integration tests.
 
+pub mod approvals;
 pub mod auto_continue;
 pub mod bytes_stream;
 /// FIRST-CHAT-OPEN INSTRUMENTATION. Self-contained; see the module docs to remove it.
 pub mod chat_open_trace;
 pub mod command_catalog;
 pub mod conn;
+pub mod disk_guard;
 pub mod ext;
 pub mod files;
 pub mod inject;
@@ -20,7 +22,9 @@ pub mod push;
 pub mod reap;
 pub mod remote;
 pub mod repomind;
+pub mod roles;
 pub mod rpc;
+pub mod session_naming;
 pub mod socket;
 mod spawn_input;
 pub mod standing;
@@ -68,6 +72,9 @@ pub struct OverlaySession {
 pub struct OverlayCache {
     generation: u64,
     entry: Option<(Instant, Vec<Lane>)>,
+    /// The entry an invalidation retired, kept as the last known fleet for readers that would
+    /// rather answer promptly than wait out a slow recompute. Cleared by the next publish.
+    retained: Option<(Instant, Vec<Lane>)>,
 }
 
 impl OverlayCache {
@@ -75,6 +82,7 @@ impl OverlayCache {
         Self {
             generation: 0,
             entry: None,
+            retained: None,
         }
     }
 
@@ -86,16 +94,29 @@ impl OverlayCache {
         self.entry.as_ref()
     }
 
+    /// The newest overlay ever published, whether or not it has since been invalidated. It is the
+    /// last state every agent was seen in, so serving it can delay news but never invent an
+    /// absence; `None` only before the first publish.
+    pub(crate) fn last_known(&self) -> Option<&(Instant, Vec<Lane>)> {
+        self.entry.as_ref().or(self.retained.as_ref())
+    }
+
     fn invalidate(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.entry = None;
+        if let Some(entry) = self.entry.take() {
+            self.retained = Some(entry);
+        }
     }
 
     pub(crate) fn publish(&mut self, generation: u64, lanes: Vec<Lane>) -> bool {
         if self.generation != generation {
+            // Too old to serve as current: it began before a structural change. It still began
+            // after whatever is retained, so it is the better last known answer.
+            self.retained = Some((Instant::now(), lanes));
             return false;
         }
         self.entry = Some((Instant::now(), lanes));
+        self.retained = None;
         true
     }
 }
@@ -183,6 +204,10 @@ pub struct Ctx {
     pub backend: Arc<dyn SessionBackend>,
     /// Serializes slot allocation, MCP identity creation, and agent launch.
     pub spawn_lock: Mutex<()>,
+    /// Daemon-held role state: each controller's action count.
+    pub roles: roles::RoleState,
+    /// Destructive controller actions waiting for a human (see [`approvals`]).
+    pub approvals: approvals::Approvals,
     /// Serializes home initialization across concurrent starts.
     pub repomind_lock: Mutex<()>,
     /// Tracks pending home exports and paths for a batched commit.
@@ -217,6 +242,13 @@ pub struct Ctx {
     /// callers miss the TTL cache at once (two clients polling `lane.list` plus the notify watcher),
     /// exactly one runs the expensive scan and the rest reuse its result instead of stampeding.
     pub overlay_flight: Mutex<()>,
+    /// When the background overlay recompute started by a prompt fleet read began, while it is
+    /// still running. At most one runs at a time, so a wedged tmux holds one probe, not one per
+    /// poll.
+    pub overlay_refresh: std::sync::Mutex<Option<Instant>>,
+    /// Bumped each time such a background recompute ends, published or not, so the readers that
+    /// started or joined it can stop waiting. See `rpc::lanes_with_agents_prompt`.
+    pub overlay_round: tokio::sync::watch::Sender<u64>,
     /// Expire or invalidate prompt captures on input so dismissed dialogs do not linger.
     pub prompt_cache: Mutex<HashMap<String, PromptCacheEntry>>,
     /// Per window: the last sniffed pane-content hash and when it last CHANGED - the stall
@@ -299,6 +331,9 @@ pub struct Ctx {
     /// tick if the scan task panics or its join fails - so a parse panic in one lane can't empty
     /// every lane's sessions. See `rpc::reuse_per_path_on_failure`.
     pub last_good_sessions: Mutex<HashMap<PathBuf, Vec<repomon_core::agent::TranscriptSummary>>>,
+    /// The first transcript scan after a start, while it runs. See `rpc::first_scan_within`.
+    pub(crate) first_session_scan:
+        Mutex<rpc::FirstScan<Vec<Vec<repomon_core::agent::TranscriptSummary>>>>,
     /// What the overlay surfaced per lane on the previous tick, so a session that vanishes this
     /// tick is logged with an attributed reason (idle-drop diagnostic). See
     /// `rpc::diagnose_vanished_sessions`.
@@ -313,14 +348,16 @@ pub struct Ctx {
     /// Carries current orchestrator attention and an optional headline, refreshed even when
     /// notifications are disabled.
     pub orchestrator_attention: Mutex<(String, Option<String>)>,
-    /// Caches remote tokens behind a synchronous lock because the WebSocket handshake callback
-    /// cannot await.
-    pub remote_tokens: std::sync::RwLock<Vec<(String, Option<String>)>>,
+    /// Caches the SHA-256 (lowercase hex, see `repomon_core::store::remote_token_hash`) of every
+    /// token the bridge accepts, with the device name (None for the legacy config token), behind a
+    /// synchronous lock because the WebSocket handshake callback cannot await.
+    pub remote_token_hashes: std::sync::RwLock<Vec<(String, Option<String>)>>,
     /// Serializes store mutation and token-cache refresh so a concurrent pair cannot restore a
     /// revoked token from a stale snapshot.
     pub remote_mutate_lock: Mutex<()>,
-    /// In-flight local LLM session naming tasks, keyed by transcript session_id, to prevent duplicate background workers.
-    pub in_flight_naming: Arc<Mutex<HashSet<String>>>,
+    /// Admission control for local-model session naming: one inference at a time, no retry
+    /// storms, nothing while the machine is busy.
+    pub naming: Arc<session_naming::NamingGate>,
     /// Anti-thrashing latch for supervision injection: window -> (expectation fingerprint, when).
     pub inject_latch: Mutex<HashMap<String, (String, Instant)>>,
     /// Cached snapshot of active supervision policies across all enabled lanes.
@@ -435,6 +472,8 @@ impl Ctx {
             config_path,
             backend,
             spawn_lock: Mutex::new(()),
+            roles: roles::RoleState::default(),
+            approvals: approvals::Approvals::default(),
             repomind_lock: Mutex::new(()),
             repomind_export: Mutex::new(Default::default()),
             repomind_export_wake: Notify::new(),
@@ -449,6 +488,8 @@ impl Ctx {
             cwds_sticky: Mutex::new(HashMap::new()),
             overlay_cache: Mutex::new(OverlayCache::new()),
             overlay_flight: Mutex::new(()),
+            overlay_refresh: std::sync::Mutex::new(None),
+            overlay_round: tokio::sync::watch::Sender::new(0),
             prompt_cache: Mutex::new(HashMap::new()),
             pane_seen: Mutex::new(HashMap::new()),
             gate_cache: Mutex::new(HashMap::new()),
@@ -479,13 +520,14 @@ impl Ctx {
             session_loss_confirm: Mutex::new(0),
             saw_managed_windows: Mutex::new(false),
             last_good_sessions: Mutex::new(HashMap::new()),
+            first_session_scan: Mutex::new(None),
             last_overlay_sessions: Mutex::new(HashMap::new()),
             orchestrator: Mutex::new(None),
             orchestrator_input_seen: Mutex::new(None),
             orchestrator_attention: Mutex::new(("none".to_string(), None)),
-            remote_tokens: std::sync::RwLock::new(Vec::new()),
+            remote_token_hashes: std::sync::RwLock::new(Vec::new()),
             remote_mutate_lock: Mutex::new(()),
-            in_flight_naming: Arc::new(Mutex::new(HashSet::new())),
+            naming: Arc::new(session_naming::NamingGate::default()),
             inject_latch: Mutex::new(HashMap::new()),
             supervision: RwLock::new(supervision::PolicySnapshot::default()),
             mail_delivery: Notify::new(),
@@ -511,46 +553,90 @@ impl Ctx {
             .and_then(|m| m.tmux_window)
     }
 
+    /// Every lane some live connection currently has in its viewport.
+    async fn viewport_lanes(&self) -> HashSet<LaneId> {
+        let sessions = self.sessions.lock().await;
+        let mut set = HashSet::new();
+        for sess in sessions.values() {
+            for lane in sess.viewport.lock().await.iter() {
+                set.insert(*lane);
+            }
+        }
+        set
+    }
+
     /// Reconcile worktree watchers so exactly the lanes currently present in some connection's
     /// viewport have a live watcher running.
+    ///
+    /// Starting a watcher registers a recursive watch and indexes the tree, which is seconds of
+    /// disk work and several git forks per lane on a busy machine. That runs on the blocking
+    /// pool with `lane_watchers` released: held across it, every `viewport.set` and every
+    /// closing connection queued behind one slow tree walk, on a runtime worker.
     pub async fn reconcile_lane_watchers(&self) {
-        let active_lanes: HashSet<LaneId> = {
-            let sessions = self.sessions.lock().await;
-            let mut set = HashSet::new();
-            for sess in sessions.values() {
-                for lane in sess.viewport.lock().await.iter() {
-                    set.insert(*lane);
-                }
+        let active_lanes = self.viewport_lanes().await;
+        let missing: Vec<LaneId> = {
+            let mut watchers = self.lane_watchers.lock().await;
+            watchers.retain(|lane_id, _| active_lanes.contains(lane_id));
+            let missing: Vec<LaneId> = active_lanes
+                .into_iter()
+                .filter(|id| !watchers.contains_key(id))
+                .collect();
+            // Hold each lane's slot while its watcher starts, so a second reconcile arriving in
+            // the meantime (another client, the 5 s viewport heartbeat) does not start another.
+            for id in &missing {
+                watchers.insert(*id, worktree_watch::WorktreeWatcher::pending());
             }
-            set
+            missing
         };
-
-        let mut watchers = self.lane_watchers.lock().await;
-        watchers.retain(|lane_id, _| active_lanes.contains(lane_id));
+        if missing.is_empty() {
+            return;
+        }
 
         // `Lanes::get` is a whole `list()` behind the scenes, so asking per lane put two store
         // jobs on the single worker for every newly visible lane at once. A `file.list` arriving
         // during that burst queues behind all of them before it can read its own lane.
-        let missing: Vec<LaneId> = active_lanes
-            .into_iter()
-            .filter(|id| !watchers.contains_key(id))
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        let Ok(lanes) = self.lanes.list().await else {
-            return;
-        };
-        for lane in lanes.into_iter().filter(|l| missing.contains(&l.id)) {
-            if let std::collections::hash_map::Entry::Vacant(e) = watchers.entry(lane.id) {
-                if let Ok(w) = worktree_watch::start_lane_watcher(
-                    self.events.clone(),
-                    self.file_indices.clone(),
-                    lane.id,
-                    lane.worktree.path.clone(),
-                ) {
-                    e.insert(w);
+        let lanes = self.lanes.list().await.unwrap_or_default();
+        let events = self.events.clone();
+        let file_indices = self.file_indices.clone();
+        let wanted = missing.clone();
+        // One blocking task, one lane after another: a grid of twelve lanes opening at once must
+        // not become twelve concurrent tree walks.
+        let started = tokio::task::spawn_blocking(move || {
+            lanes
+                .into_iter()
+                .filter(|lane| wanted.contains(&lane.id))
+                .filter_map(|lane| {
+                    worktree_watch::start_lane_watcher(
+                        events.clone(),
+                        file_indices.clone(),
+                        lane.id,
+                        lane.worktree.path,
+                    )
+                    .ok()
+                    .map(|watcher| (lane.id, watcher))
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut started: HashMap<LaneId, worktree_watch::WorktreeWatcher> =
+            started.into_iter().collect();
+        let mut watchers = self.lane_watchers.lock().await;
+        for id in missing {
+            // The slot is gone if the lane left every viewport while its watcher started; the
+            // watcher is then dropped here, which stops it.
+            let still_ours = watchers.get(&id).is_some_and(|slot| slot.is_pending());
+            match (still_ours, started.remove(&id)) {
+                (true, Some(watcher)) => {
+                    watchers.insert(id, watcher);
                 }
+                // The lane did not resolve or its watcher failed to start: free the slot so the
+                // next reconcile tries again.
+                (true, None) => {
+                    watchers.remove(&id);
+                }
+                (false, _) => {}
             }
         }
     }
@@ -613,7 +699,11 @@ impl Ctx {
         for sess in &sessions {
             let lanes = sess.viewport.lock().await.clone();
             let focus = sess.viewport_focus.lock().await.clone();
-            let byte_windows = sess.watched_bytes.lock().unwrap().clone();
+            let byte_windows = sess
+                .watched_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             // Byte subscribers already receive output without polling. Other connections
             // may still require captures of the same window.
             // One target per visible lane (its resolved window), deduped across sessions by window.
@@ -770,6 +860,10 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
         rr = (rr + 1) % n;
 
         let mut budget = MAX_PER_TICK;
+        // When the next window falls due, so the loop sleeps until then instead of waking every
+        // 30 ms for nothing. Input and viewport changes still wake it at once (`capture_wake`).
+        let mut soonest: Option<Instant> = None;
+        let mut due_at = |at: Instant| soonest = Some(soonest.map_or(at, |s| s.min(at)));
         for (lane, window) in order {
             let is_focused = focused.contains(&window);
             // Cadence regime: a lane typed into within TYPING_WINDOW captures at frame-rate;
@@ -796,36 +890,52 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
             // shows immediately.
             if let Some(s) = state.get(&window) {
                 if now < s.last_cap + interval {
+                    due_at(s.last_cap + interval);
                     continue;
                 }
             }
             // Cap captures per tick; a due pane skipped here is picked up next tick (rr rotates).
             if budget == 0 {
+                due_at(now);
                 break;
             }
             budget -= 1;
             let tmux = ctx.backend.clone();
             let w = window.clone();
-            let content = match tokio::task::spawn_blocking(move || {
-                tmux.capture_named(&w, CaptureOpts::visible())
+            // Only the focused pane carries a cursor (the TUI renders it where you're typing).
+            // It comes from the same tmux process as the capture, never a second one.
+            let captured = tokio::task::spawn_blocking(move || {
+                if is_focused {
+                    tmux.capture_with_cursor_named(&w, CaptureOpts::visible())
+                } else {
+                    tmux.capture_named(&w, CaptureOpts::visible())
+                        .map(|content| (content, None))
+                }
             })
-            .await
-            {
-                Ok(Ok(c)) => c,
-                _ => continue,
-            };
-            // Only the focused pane carries a cursor (the TUI renders it where you're typing) - one
-            // extra tmux fork on a single pane, never on background/Grid tiles.
-            let cursor = if is_focused {
-                let tmux = ctx.backend.clone();
-                let cw = window.clone();
-                tokio::task::spawn_blocking(move || tmux.cursor_named(&cw))
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|c| (c.col, c.row))
-            } else {
-                None
+            .await;
+            let (content, cursor) = match captured {
+                Ok(Ok((content, cursor))) => (content, cursor.map(|c| (c.col, c.row))),
+                _ => {
+                    // Record the attempt. Left out of the map, a failing window stays "always
+                    // due" and is captured again on every 30 ms tick: thirty forks a second,
+                    // exactly when forks are what is failing. Keep what was last shown and
+                    // come back on the doubled interval.
+                    let previous = state.remove(&window);
+                    due_at(now + (interval * 2).min(cap));
+                    state.insert(
+                        window,
+                        St {
+                            content: previous
+                                .as_ref()
+                                .map(|s| s.content.clone())
+                                .unwrap_or_default(),
+                            backoff: (interval * 2).min(cap),
+                            last_cap: now,
+                            cursor: previous.and_then(|s| s.cursor),
+                        },
+                    );
+                    continue;
+                }
             };
             let content_changed = state
                 .get(&window)
@@ -856,6 +966,7 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                     }),
                 );
             }
+            due_at(now + backoff);
             state.insert(
                 window,
                 St {
@@ -866,6 +977,10 @@ pub async fn stream_output(ctx: Arc<Ctx>) {
                 },
             );
         }
+        let wait = soonest
+            .map_or(BG_CAP, |at| at.saturating_duration_since(Instant::now()))
+            .clamp(TYPING_FLOOR, BG_CAP);
+        tick.reset_after(wait);
     }
 }
 
@@ -944,7 +1059,12 @@ pub async fn stream_orchestrator(ctx: Arc<Ctx>) {
         .await
         {
             Ok(Ok(c)) => c,
-            _ => continue,
+            _ => {
+                // A failing capture backs off like an unchanged pane instead of retrying at the
+                // floor for as long as the failure lasts.
+                backoff = (interval * 2).min(cap);
+                continue;
+            }
         };
         // Carry repomind's real cursor so the mediated pane draws it where you're typing (mirrors
         // the focused-lane path in `stream_output`). One extra tmux fork on the single pane.

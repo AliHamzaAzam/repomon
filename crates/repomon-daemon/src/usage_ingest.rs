@@ -470,13 +470,29 @@ fn read_dir(path: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// A source directory that is absent is genuinely empty. One that exists but cannot be read is a
 /// failure, and is reported rather than being folded into the same empty listing.
 fn list_sources(path: &Path) -> Vec<PathBuf> {
-    match read_dir(path) {
+    match sources_in(path) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "usage source directory unreadable; its transcripts are not being ingested");
             Vec::new()
         }
+    }
+}
+
+/// The entries of a source directory, or why it could not be read. A path that is missing, or
+/// that is a file, holds no transcripts and is not a failure: the walk hands every entry of a
+/// sessions folder here, and Finder leaves a `.DS_Store` in each one it has shown.
+fn sources_in(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    match read_dir(path) {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(Vec::new())
+        }
+        listed => listed,
     }
 }
 
@@ -519,10 +535,18 @@ pub(crate) fn scan_source(source: &Source, offset: u64) -> repomon_core::Result<
 }
 
 /// The price table this daemon prices with: the built-in rates, then any cached snapshot, then
-/// the operator's overrides, which always win.
-pub async fn price_table(ctx: &Arc<Ctx>) -> PriceTable {
-    let config = ctx.config.read().await.usage.clone();
-    build_price_table(config)
+/// the operator's overrides, which always win. Memoised on the price config and the snapshot
+/// file's stamp: building it reads and parses the whole snapshot, which every usage query used
+/// to do on the runtime thread.
+pub async fn price_table(ctx: &Arc<Ctx>) -> Arc<PriceTable> {
+    match ctx.transcript_cache.price_table(ctx).await {
+        Ok(table) => table,
+        // The build task itself failed (it panicked); build here rather than price nothing.
+        Err(_) => {
+            let config = ctx.config.read().await.usage.clone();
+            Arc::new(build_price_table(config))
+        }
+    }
 }
 
 pub(crate) fn build_price_table(config: repomon_core::config::UsageConfig) -> PriceTable {
@@ -1364,6 +1388,38 @@ mod tests {
         );
     }
 
+    /// Finder's `.DS_Store` sits beside the session folders. It is not a source that failed to
+    /// read, so it must not be reported as one every ten minutes.
+    #[test]
+    fn a_file_among_the_source_folders_is_empty_and_not_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let stray = root.path().join(".DS_Store");
+        std::fs::write(&stray, b"\0\0\0\x01Bud1").unwrap();
+        assert_eq!(sources_in(&stray).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(
+            sources_in(&root.path().join("missing")).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(sources_in(root.path()).unwrap(), vec![stray]);
+    }
+
+    /// A real directory that cannot be read is still a failure.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_read_is_still_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let read = sources_in(&locked);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Root reads anything, so there is nothing to report when the tests run as root.
+        if std::fs::read_dir("/root").is_err() {
+            assert!(read.is_err());
+        }
+    }
+
     #[test]
     fn recount_uses_short_sleep_only_for_full_batch_with_stale_left() {
         let long = Duration::from_secs(600);
@@ -2046,6 +2102,34 @@ mod tests {
         assert_eq!(
             table.lookup("claude-sonnet-5", at).unwrap().input_per_mtok,
             99.0
+        );
+    }
+
+    /// Usage queries share one built table, and an override edit still takes effect at once.
+    #[tokio::test]
+    async fn usage_queries_share_one_price_table_until_the_config_changes() {
+        let mut config = Config::default();
+        // No snapshot file in play, so the key is the config alone.
+        config.usage.refresh_prices = false;
+        let ctx = Ctx::new(Store::open_in_memory().unwrap(), config, None);
+        let first = price_table(&ctx).await;
+        assert!(Arc::ptr_eq(&first, &price_table(&ctx).await));
+
+        ctx.config.write().await.usage.price_overrides.insert(
+            "claude-sonnet-5".to_string(),
+            repomon_core::pricing::PriceOverride {
+                input_per_mtok: Some(42.0),
+                ..Default::default()
+            },
+        );
+        let changed = price_table(&ctx).await;
+        assert!(!Arc::ptr_eq(&first, &changed));
+        assert_eq!(
+            changed
+                .lookup("claude-sonnet-5", chrono::Utc::now())
+                .unwrap()
+                .input_per_mtok,
+            42.0
         );
     }
 

@@ -57,6 +57,7 @@ export function formatTime(value: string): string {
 /** Dialog classes shown in the global supervision defaults grid, in a fixed display order. */
 export const SUPERVISION_DIALOG_CLASSES: Array<{ id: DialogClass; label: string; description: string }> = [
   { id: "command_exec", label: "Command execution", description: "Terminal bash and shell execution" },
+  { id: "repo_code_exec", label: "Project tools", description: "Build, test and package tools that run the repository's own code" },
   { id: "file_write", label: "File modification", description: "Creating, editing, or replacing files" },
   { id: "deletion", label: "File deletion", description: "Removing files or worktrees" },
   { id: "network_access", label: "Network access", description: "Outbound network requests and fetches" },

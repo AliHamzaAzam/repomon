@@ -38,12 +38,31 @@ fn main() {
     // stripped PATH, which would hide tmux and every agent binary from the whole process tree.
     // `set_var` is only sound while single-threaded, so this must precede the runtime.
     unsafe { repomon_daemon::path_env::repair_path_before_threads() };
-    tokio::runtime::Builder::new_multi_thread()
+    // Also before threads, and inherited by every agent the daemon starts.
+    repomon_core::process::raise_open_file_limit();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // The daemon proper keeps its threads ahead of the compilers it supervises. A bridge is a
+    // quiet stdio helper inside an agent's process tree and stays at the default. Guessing
+    // "bridge" wrongly only costs the daemon this boost, so a plain argument scan is enough.
+    let bridge = repomon_core::service::invoked_as_mcp_bridge()
+        || std::env::args_os().skip(1).any(|arg| arg == "mcp");
+    if !bridge {
+        runtime.on_thread_start(repomon_core::process::prefer_interactive_scheduling);
+    }
+    let runtime = runtime
         .enable_all()
         .build()
-        .expect("build the tokio runtime")
-        .block_on(run());
+        .expect("build the tokio runtime");
+    runtime.block_on(run());
+    // Dropping the runtime waits for every blocking task, and one reading a drive that stopped
+    // answering never ends: the daemon then sat there after `daemon.shutdown`, its socket gone,
+    // until it was killed. Everything that must be finished is finished by the time `run`
+    // returns, so the rest gets a moment and is then left behind.
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
 }
+
+/// How long work still running at shutdown is given to end.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 async fn run() {
     let args = Args::parse();
@@ -64,6 +83,14 @@ async fn run() {
         )
         .init();
 
+    // Windows only, and a no-op elsewhere: one priority class above the agents, so a machine
+    // saturated by their builds still schedules the daemon. Children start at normal priority.
+    repomon_core::agent::windows::raise_supervisor_priority();
+
+    if let Some((before, after)) = repomon_core::process::open_file_limit_change() {
+        tracing::debug!(before, after, "open-file soft limit");
+    }
+
     let mut config = Config::load().unwrap_or_default();
     // Keep derived MCP connection settings aligned with the endpoint this daemon actually binds.
     if let Some(sock) = &args.socket {
@@ -71,6 +98,11 @@ async fn run() {
     }
     let db = args.data.unwrap_or_else(config::db_path);
     let socket = config::socket_path(&config);
+
+    // A release before this one created the config file, the database and the logs with default
+    // modes, readable by every account on the machine. Close them before anything is served.
+    repomon_core::private_fs::tighten_existing_state(&db);
+    repomon_core::agent::tmux::sweep_secret_env_dir();
 
     let store = match Store::open(&db) {
         Ok(s) => s,
@@ -142,14 +174,42 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
             // a tree at runtime - otherwise the watch set only reflects startup, and a removed repo
             // keeps churning fsevents until the next restart.
             *ctx_w.watcher.lock().await = Some(watcher);
-            while let Ok(change) = rx.recv().await {
-                // Drop this worktree's cached git state so it re-walks (rate-limited) on the next
-                // list - the only thing that should trigger a fresh gix status walk.
-                ctx_w.lanes.invalidate_state(&change.path);
-                ctx_w.broadcast(
-                    "event.repo.changed",
-                    json!({ "path": change.path.to_string_lossy(), "kind": format!("{:?}", change.kind) }),
-                );
+            loop {
+                match forwarded(rx.recv().await) {
+                    Forward::Change(change) => {
+                        // Drop this worktree's cached git state so it re-walks (rate-limited) on
+                        // the next list - the only thing that should trigger a fresh gix status
+                        // walk. Off the runtime: it resolves every cached worktree path, and a
+                        // slow disk here is what makes this task fall behind in the first place.
+                        let lanes = ctx_w.lanes.clone();
+                        let path = change.path.clone();
+                        let _ = tokio::task::spawn_blocking(move || lanes.invalidate_state(&path))
+                            .await;
+                        ctx_w.broadcast(
+                            "event.repo.changed",
+                            json!({ "path": change.path.to_string_lossy(), "kind": format!("{:?}", change.kind) }),
+                        );
+                    }
+                    Forward::Everything(missed) => {
+                        tracing::warn!(
+                            missed,
+                            "repo watcher fell behind; treating every worktree as changed"
+                        );
+                        // Which trees the dropped changes named is not known, so every worktree
+                        // on record has its cached state marked for a fresh walk.
+                        if let Ok(metas) = ctx_w.store.list_lane_meta().await {
+                            let lanes = ctx_w.lanes.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for meta in metas {
+                                    lanes.invalidate_state(&meta.worktree_path);
+                                }
+                            })
+                            .await;
+                        }
+                        ctx_w.broadcast("event.repo.changed", json!({ "path": null }));
+                    }
+                    Forward::Stop => break,
+                }
             }
         });
     }
@@ -159,6 +219,9 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         let ctx_t = ctx.clone();
         tokio::spawn(async move {
             let mut tick = interval(Duration::from_secs(60));
+            // After a stall, one hint: the default policy fires every tick that was missed in a
+            // burst, and each one makes every client refetch the fleet.
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -166,6 +229,8 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
             }
         });
     }
+
+    start_path_executables_cache(repomon_core::agent::approval::refresh_path_executables_cache);
 
     tokio::spawn(repomon_daemon::stream_output(ctx.clone()));
 
@@ -184,6 +249,11 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
         if remote.enabled {
             match remote.bind {
                 Some(bind) => {
+                    if let Some(warning) =
+                        repomon_core::config::remote_bind_exposure(&bind).warning(&bind)
+                    {
+                        tracing::warn!("{warning}");
+                    }
                     // Seed authentication before accepting clients, under the mutation lock to
                     // avoid publishing stale state.
                     {
@@ -279,6 +349,46 @@ async fn start_background_tasks(ctx: Arc<Ctx>) {
     }
 }
 
+/// Fill the PATH executable cache, and refresh it every few minutes, from a detached task off
+/// the async runtime. Never awaited on the startup path: a PATH directory on a mount that stopped
+/// answering, or a saturated CPU, must not keep the daemon from answering RPCs. Until the first
+/// pass lands, Bash dialogs with a description line hold, which is the safe answer.
+fn start_path_executables_cache<F>(refresh: F) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    repomon_core::agent::approval::spawn_path_executables_refresher(
+        refresh,
+        repomon_core::agent::approval::PATH_EXECUTABLES_REFRESH_PERIOD,
+    )
+}
+
+/// What the watcher forwarding loop does with one receive.
+#[derive(Debug)]
+enum Forward {
+    /// One watched tree changed.
+    Change(repomon_core::RepoChange),
+    /// This many changes were dropped before they could be read, so anything may have changed.
+    Everything(u64),
+    /// The watcher is gone.
+    Stop,
+}
+
+/// A receiver that fell behind has lost changes, not its subscription. Ending the loop there, as
+/// a plain `while let Ok(..)` does, silently stops every repo-change notification and every
+/// git-state invalidation for the life of the daemon, the first time the machine is busy enough
+/// to starve this task for a few seconds.
+fn forwarded(
+    received: Result<repomon_core::RepoChange, tokio::sync::broadcast::error::RecvError>,
+) -> Forward {
+    use tokio::sync::broadcast::error::RecvError;
+    match received {
+        Ok(change) => Forward::Change(change),
+        Err(RecvError::Lagged(missed)) => Forward::Everything(missed),
+        Err(RecvError::Closed) => Forward::Stop,
+    }
+}
+
 /// Serve the MCP protocol over stdio for the repomind orchestrator and its workers, reached
 /// either as `repomond mcp` or as the `repomond-mcp` executable.
 async fn run_mcp(socket_override: Option<PathBuf>) {
@@ -306,6 +416,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_lagging_watcher_receiver_means_everything_changed_and_keeps_running() {
+        use repomon_core::watch::ChangeKind;
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<repomon_core::RepoChange>(2);
+        let change = |path: &str| repomon_core::RepoChange {
+            path: PathBuf::from(path),
+            kind: ChangeKind::Worktree,
+        };
+        for path in ["/a", "/b", "/c", "/d"] {
+            tx.send(change(path)).unwrap();
+        }
+
+        // Two of the four were overwritten before this receiver ran.
+        assert!(matches!(forwarded(rx.recv().await), Forward::Everything(2)));
+        // The subscription survives: the retained changes and later ones still arrive.
+        assert!(
+            matches!(forwarded(rx.recv().await), Forward::Change(c) if c.path == Path::new("/c"))
+        );
+        assert!(
+            matches!(forwarded(rx.recv().await), Forward::Change(c) if c.path == Path::new("/d"))
+        );
+        tx.send(change("/e")).unwrap();
+        assert!(
+            matches!(forwarded(rx.recv().await), Forward::Change(c) if c.path == Path::new("/e"))
+        );
+
+        drop(tx);
+        assert!(matches!(forwarded(rx.recv().await), Forward::Stop));
+    }
+
+    #[tokio::test]
     async fn ipc_is_bound_before_startup_can_spawn_children() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("startup.sock");
@@ -322,6 +462,44 @@ mod tests {
         .unwrap();
 
         assert!(startup_ran);
+    }
+
+    /// The startup future must finish, and so let `serve_listener` answer RPCs, while the PATH
+    /// scan is still stuck; the scan itself must still have been started.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_completes_without_waiting_for_the_path_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("scan.sock");
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let scan = move || {
+            let _ = started_tx.send(());
+            // Stands in for a scan stuck on a dead mount: returns only when the test says so.
+            let _ = release_rx.lock().unwrap().recv();
+        };
+
+        let mut refresher = None;
+        let bound = tokio::time::timeout(
+            Duration::from_secs(10),
+            bind_before_startup(&socket, async {
+                refresher = Some(start_path_executables_cache(scan));
+            }),
+        )
+        .await;
+        let listener = bound
+            .expect("startup must not wait for the PATH scan")
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+            .await
+            .expect("the first scan starts at once, detached")
+            .expect("scan signalled");
+
+        // Released before the runtime shuts down, which waits for blocking tasks.
+        release_tx.send(()).unwrap();
+        refresher.unwrap().abort();
+        drop(listener);
     }
 
     #[tokio::test]

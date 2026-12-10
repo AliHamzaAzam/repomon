@@ -156,16 +156,16 @@ pub(crate) fn wait_with_timeout(
 }
 
 /// Opens the daemon log with the OS text-file handler, creating its directory for a fresh install.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn open_daemon_log(app: AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
 
     let path = service::log_file();
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = repomon_core::private_fs::create_dir_all(parent);
     }
     if !path.exists() {
-        std::fs::write(&path, "")
+        repomon_core::private_fs::ensure_private_file(&path)
             .map_err(|e| format!("could not create {}: {e}", path.display()))?;
     }
     app.opener()
@@ -200,18 +200,43 @@ pub fn diagnostics_report(
     out.push_str(&format!("daemon binary: {daemon_path}\n"));
     out.push_str(&format!("daemon log: {log_path}\n"));
     out.push_str("\n-- daemon log tail --\n");
-    out.push_str(if log_tail.is_empty() {
-        "(the daemon log is empty)"
+    if log_tail.is_empty() {
+        out.push_str("(the daemon log is empty)");
     } else {
-        log_tail
-    });
+        out.push_str(&without_color_codes(log_tail));
+    }
     out.push('\n');
     out
 }
 
-#[tauri::command]
+/// The log as plain text. The daemon colors its log lines, and a pasted report should not
+/// carry the escape sequences (`ESC [ ... letter`).
+fn without_color_codes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for end in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&end) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Off the main thread: it reads a lock and a log file, and neither may hold up the window.
+#[tauri::command(async)]
 pub fn daemon_diagnostics(app: AppHandle, state: State<'_, AppState>) -> String {
-    let snapshot = state.connection.read().unwrap().clone();
+    let snapshot = state
+        .connection
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let log_path: PathBuf = service::log_file();
     diagnostics_report(
         app.package_info().version.to_string().as_str(),
@@ -246,6 +271,21 @@ mod tests {
         assert!(report.contains("repomond.exe"));
         assert!(report.contains("repomond.out.log"));
         assert!(report.contains("[launch] daemon exited immediately after launch"));
+    }
+
+    #[test]
+    fn diagnostics_drop_color_codes_from_the_log_tail() {
+        let report = diagnostics_report(
+            "0.11.0",
+            "/tmp/repomon.sock",
+            "connected",
+            None,
+            "/usr/local/bin/repomond",
+            "/tmp/repomond.out.log",
+            "\u{1b}[2m2026-12-07T10:00:00Z\u{1b}[0m \u{1b}[33m WARN\u{1b}[0m folder not answering",
+        );
+        assert!(!report.contains('\u{1b}'), "{report:?}");
+        assert!(report.contains("2026-12-07T10:00:00Z  WARN folder not answering"));
     }
 
     #[test]

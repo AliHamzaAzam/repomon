@@ -1,11 +1,14 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import App from "./App";
 import type { ConnectionSnapshot, ConnectionSource } from "./ipc/connection";
+import { LAST_KNOWN_TITLE } from "./ipc/laneState";
 import type { FleetSource } from "./stores/fleet";
 import { formatChord } from "./keymap";
 import { SHORTCUTS_HINT_LAUNCH_COUNT_KEY } from "./stores/uiSettings";
+import { resetConnectionEpochForTests } from "./stores/connectionEpoch";
+import { controllerLane, home } from "./test/repomindFixtures";
 
 function sourceFor(snapshot: ConnectionSnapshot): ConnectionSource {
   return {
@@ -45,7 +48,14 @@ describe("Repomon desktop shell", () => {
   });
 
   it("shows live daemon metrics when the host connects", async () => {
-    render(() => <App connectionSource={sourceFor({
+    // The daemon counts 1479 lane rows, long-gone lanes included; the footer counts listed lanes.
+    const lanes = [controllerLane([]), { ...controllerLane([]), id: 91, worktree: { ...controllerLane([]).worktree, id: 91, name: "feat" } }];
+    const fleetSource: FleetSource = {
+      load: async () => ({ repos: [home], lanes, usage: [], terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null }),
+      refreshUsage: async () => undefined,
+      subscribe: async () => () => undefined,
+    };
+    render(() => <App fleetSource={fleetSource} connectionSource={sourceFor({
       phase: "connected",
       endpoint: "/tmp/repomon.sock",
       message: null,
@@ -54,7 +64,7 @@ describe("Repomon desktop shell", () => {
       daemon: {
         uptime_secs: 3661,
         repos: 3,
-        lanes: 5,
+        lanes: 1479,
         db_size_bytes: 4096,
         version: "0.5.0",
       },
@@ -63,9 +73,10 @@ describe("Repomon desktop shell", () => {
     await waitFor(() => {
       expect(screen.getByText("Connected")).toBeInTheDocument();
       expect(screen.getByText(/daemon 0\.5\.0/)).toBeInTheDocument();
-      expect(screen.getByText("3 repos / 5 lanes")).toBeInTheDocument();
+      expect(screen.getByText("3 repos / 2 lanes")).toBeInTheDocument();
       expect(screen.getByText("Uptime 1h 01m")).toBeInTheDocument();
     });
+    expect(screen.queryByText(/1479 lanes/)).toBeNull();
   });
 
   it("makes a lost connection actionable", async () => {
@@ -79,14 +90,50 @@ describe("Repomon desktop shell", () => {
     })} />);
 
     await waitFor(() => {
-      expect(screen.getByText("Retrying")).toBeInTheDocument();
+      expect(screen.getByText("Reconnecting")).toBeInTheDocument();
       expect(screen.getByText(/exited immediately/)).toBeInTheDocument();
     });
     // The pill alone is a dead end; the retrying state has to carry the fix and a way to report it.
     const trouble = within(container).getByTestId("connection-trouble");
     expect(within(trouble).getByText(/Visual C\+\+ runtime is missing/)).toBeInTheDocument();
+    expect(within(trouble).queryByRole("button", { name: "Start daemon" })).not.toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Show log" })).toBeInTheDocument();
     expect(within(trouble).getByRole("button", { name: "Copy diagnostics" })).toBeInTheDocument();
+    // The report is a row of the layout, not an overlay on top of the workspace, and it is
+    // announced politely: reconnecting is a wait, not an alarm.
+    const strip = within(container).getByTestId("connection-strip");
+    expect(strip.className).not.toMatch(/\bfixed\b/);
+    expect(strip).toHaveAttribute("role", "status");
+    expect(within(strip).getByText("Reconnecting to the daemon.")).toBeInTheDocument();
+    // An unreachable daemon reports no counts, so the rail prints none.
+    expect(within(container).queryByText(/repos? \//)).toBeNull();
+    expect(within(container).queryByText(/Uptime/)).toBeNull();
+  });
+
+  it("does not render the trouble strip while starting or connecting", async () => {
+    vi.useFakeTimers();
+    try {
+      for (const phase of ["starting", "connecting"] as const) {
+        const { container, unmount } = render(() => (
+          <App
+            connectionSource={sourceFor({
+              phase,
+              endpoint: "/tmp/repomon.sock",
+              message: "waiting",
+              hint: "still booting",
+              log_path: "/tmp/repomond.out.log",
+              daemon: null,
+            })}
+          />
+        ));
+        await vi.advanceTimersByTimeAsync(5000);
+        expect(within(container).getByTestId("connection-strip")).toBeInTheDocument();
+        expect(container.querySelector("[data-testid='connection-trouble']")).toBeNull();
+        unmount();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the trouble row out of the rail while the daemon is healthy", async () => {
@@ -121,6 +168,91 @@ describe("Repomon desktop shell", () => {
     })} fleetSource={fleetSource} />);
 
     expect(await screen.findByText("fleet sync failed")).toBeInTheDocument();
+  });
+
+  it("keeps the terminal workspace and its panes mounted under the home screen", async () => {
+    // jsdom gaps the terminal pane hits while mounting.
+    Element.prototype.scrollIntoView = () => undefined;
+    HTMLCanvasElement.prototype.getContext = (() => null) as typeof HTMLCanvasElement.prototype.getContext;
+    const repo = { id: 1, path: "/code/repomon", name: "repomon", added_at: "2026-07-20T00:00:00Z", worktree_root_template: null, hidden: false, position: null, label: null, accent: null, description: null };
+    const fleetSource: FleetSource = {
+      load: async () => ({
+        repos: [repo],
+        lanes: [{
+          id: 10,
+          repo,
+          worktree: { id: 1, repo_id: 1, path: "/code/repomon", branch: "main", head: "abc", is_main: true, name: "main" },
+          state: { worktree_id: 1, head: "abc", branch: "main", upstream: null, ahead: 0, behind: 0, dirty: { staged: 0, unstaged: 0, untracked: 0 }, last_commit_at: null, last_change_at: null, locked: false, prunable: false },
+          agent_sessions: [{
+            id: 1, agent: "codex", repo_id: 1, worktree_id: 1, started_at: "2026-07-20T00:00:00Z", last_activity_at: "2026-07-20T00:00:00Z", ended_at: null,
+            manifest_path: "", tool_call_count: 0, title: "Ship", status: "running", external: false, session_id: "s1", resume_at: null, inferred: false,
+            tmux_window: "lane-10-1", last_message: null, pending_prompt: null, stale: false, config_dir: null, custom_label: null, generated_label: null,
+          }],
+          last_activity_at: "2026-07-20T00:00:00Z",
+          pinned: false,
+          role: null,
+        }],
+        usage: [], terminals: [], sortReposByActivity: false, sortMode: "default", tabSortMode: "activity",
+      }),
+      refreshUsage: async () => undefined,
+      subscribe: async () => () => undefined,
+    };
+    // The pane is a lazy chunk; resolve it up front so the waits below measure the app, not the import.
+    await import("./components/TerminalPane");
+    const { container } = render(() => <App connectionSource={sourceFor({
+      phase: "connected", endpoint: "/tmp/repomon.sock", message: null, hint: null, log_path: null, daemon: null,
+    })} fleetSource={fleetSource} />);
+    const bay = within(container).getByRole("main", { name: "Terminal bay" });
+    const pane = () => bay.querySelector<HTMLElement>(".terminal-layout > div");
+
+    await waitFor(() => expect(pane()?.querySelector("section")).toBeTruthy());
+    const mounted = pane()!;
+    const section = mounted.querySelector("section");
+    const workspaceLayer = mounted.closest(".absolute.inset-0") as HTMLElement;
+    expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(false);
+
+    const fleetNav = within(container).getByRole("navigation", { name: "Fleet" });
+    fireEvent.click(within(fleetNav).getByText("Home"));
+    await waitFor(() => expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(true));
+    // The home screen covers the workspace; it does not replace it.
+    expect(workspaceLayer.getAttribute("aria-hidden")).toBe("true");
+    expect(pane()).toBe(mounted);
+    expect(mounted.isConnected).toBe(true);
+    expect(bay.querySelector(".home-screen")).toBeTruthy();
+
+    fireEvent.click(within(fleetNav).getAllByText("main")[0]);
+    await waitFor(() => expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(false));
+    expect(pane()).toBe(mounted);
+    expect(mounted.querySelector("section")).toBe(section);
+    expect(bay.querySelector(".home-screen")).toBeNull();
+  }, 20_000);
+
+  it("reloads the fleet when the native connection was re-established, and only then", async () => {
+    resetConnectionEpochForTests();
+    const base: ConnectionSnapshot = { phase: "connected", endpoint: "/tmp/repomon.sock", message: null, hint: null, log_path: null, daemon: null };
+    // `epoch` is the native client's connection generation; older shells do not send it.
+    const withEpoch = (epoch: number) => ({ ...base, epoch }) as ConnectionSnapshot;
+    let push!: (snapshot: ConnectionSnapshot) => void;
+    const connectionSource: ConnectionSource = {
+      current: async () => withEpoch(1),
+      subscribe: async (onSnapshot) => { push = onSnapshot; return () => undefined; },
+    };
+    const load = vi.fn(async () => ({ repos: [], lanes: [], usage: [], terminals: [], sortReposByActivity: null, sortMode: null, tabSortMode: null }));
+    const fleetSource: FleetSource = { load, refreshUsage: async () => undefined, subscribe: async () => () => undefined };
+    render(() => <App connectionSource={connectionSource} fleetSource={fleetSource} />);
+
+    await waitFor(() => expect(load).toHaveBeenCalled());
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const before = load.mock.calls.length;
+
+    // The status poll republishes the same snapshot every two seconds: not a reconnect.
+    push(withEpoch(1));
+    push(base);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(load.mock.calls.length).toBe(before);
+
+    push(withEpoch(2));
+    await waitFor(() => expect(load.mock.calls.length).toBe(before + 1));
   });
 
   it("drives the Extensions panel from the keymap table, not a bare digit", async () => {
@@ -591,6 +723,55 @@ describe("Repomon desktop shell", () => {
     })} />);
 
     expect(within(container).queryByRole("button", { name: /for shortcuts/i })).not.toBeInTheDocument();
+  });
+
+  it("closes sibling bay overlays when switching between Usage, Extensions, Editor, and Multitasking", async () => {
+    const { container } = render(() => <App connectionSource={sourceFor({
+      phase: "starting",
+      endpoint: "Resolving local daemon endpoint",
+      message: null,
+      hint: null,
+      log_path: null,
+      daemon: null,
+    })} />);
+
+    const editorBtn = within(container).getByRole("button", { name: "Editor" });
+    const usageBtn = within(container).getByRole("button", { name: "Usage" });
+    const extensionsBtn = within(container).getByRole("button", { name: "Extensions" });
+    const multitaskingBtn = within(container).getByRole("button", { name: "Multitasking" });
+    const bay = within(container).getByRole("main", { name: "Terminal bay" });
+
+    // Open Editor, then switch to Usage: Editor must close and the underlying workspace must be inert.
+    fireEvent.click(editorBtn);
+    await waitFor(() => expect(editorBtn).toHaveAttribute("aria-pressed", "true"));
+
+    fireEvent.click(usageBtn);
+    await waitFor(() => {
+      expect(usageBtn).toHaveAttribute("aria-pressed", "true");
+      expect(editorBtn).toHaveAttribute("aria-pressed", "false");
+    });
+    const workspaceLayer = bay.firstElementChild as HTMLElement;
+    expect(workspaceLayer).toHaveAttribute("aria-hidden", "true");
+    expect(workspaceLayer.classList.contains("warm-terminal-hidden")).toBe(true);
+
+    // Switch to Extensions: Usage must close.
+    fireEvent.click(extensionsBtn);
+    await waitFor(() => {
+      expect(extensionsBtn).toHaveAttribute("aria-pressed", "true");
+      expect(usageBtn).toHaveAttribute("aria-pressed", "false");
+    });
+
+    // Switch to Multitasking: Extensions must close.
+    fireEvent.click(multitaskingBtn);
+    await waitFor(() => {
+      expect(multitaskingBtn).toHaveAttribute("aria-pressed", "true");
+      expect(extensionsBtn).toHaveAttribute("aria-pressed", "false");
+    });
+  });
+
+  it("uses the baseline fb10c91 LAST_KNOWN_TITLE without probe wording", () => {
+    expect(LAST_KNOWN_TITLE).toBe("This folder is not answering. Showing what was last known.");
+    expect(LAST_KNOWN_TITLE.toLowerCase()).not.toContain("probe");
   });
 });
 

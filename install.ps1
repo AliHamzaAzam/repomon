@@ -1,7 +1,9 @@
 # Downloads Windows release binaries without a Rust toolchain. REPOMON_INSTALL_DIR overrides the
 # default %LOCALAPPDATA%\Programs\repomon destination; REPOMON_VERSION selects a tag instead of
 # latest. Omit param() and exit so piping into Invoke-Expression remains safe for an interactive
-# shell.
+# shell. The archive is verified against the SHA-256 the release publishes beside it; set
+# REPOMON_ALLOW_UNVERIFIED=1 to opt out (for legacy pre-0.11.0 releases). REPOMON_REQUIRE_CHECKSUM=1
+# always enforces verification even if REPOMON_ALLOW_UNVERIFIED=1 is set.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # Invoke-WebRequest is much faster without the progress bar
@@ -56,6 +58,35 @@ try {
             throw
         }
     }
+
+    # The checksum comes from the same place as the archive, so it catches a truncated or
+    # corrupted download and a tampered mirror, not a compromised release.
+    $sumFile = Join-Path $tmp 'repomon.zip.sha256'
+    $haveSum = $true
+    try {
+        Invoke-WebRequest -Uri "$url.sha256" -OutFile $sumFile -Headers $headers -UseBasicParsing
+    } catch {
+        $haveSum = $false
+    }
+    if ($haveSum) {
+        $first = (Get-Content -Path $sumFile -Raw) -split '\s+' | Where-Object { $_ } | Select-Object -First 1
+        $want = "$first".ToLower()
+        if ($want -notmatch '^[0-9a-f]{64}$') { throw "the published checksum for $url is not a SHA-256" }
+        $got = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+        if ($got -ne $want) {
+            throw ("checksum mismatch for $url`n  expected $want`n  got      $got`n" +
+                'The download is corrupt or was altered. Nothing was installed.')
+        }
+        Write-Host 'Checksum verified.'
+    } elseif ($env:REPOMON_ALLOW_UNVERIFIED -eq '1' -and $env:REPOMON_REQUIRE_CHECKSUM -ne '1') {
+        Write-Warning "could not download checksum for $tag; skipping verification because REPOMON_ALLOW_UNVERIFIED=1 is set."
+    } elseif ($env:REPOMON_REQUIRE_CHECKSUM -eq '1') {
+        throw "could not download the SHA-256 checksum for $tag ($url.sha256), and REPOMON_REQUIRE_CHECKSUM=1 is set. Nothing was installed."
+    } else {
+        throw ("could not download the SHA-256 checksum for $tag ($url.sha256).`n" +
+            'Refusing to install an unverified archive. For legacy pre-0.11.0 releases without published checksums, re-run with $env:REPOMON_ALLOW_UNVERIFIED = ''1''. Nothing was installed.')
+    }
+
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
 
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
@@ -67,7 +98,7 @@ try {
                 Copy-Item -Path $src -Destination $dest -Force
             } catch {
                 throw ("could not replace $exe in ${dest}: $($_.Exception.Message)`n" +
-                    "If repomon is running, stop it first (close the TUI and run 'repomond' shutdown or end the process), then re-run the installer.")
+                    "If repomon is running, stop it first (close the TUI and run 'repomon daemon stop' or end the process), then re-run the installer.")
             }
             $installed += $exe
         }

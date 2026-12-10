@@ -4,6 +4,53 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::process::output_with_deadline;
+
+/// Ceiling for tmux commands that only read (`list-windows`, `capture-pane`, ...). Generous for a
+/// starved machine, finite so a wedged server cannot pin its caller forever.
+const TMUX_READ_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Ceiling for tmux commands that change the server (window creation, input, options, kills).
+/// Longer than a read, because the server may still act on a command whose client was killed.
+const TMUX_WRITE_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Total time one socket recovery may spend re-probing, on top of the per-probe deadline.
+const RECOVERY_BUDGET: Duration = Duration::from_secs(30);
+
+/// Does this command create a window, and so possibly a server? Those stay serialized end to end.
+pub(super) fn creates_window(args: &[&str]) -> bool {
+    matches!(args.first(), Some(&"new-session") | Some(&"new-window"))
+}
+
+/// The deadline a tmux command runs under, by whether it can change the server.
+pub(super) fn deadline_for(args: &[&str]) -> Duration {
+    match args.first().copied() {
+        Some(
+            "list-windows" | "list-clients" | "list-panes" | "list-sessions" | "list-keys"
+            | "display-message" | "capture-pane" | "show-options" | "has-session",
+        ) => TMUX_READ_DEADLINE,
+        _ => TMUX_WRITE_DEADLINE,
+    }
+}
+
+/// Runs one tmux command against `path`. `no_start` forbids tmux from starting a server.
+pub(super) fn run_command(
+    program: &Path,
+    path: &Path,
+    args: &[&str],
+    locale: Option<(&str, &str)>,
+    no_start: bool,
+) -> Result<Output> {
+    let mut command = Command::new(program);
+    if no_start {
+        command.arg("-N");
+    }
+    command.arg("-S").arg(path).args(args);
+    if let Some((key, value)) = locale {
+        command.env(key, value);
+    }
+    output_with_deadline(&mut command, deadline_for(args))
+}
 
 #[derive(Debug, Default)]
 pub(super) struct SocketState {
@@ -54,16 +101,49 @@ pub fn touch_socket(path: &Path) -> std::io::Result<()> {
 }
 
 fn query(program: &Path, path: &Path) -> Option<u32> {
-    let out = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("-S")
         .arg(path)
-        .args(["display-message", "-p", "#{pid}"])
-        .output()
-        .ok()?;
+        .args(["display-message", "-p", "#{pid}"]);
+    let out = output_with_deadline(&mut command, TMUX_READ_DEADLINE).ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().parse().ok())
         .flatten()
+}
+
+/// Whether a tmux socket found on disk can only be this user's server: the socket is theirs,
+/// and so is the directory holding it, with no access for anyone else.
+///
+/// The managed directory is created that way and tmux creates `/tmp/tmux-<uid>` that way too,
+/// but nothing stops another account from creating `/tmp/tmux-<uid>` first and running a server
+/// inside it. A server found there would otherwise be adopted as the fleet's, and every agent
+/// then started by, and every prompt and identity token sent to, somebody else's tmux.
+/// A socket that is missing is not trusted either, which costs nothing: there is no server to
+/// ask.
+#[cfg(unix)]
+pub(super) fn socket_is_trusted(path: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let uid = unsafe { libc::getuid() };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    // The directory is examined as it is, not through a symlink: a link in a shared directory
+    // can be repointed between this check and tmux's connect.
+    let Ok(directory) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !directory.is_dir() || directory.uid() != uid || directory.mode() & 0o077 != 0 {
+        return false;
+    }
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|socket| socket.file_type().is_socket() && socket.uid() == uid)
+}
+
+#[cfg(not(unix))]
+pub(super) fn socket_is_trusted(_path: &Path) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -98,9 +178,10 @@ fn prepare_parent(_path: &Path) -> Result<()> {
 /// Unix socket names on macOS; Linux exposes the same association through /proc/net/unix.
 #[cfg(target_os = "linux")]
 fn discover(path: &Path) -> Result<Vec<u32>> {
-    let output = Command::new("ps")
-        .args(["-axo", "pid=,uid=,comm="])
-        .output()?;
+    let output = output_with_deadline(
+        Command::new("ps").args(["-axo", "pid=,uid=,comm="]),
+        crate::process::PROBE_DEADLINE,
+    )?;
     if !output.status.success() {
         return Err(Error::Agent("cannot inspect tmux server processes".into()));
     }
@@ -146,15 +227,16 @@ fn process_has_socket(pid: u32, path: &Path) -> Result<bool> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn discover(path: &Path) -> Result<Vec<u32>> {
-    let output = Command::new("/usr/sbin/lsof")
-        .args([
+    let output = output_with_deadline(
+        Command::new("/usr/sbin/lsof").args([
             "-a",
             "-u",
             &unsafe { libc::getuid() }.to_string(),
             "-U",
             "-Fpcn",
-        ])
-        .output()?;
+        ]),
+        crate::process::PROBE_DEADLINE,
+    )?;
     if !output.status.success() && !output.stderr.is_empty() {
         return Err(Error::Agent(format!(
             "cannot discover tmux sockets: {}",
@@ -218,26 +300,40 @@ trait SocketOps {
 
 struct SystemOps<'a>(&'a Path);
 impl SocketOps for SystemOps<'_> {
+    /// Asks only a socket that can be this user's own server. Every adoption and every
+    /// reachability check goes through here, so a server behind an untrusted socket is never
+    /// spoken to, let alone taken over.
     fn query(&self, path: &Path) -> Option<u32> {
+        if !socket_is_trusted(path) {
+            return None;
+        }
         query(self.0, path)
     }
     fn has_session(&self, path: &Path, session: &str) -> bool {
-        Command::new(self.0)
+        let mut command = Command::new(self.0);
+        command
             .arg("-N")
             .arg("-S")
             .arg(path)
-            .args(["has-session", "-t", &format!("={session}")])
-            .output()
-            .is_ok_and(|out| out.status.success())
+            .args(["has-session", "-t", &format!("={session}")]);
+        output_with_deadline(&mut command, TMUX_READ_DEADLINE).is_ok_and(|out| out.status.success())
     }
     fn discover(&self, path: &Path) -> Result<Vec<u32>> {
         discover(path)
     }
     fn fingerprint(&self, pid: u32) -> Option<String> {
-        super::tmux::process_fingerprint(pid)
+        // Not the plain fingerprint: an exited server nobody reaped still has one.
+        super::tmux::running_process_fingerprint(pid)
     }
     fn running(&self, pid: u32) -> bool {
-        #[cfg(unix)]
+        // A zombie still answers signal 0 and is not running anything. Only Linux can leave a
+        // server unreaped (see `running_process_fingerprint`), and only there is the state a
+        // file read away; elsewhere the signal stays the whole question.
+        #[cfg(target_os = "linux")]
+        {
+            super::tmux::process_is_alive(pid)
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             (unsafe { libc::kill(pid as libc::pid_t, 0) }) == 0
                 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
@@ -288,10 +384,15 @@ fn recover(ops: &impl SocketOps, path: &Path, server: &(u32, String)) -> Result<
     }
     ops.prepare(path)?;
     ops.signal(server.0)?;
+    let started = Instant::now();
     for _ in 0..20 {
         if ops.query(path) == Some(server.0) {
             tracing::warn!(pid = server.0, path = %path.display(), "recovered tmux socket with SIGUSR1; adopting existing fleet");
             return Ok(());
+        }
+        // Each probe is bounded on its own; this bounds the sum, since callers wait on the lock.
+        if started.elapsed() >= RECOVERY_BUDGET {
+            break;
         }
         ops.pause();
     }
@@ -301,7 +402,7 @@ fn recover(ops: &impl SocketOps, path: &Path, server: &(u32, String)) -> Result<
     )))
 }
 
-fn missing_server(out: &Output) -> bool {
+pub(super) fn missing_server(out: &Output) -> bool {
     let error = String::from_utf8_lossy(&out.stderr);
     error.contains("no server running") || error.contains("error connecting")
 }
@@ -356,6 +457,11 @@ impl SocketState {
 
     pub(super) fn path(&self, session: &str) -> PathBuf {
         self.path.clone().unwrap_or_else(|| self.managed(session))
+    }
+
+    /// Is a server on record? Only then can a "no server" answer be a lie worth recovering from.
+    pub(super) fn knows_server(&self) -> bool {
+        self.server.is_some()
     }
 
     pub(super) fn ensure(
@@ -502,19 +608,12 @@ impl SocketState {
         args: &[&str],
         locale: Option<(&str, &str)>,
     ) -> Result<Output> {
-        let creating = matches!(args.first(), Some(&"new-session") | Some(&"new-window"));
+        let creating = creates_window(args);
         let path = self.ensure(program, session, creating)?;
-        let mut command = Command::new(program);
         // Close the check-to-command race: tmux itself must refuse to start a second server if
         // the known server's socket is removed between ensure() and command execution.
-        if creating && self.server.is_some() {
-            command.arg("-N");
-        }
-        command.arg("-S").arg(&path).args(args);
-        if let Some((key, value)) = locale {
-            command.env(key, value);
-        }
-        let out = command.output()?;
+        let no_start = creating && self.server.is_some();
+        let out = run_command(program, &path, args, locale, no_start)?;
         if creating && out.status.success() {
             self.record(program, &path);
         }
@@ -524,7 +623,7 @@ impl SocketState {
                 if alive(&SystemOps(program), server)? {
                     recover(&SystemOps(program), &path, server)?;
                     self.inode = inode(&path);
-                    let retried = command.output()?;
+                    let retried = run_command(program, &path, args, locale, no_start)?;
                     if !retried.status.success() && missing_server(&retried) {
                         return Err(Error::Agent(format!(
                             "tmux server {} remains alive but unreachable after recovery; refusing fleet replacement",
@@ -776,6 +875,85 @@ mod tests {
     /// zombie that kept its pid and its starttime because nothing reaped it?
     fn still_running(server: &(u32, String)) -> bool {
         !super::super::tmux::process_finished(server.0, &server.1)
+    }
+
+    /// A tmux socket is only ever asked for its server when it and its directory are this
+    /// user's alone. `/tmp/tmux-<uid>` is a name any account can create first.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_private_socket_owned_by_this_user_is_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("tmux-1000");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = dir.join("repomon");
+
+        assert!(!socket_is_trusted(&socket), "a missing socket");
+        std::fs::write(&socket, "").unwrap();
+        assert!(!socket_is_trusted(&socket), "a regular file at the name");
+        std::fs::remove_file(&socket).unwrap();
+
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(socket_is_trusted(&socket));
+
+        // A directory that anyone else can enter or write to is not this user's alone.
+        for mode in [0o755, 0o770, 0o777, 0o1777] {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert!(!socket_is_trusted(&socket), "directory mode {mode:o}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(socket_is_trusted(&socket));
+
+        // A directory reached through a symlink is refused: the link can be repointed.
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!socket_is_trusted(&link.join("repomon")));
+
+        // Another account's socket, or directory. Only root can arrange that in a test.
+        if unsafe { libc::getuid() } == 0 {
+            let chown = |path: &Path, uid: u32| {
+                let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+                assert_eq!(unsafe { libc::chown(c.as_ptr(), uid, u32::MAX) }, 0);
+            };
+            chown(&socket, 12345);
+            assert!(!socket_is_trusted(&socket), "another user's socket");
+            chown(&socket, 0);
+            assert!(socket_is_trusted(&socket));
+            chown(&dir, 12345);
+            assert!(!socket_is_trusted(&socket), "another user's directory");
+            chown(&dir, 0);
+        }
+    }
+
+    /// The system probe never runs tmux against a socket that fails the ownership check, so a
+    /// server planted at the legacy path is invisible to adoption.
+    #[cfg(unix)]
+    #[test]
+    fn an_untrusted_socket_is_never_queried() {
+        use crate::agent::TmuxRuntime;
+        use std::os::unix::fs::PermissionsExt;
+        if !TmuxRuntime::available_for_test() {
+            return;
+        }
+        let root = tempfile::Builder::new()
+            .prefix("repomon-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.path().join("planted.sock");
+        let server = start_test_server(&path, "planted", "w");
+        let program = super::super::tmux::tmux_program();
+        let ops = SystemOps(&program);
+        let private = ops.query(&path);
+        // The same live server behind a directory others can reach is not asked.
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exposed = ops.query(&path);
+        // Stop the server before asserting, so a failure here does not leave it running.
+        terminate_fixture_server(server.0, &server.1);
+
+        assert_eq!(private, Some(server.0), "a private socket answers");
+        assert_eq!(exposed, None);
     }
 
     fn start_test_server(path: &Path, session: &str, window: &str) -> (u32, String) {

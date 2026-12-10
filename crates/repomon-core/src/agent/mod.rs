@@ -35,8 +35,8 @@ pub use backend::{
 pub use claude::TranscriptSummary;
 pub use limit::{LimitMenu, UsageLimit, detect_usage_limit, menu_select_keys};
 pub use tmux::{
-    ResolvedTmux, TmuxRuntime, WindowMeta, resolve_tmux_from, resolve_tmux_uncached, resolved_tmux,
-    shell_quote, tmux_doctor_for_platform, tmux_program,
+    ResolvedTmux, TmuxRuntime, WindowMeta, WindowStarts, resolve_tmux_from, resolve_tmux_uncached,
+    resolved_tmux, shell_quote, tmux_doctor_for_platform, tmux_program,
 };
 pub use usage::{
     AccountUsage, UsageRefreshReason, UsageRefreshResult, UsageRefreshed, UsageRefreshedReason,
@@ -66,6 +66,26 @@ pub fn default_monitors() -> Vec<Box<dyn AgentMonitor>> {
         Box::new(OpenCodeMonitor),
         Box::new(AntigravityMonitor),
     ]
+}
+
+/// Whether `recorded`, a working directory an agent wrote down, is the lane folder `lane`.
+///
+/// An agent's records name every folder it was ever run in. Resolving each one to compare it
+/// reads folders that have nothing to do with the fleet: `~/Downloads` and its permission prompt
+/// on a Mac, or a drive that is not answering. A symlink can spell the same folder differently,
+/// but then the last component is still the same, so only those are resolved.
+pub(crate) fn same_folder(recorded: &Path, lane: &Path) -> bool {
+    if recorded == lane {
+        return true;
+    }
+    // A folder that has not answered is taken as it was last resolved, or as written.
+    let resolve = |p: &Path| crate::fs_health::canonical(p).unwrap_or_else(|| p.to_path_buf());
+    let wanted = resolve(lane);
+    if recorded == wanted {
+        return true;
+    }
+    let name = recorded.file_name();
+    (name == lane.file_name() || name == wanted.file_name()) && resolve(recorded) == wanted
 }
 
 /// Summarize a worktree's agent by trying each monitor in turn.
@@ -195,6 +215,32 @@ fn activity_summary(kind: AgentKind, manifest: &Path) -> Option<TranscriptSummar
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn same_folder_sees_through_a_symlink_and_leaves_other_folders_alone() {
+        use super::same_folder;
+        let places = tempfile::tempdir().unwrap();
+        let real = places.path().join("real");
+        std::fs::create_dir_all(real.join("repo")).unwrap();
+        std::os::unix::fs::symlink(&real, places.path().join("link")).unwrap();
+        let lane = real.join("repo").canonicalize().unwrap();
+
+        assert!(same_folder(&lane, &lane));
+        assert!(same_folder(&places.path().join("link/repo"), &lane));
+        assert!(!same_folder(&real.join("other"), &lane));
+        // A different last component is never the lane, and is not opened to find out: this
+        // one is a named pipe with no writer, which would hang a read for ever.
+        let pipe = places.path().join("Downloads");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&pipe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(!same_folder(&pipe, &lane));
+    }
+
     use super::*;
 
     #[test]

@@ -29,7 +29,7 @@ function lane(overrides: Partial<Lane> = {}): Lane {
 }
 
 function fleetStub(): FleetStore {
-  return { refresh: vi.fn().mockResolvedValue(undefined) } as unknown as FleetStore;
+  return { refresh: vi.fn().mockResolvedValue(undefined), forget: vi.fn() } as unknown as FleetStore;
 }
 
 beforeEach(() => {
@@ -118,6 +118,34 @@ describe("lane operations", () => {
       await actions.confirmOptions()?.onConfirm();
       expect(markClosing).toHaveBeenCalledWith("lane-7-3");
       expect(calls.list[1]).toEqual({ method: "agent.stop", params: { lane_id: 7, window: "lane-7-3" } });
+      dispose();
+    });
+  });
+
+  it("tells the fleet which removals are real, so they skip the missing-entity grace", async () => {
+    await createRoot(async (dispose) => {
+      const fleet = fleetStub();
+      const actions = createActionsStore(fleet);
+
+      actions.deleteLane(lane());
+      await actions.confirmOptions()?.onConfirm();
+      expect(fleet.forget).toHaveBeenLastCalledWith({ laneId: 7 });
+
+      actions.stopAgent(lane(), { tmux_window: "lane-7-2" } as AgentSession);
+      await actions.confirmOptions()?.onConfirm();
+      expect(fleet.forget).toHaveBeenLastCalledWith({ window: "lane-7-2" });
+
+      // No window named: the daemon stops the lane's default window.
+      actions.stopAgent(lane(), null);
+      await actions.confirmOptions()?.onConfirm();
+      expect(fleet.forget).toHaveBeenLastCalledWith({ window: "lane-7" });
+
+      actions.removeRepo(lane().repo);
+      await actions.confirmOptions()?.onConfirm();
+      expect(fleet.forget).toHaveBeenLastCalledWith({ repoId: 2 });
+
+      // Each removal is followed by a reload that can now drop it at once.
+      expect(fleet.refresh).toHaveBeenCalledTimes(4);
       dispose();
     });
   });

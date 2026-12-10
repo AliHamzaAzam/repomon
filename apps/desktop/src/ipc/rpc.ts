@@ -59,6 +59,15 @@ export interface RpcFailure {
   data: unknown | null;
 }
 
+/** The host has no daemon connection yet. The request was never sent. */
+export const RPC_NOT_CONNECTED = -32098;
+/** The daemon took the request and did not answer in time. It still holds the request and runs
+ *  it when it gets there, so sending it again would run it twice. */
+export const RPC_TIMED_OUT = -32097;
+/** Delivered in place of daemon events this webview was too slow to receive. Anything may have
+ *  changed in the gap: stores refetch. */
+export const CLIENT_LAGGED_EVENT = "event.client.lagged";
+
 export class DaemonRpcError extends Error implements RpcFailure {
   readonly code: number;
   readonly data: unknown | null;
@@ -143,6 +152,10 @@ export interface ConfigView {
   default_agent?: string | null;
   auto_continue: boolean;
   auto_continue_message: string;
+  /// Absent on a daemon that predates the switch, which always named sessions.
+  session_naming?: boolean;
+  /// Absent on a daemon that predates held merges, which merged at once.
+  merge_needs_approval?: boolean;
   spawn_prompt: boolean;
   notify_enabled: boolean;
   notify_needs_you: boolean;
@@ -238,6 +251,23 @@ export interface LaneDiff {
   untracked: number;
   patch?: string;
   patch_truncated?: boolean;
+}
+
+/// An action a controller (repomind) asked for that the daemon holds until a person approves
+/// or rejects it. Mirrors the daemon's `PendingApproval` (docs/protocol.md, held actions).
+export interface PendingApproval {
+  id: string;
+  action: string;
+  params: unknown;
+  summary: string;
+  lane_id: number | null;
+  requested_by: string;
+  created_at: string;
+  expires_at: string;
+  status: "pending" | "running" | "approved" | "failed" | "rejected" | "expired";
+  resolved_at?: string | null;
+  result?: unknown;
+  error?: string | null;
 }
 
 interface RpcMap {
@@ -373,6 +403,11 @@ interface RpcMap {
   "message.list": { params: { lane_id?: number; unread_only?: boolean; limit?: number; before?: string }; result: MessagePage };
   "message.force_send": { params: { id: string }; result: FleetMessage };
   "message.delete": { params: { id: string }; result: null };
+  // Held actions: only a plain local client (this app) may approve or reject.
+  "pending_approval.list": { params: { include_resolved?: boolean }; result: { approvals: PendingApproval[] } };
+  "pending_approval.get": { params: { id: string }; result: { approval: PendingApproval } };
+  "pending_approval.approve": { params: { id: string }; result: { approval: PendingApproval } };
+  "pending_approval.reject": { params: { id: string; reason?: string }; result: { approval: PendingApproval } };
   "agent.detect": { params: undefined; result: AgentChoice[] };
   "agent.add": { params: { name: string; command: string }; result: null };
   "agent.remove": { params: { name: string }; result: null };
@@ -394,7 +429,7 @@ interface RpcMap {
   "agent.input_history": { params: { lane_id: number; window?: string; limit?: number }; result: InputHistory };
   "lane.set_view": { params: { lane_id: number; view_mode: "terminal" | "conversation" | null }; result: null };
   "agent.prompt": { params: { lane_id: number; window?: string }; result: { dialog: PendingDialog | null } };
-  "agent.answer": { params: { lane_id: number; window?: string; choice: number; expect_summary?: string }; result: { answered: string; sent: string[] } };
+  "agent.answer": { params: { lane_id: number; window?: string; choice: number; expect_summary?: string; expect_fingerprint?: string }; result: { answered: string; sent: string[] } };
   "agent.pin": { params: { lane_id: number; pinned: boolean }; result: null };
   "agent.auto_continue": { params: { lane_id: number; enabled: boolean }; result: null };
   "agent.send_input": { params: { lane_id: number; window?: string; text: string; enter?: boolean }; result: null };
@@ -435,7 +470,9 @@ interface RpcMap {
   };
   "remote.pair": {
     params: { name: string };
-    result: { name: string; token: string; url: string };
+    /** `token` is shown only in this response (the daemon stores its hash); `rotated` is true when
+     * the name was already paired and this token replaced its previous one. */
+    result: { name: string; token: string; url: string; rotated: boolean };
   };
   "remote.devices": { params: undefined; result: RemoteDeviceSummary[] };
   "remote.revoke": { params: { name: string }; result: { revoked: boolean } };
@@ -567,16 +604,70 @@ export async function daemonCall<M extends RpcMethod>(
   }
 }
 
+type DaemonListener = { onEvent: (event: DaemonEvent) => void; active: boolean };
+
+// One native subscription for the whole webview. Every `daemon_subscribe` call makes the host
+// serialize each daemon event once more, so a subscription per store start or per pane shown
+// multiplied the work on the busiest path in the app. The host now forwards each event once and
+// this dispatcher hands it to whoever is listening.
+const daemonListeners = new Set<DaemonListener>();
+let nativeSubscription: Promise<void> | null = null;
+
+function dispatchDaemonEvent(event: DaemonEvent) {
+  // Snapshot: a listener may unsubscribe itself or others while handling the event.
+  for (const listener of [...daemonListeners]) {
+    if (!listener.active) continue;
+    try {
+      listener.onEvent(event);
+    } catch (error) {
+      // Each listener used to own its channel, so one that threw could not starve the rest.
+      // Keep that, and still let the error surface as uncaught.
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  }
+}
+
+function ensureNativeSubscription(): Promise<void> {
+  if (!nativeSubscription) {
+    const channel = new Channel<DaemonEvent>();
+    channel.onmessage = dispatchDaemonEvent;
+    const attempt = invoke<void>("daemon_subscribe", { onEvent: channel });
+    nativeSubscription = attempt;
+    // A refused subscription (the daemon connection is still starting) is not remembered: the
+    // next caller tries again, exactly as each caller used to on its own.
+    attempt.catch(() => {
+      if (nativeSubscription === attempt) nativeSubscription = null;
+    });
+  }
+  return nativeSubscription;
+}
+
+/** Listen to daemon events. Resolves once the host is forwarding them, with a function that stops
+ *  this listener. Rejects when the host cannot subscribe yet. */
 export async function subscribeDaemon(
   onEvent: (event: DaemonEvent) => void,
 ): Promise<() => void> {
-  const channel = new Channel<DaemonEvent>();
-  let active = true;
-  channel.onmessage = (event) => {
-    if (active) onEvent(event);
+  const listener: DaemonListener = { onEvent, active: true };
+  // Registered before the host answers so no event between its answer and this function
+  // resuming is missed.
+  daemonListeners.add(listener);
+  const stop = () => {
+    listener.active = false;
+    daemonListeners.delete(listener);
   };
-  await invoke("daemon_subscribe", { onEvent: channel });
-  return () => {
-    active = false;
-  };
+  try {
+    await ensureNativeSubscription();
+  } catch (error) {
+    stop();
+    throw error;
+  }
+  return stop;
+}
+
+/** Test seam: forget the native subscription so a test starts from a fresh webview. */
+export function resetDaemonSubscriptionForTests() {
+  daemonListeners.clear();
+  nativeSubscription = null;
 }

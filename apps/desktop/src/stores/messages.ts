@@ -2,6 +2,7 @@ import { createMemo, createSignal } from "solid-js";
 
 import type { FleetMessage, MessagePage } from "../bindings";
 import { daemonCall, subscribeDaemon, type DaemonEvent } from "../ipc/rpc";
+import { keepDaemonSubscribed, type DaemonSubscriptionHandle } from "./daemonSubscribe";
 
 interface StoredMessageEvent {
   id?: unknown;
@@ -45,7 +46,7 @@ export function createMessageStore(
   const remove = options.deleteMessage ?? ((id) => daemonCall("message.delete", { id }));
   const subscribe = options.subscribe ?? subscribeDaemon;
   let active = false;
-  let unsubscribe: (() => void) | undefined;
+  let subscription: DaemonSubscriptionHandle | undefined;
 
   const unread = createMemo(() => items().filter((message) => message.read_state === "unread").length);
   const unreadByLane = createMemo(() => {
@@ -77,6 +78,10 @@ export function createMessageStore(
   }
 
   function onEvent(event: DaemonEvent) {
+    if (event.method === "event.client.lagged") {
+      void refresh().catch(() => undefined);
+      return;
+    }
     if (event.method !== "event.message.stored") return;
     const value = event.params as StoredMessageEvent;
     if (typeof value.id !== "string") return;
@@ -92,17 +97,17 @@ export function createMessageStore(
     if (active) return;
     active = true;
     await refresh().catch(() => undefined);
-    try {
-      unsubscribe = await subscribe(onEvent);
-    } catch {
-      // Browser-only tests and startup reconnects may not have a Tauri channel yet.
-    }
+    if (!active) return;
+    subscription = keepDaemonSubscribed(subscribe, onEvent, {
+      onRecovered: () => void refresh().catch(() => undefined),
+    });
+    await subscription.ready;
   }
 
   function stop() {
     active = false;
-    unsubscribe?.();
-    unsubscribe = undefined;
+    subscription?.stop();
+    subscription = undefined;
   }
 
   async function markRead(id: string) {

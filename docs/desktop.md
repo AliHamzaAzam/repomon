@@ -8,8 +8,8 @@ fleet at once.
 
 | Topic | Sections |
 |---|---|
-| Setup | [Install](#install), [icons](#the-app-icon) |
-| Controls | [Keyboard](#keyboard-control), [settings](#settings), [boot diagnostics](#when-the-daemon-will-not-start) |
+| Setup | [Install](#install), [building from source](#building-from-source), [icons](#the-app-icon) |
+| Controls | [Keyboard](#keyboard-control), [settings](#settings), [boot diagnostics](#when-the-daemon-will-not-start), [busy machines](#when-the-machine-is-busy) |
 | Projects | [Hidden projects](#hiding-projects), [notes](#repo-notes), [`repo.json`](#what-a-repository-says-about-itself) |
 | Orchestration | [Journal](#the-orchestration-journal), [playbooks](#playbooks), [duties](#standing-orchestrations), [approvals](#approval-policy), [Repomind](#repomind) |
 | Workspaces | [Git](#git-explorer), [editor](#in-app-editor), [extensions](#extensions) |
@@ -58,6 +58,46 @@ rather than at the start. Settings > General > Replay Onboarding reopens it from
 
 On Windows, one custom title bar contains the app toolbar and native-style minimize, maximize, and close controls. There
 is no second system title bar above it.
+
+## Building from source
+
+From `apps/desktop`, after `bun install --frozen-lockfile`:
+
+```sh
+bun run tauri:build
+```
+
+`bun run tauri:build` is the command that produces a complete app. It builds the daemon and CLI, prepares the
+sidecars in `src-tauri/binaries`, and bundles them through the release config. Plain `bun tauri build` produces an app
+with no `repomond`, `repomon` or `tmux` inside it: the base `tauri.conf.json` declares no bundled binaries, only the
+release config (and the preview config CI uses) list them under `bundle.externalBin`, and nothing runs the sidecar step.
+
+Without `TAURI_SIGNING_PRIVATE_KEY` set, `tauri:build` builds with updater artifacts turned off (it passes
+`--config '{"bundle":{"createUpdaterArtifacts":false}}'` last). The checked-in config carries the preview channel's
+updater public key, and Tauri otherwise writes the app and DMG and then exits 1 with "A public key has been found, but
+no private key". A local build has no use for signed update bundles. With the key set, nothing changes: release CI
+sets it and builds through `tauri-action` with its own `--config`, not through this script.
+
+### Running a second, isolated daemon
+
+`REPOMON_DATA_DIR` gives a daemon its own database, but on its own it does not isolate a second daemon from your real
+one. The runtime directory, which holds the default socket and the tmux sockets, comes from `XDG_RUNTIME_DIR`; when
+that is unset it falls back to `~/Library/Application Support/repomon/run` on macOS and `~/.local/share/repomon/run`
+on Linux, the same place your real daemon uses. Config, including `tmux_session`, comes from `XDG_CONFIG_HOME`. An
+isolated daemon needs all of these:
+
+```sh
+iso=/tmp/repomon-iso          # keep it short: macOS limits a socket path to 104 bytes
+mkdir -p "$iso/run" "$iso/config/repomon" "$iso/data" && chmod 700 "$iso/run"
+printf 'tmux_session = "iso"\n' > "$iso/config/repomon/config.toml"   # not your real session's name
+export XDG_RUNTIME_DIR="$iso/run" XDG_CONFIG_HOME="$iso/config" REPOMON_DATA_DIR="$iso/data"
+export REPOMON_SOCKET="$iso/run/repomon.sock"   # the desktop app connects here
+repomond --socket "$REPOMON_SOCKET" &
+repomon --socket "$REPOMON_SOCKET"              # every CLI call needs --socket too
+```
+
+Run `bun run tauri dev` from the same shell to point the app at it. `scripts/stress/` sets up its isolated daemon
+the same way.
 
 ## The app icon
 
@@ -320,8 +360,20 @@ filter.
 ## Settings
 
 **Settings > General** holds the default agent, the worktree path template, the auto-continue message, and the behavior
-toggles (auto-continue rate-limited agents, prompt on spawn, probe account usage, expand multi-agent lanes, embedded
-terminal renderer). The updater lives at the bottom.
+toggles (auto-continue rate-limited agents, prompt on spawn, name sessions with a local model, probe account usage,
+expand multi-agent lanes, embedded terminal renderer). The updater lives at the bottom.
+
+**Ask before the orchestrator merges** (`merge_needs_approval` under `[repomind]` in `config.toml`, on by default)
+holds each merge repomind requests until you approve it on Home. Off lets an attended repomind merge on its own at the
+autonomous level. Deletes and approval rule changes are held either way, and a scheduled run never merges.
+
+**Name sessions with a local model** (`session_naming` in `config.toml`, on by default) gives each new agent session a
+short title derived from its first prompt. The daemon runs a small language model for this on the CPU; nothing is sent
+to a service. The model (Qwen2.5 0.5B, about 400 MB) is downloaded from Hugging Face the first time a session needs a
+name. Each naming is a few seconds of work, kept out of the way: one at a time, on two low-priority threads, and
+postponed while the machine's load is above its core count. A session whose naming fails is retried after 2 minutes, 15
+minutes and an hour, then left with its default title; if the model cannot be downloaded, naming pauses for 15 minutes
+rather than retrying per session. Turn the switch off to skip the download and the inference entirely.
 
 **System** shows live checks for `tmux` (system install or the bundled sidecar), `git`, and every configured agent CLI,
 each with a one-click-copy install command when it is missing. This is the same check the first-run wizard runs and the
@@ -385,8 +437,8 @@ Most settings are stored by the daemon and shared with the TUI; the modal saves 
 price refresh, and model-rate edits apply immediately. The sidebar cost switch is a local desktop preference and also
 applies immediately.
 
-If the daemon connection drops for more than a few seconds, a banner appears rather than letting the UI sit silently
-stale; it clears as soon as the connection is restored.
+If the daemon stops answering, one row under the title bar says so and the fleet stays on screen, marked with the time
+it was last confirmed. See [When the machine is busy](#when-the-machine-is-busy).
 
 ## When the daemon will not start
 
@@ -409,6 +461,35 @@ resolves to "end the stale `repomond.exe` in Task Manager".
 The retrying rail offers **Show log**, which opens `repomond.out.log` in the system's text viewer, and **Copy
 diagnostics**, which puts the app version, the OS, the endpoint, the last error, the resolved daemon path, the log path,
 and the log tail on the clipboard in one block.
+
+## When the machine is busy
+
+Agents saturate a machine: a few of them compiling at once leave little CPU for anything else. Repomon used to read a
+late answer as a missing agent, so on a busy machine lanes and agents dropped out of the sidebar, terminals detached and
+the app reported a lost connection, all while the agents themselves were fine. Late is now treated as late.
+
+- **The fleet stays on screen.** A lane, agent or shell that a fleet snapshot leaves out is kept and marked as not
+  confirmed until it has been missing from three snapshots in a row and for 15 seconds. Past 30 seconds it is dropped
+  whatever the count. Its pane, scrollback and unsent draft stay with it. Removals you asked for, and ones the daemon
+  announces, still apply at once.
+- **One row reports the daemon.** Under the title bar: "The daemon is slow to answer", "Reconnecting to the daemon" or
+  "The daemon is stopped", with the time of the snapshot on screen. It is a row of the layout and covers nothing. One
+  slow answer does not raise it, and it says "Reconnected" briefly when it clears.
+- **Terminals repair themselves.** A terminal stream that falls behind or drops says "Screen out of date, refreshing"
+  in its header and resynchronises. Nothing needs restarting.
+- **The daemon outlives a slow helper.** Every `tmux` and `git` call it makes has a deadline. A call that misses it is
+  reported as slow, and the last known lanes and agents are served in the meantime. A missing answer is never read
+  as "the agent is gone".
+- **The supervisors are scheduled ahead of the work they supervise.** On macOS the login service no longer runs in
+  launchd's throttled background band. On Windows the daemon and each agent host run one priority class above normal,
+  and the logon task loses Task Scheduler's below-normal default. The agents and their builds stay at normal priority.
+
+A service installed by an earlier version keeps its old settings until it is reinstalled once: run
+`repomon daemon install`.
+
+`scripts/stress/` holds the harness these changes were measured with. It starts an isolated daemon with stand-in
+agents, makes `tmux` and `git` slow, hung and failing the way a starved machine does, and counts how often an agent or
+lane goes missing from the fleet and how long the daemon takes to answer.
 
 ## Hiding projects
 
@@ -759,9 +840,9 @@ about the ledger itself requires network access.
 - Agent terminal panes can occasionally show visual corruption (garbled or stale rows). The v0.7.0
   rendering fixes eliminated the main causes, but rare cases remain. Workaround: resize the pane or
   window slightly, which forces a clean refit and redraw.
-- Agent terminal screens can occasionally freeze and stop updating even though the agent is still running
-  underneath. Workaround: quit and reopen the app; the tmux-backed session is durable, so nothing is lost
-  and the pane comes back live.
+- A terminal whose stream stalls now repairs itself (see [When the machine is busy](#when-the-machine-is-busy)).
+  If a pane ever stays frozen with no "Screen out of date" note in its header, quitting and reopening the app
+  still brings it back live; the session underneath is durable, so nothing is lost. Please report it.
 - On Windows and Linux, `mod` is Ctrl, which is also the terminal's own control modifier. A bound Ctrl
   chord pressed while a terminal is focused currently fires the GUI action **and** reaches the agent.
   macOS is unaffected, since Cmd is not a terminal control key.
@@ -817,8 +898,8 @@ permission instructions and its [responsible-code and signing explanation](https
 Desktop daemon discovery shares the CLI's socket resolution: `$XDG_RUNTIME_DIR/repomon.sock` when set,
 otherwise `~/Library/Application Support/repomon/run/repomon.sock` on macOS or
 `~/.local/share/repomon/run/repomon.sock` on Linux. `REPOMON_SOCKET` and the configured `socket_path` remain
-supported. For one release, a live legacy default listener is used with a deprecation warning if the new
-endpoint cannot be reached.
+supported. Nothing else is tried: the old `/tmp/repomon-$USER.sock` fallback was removed, since any local user
+can bind that name.
 
 If a cleaner removes a running daemon's socket, its ten-minute watchdog recreates the listener and sends
 `event.daemon.rebound`; established streams survive and desktop reconnection succeeds once the path is back.

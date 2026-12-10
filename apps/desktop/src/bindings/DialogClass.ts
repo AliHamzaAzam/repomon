@@ -3,4 +3,4 @@
 /**
  * Semantic category of a permission dialog.
  */
-export type DialogClass = "command_exec" | "file_write" | "network_access" | "credential_access" | "deletion" | "push_remote" | "install" | "device_access" | "unknown";
+export type DialogClass = "command_exec" | "repo_code_exec" | "file_write" | "network_access" | "credential_access" | "deletion" | "push_remote" | "install" | "device_access" | "unknown";

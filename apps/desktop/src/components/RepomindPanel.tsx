@@ -105,7 +105,7 @@ export default function RepomindPanel(props: RepomindPanelProps) {
               class="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10px] leading-none text-muted"
               title={`${controller().agents} controller${controller().agents === 1 ? "" : "s"} in the home lane`}
             >
-              <IconLayers size={9} class="text-muted/70" />
+              <IconLayers size={9} class="text-muted" />
               {controller().agents}
             </span>
           </Show>
@@ -164,11 +164,11 @@ export default function RepomindPanel(props: RepomindPanelProps) {
       </div>
 
       <div class="flex h-7 shrink-0 items-center gap-1.5 border-b border-line bg-surface/60 px-3.5">
-        <span class="shrink-0 font-mono text-[10px] text-muted/70">
+        <span class="shrink-0 font-mono text-[10px] text-muted">
           {controller().lane?.worktree.name ?? "no lane"}
         </span>
         <span
-          class="truncate-tail min-w-0 flex-1 font-mono text-[10px] text-muted/70"
+          class="truncate-tail min-w-0 flex-1 font-mono text-[10px] text-muted"
           title={home()?.home ?? undefined}
         >
           {home()?.home ?? "home not created yet"}

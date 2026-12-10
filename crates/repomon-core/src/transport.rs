@@ -57,10 +57,44 @@ enum ListenerInner {
         /// The per-user security descriptor every instance is created with (see
         /// [`pipe_instance`]): local IPC must not be reachable by other users.
         security: repomon_host::dacl::PipeSecurity,
-        /// Create the next server instance before handing off the connection so clients always have
-        /// a listener to connect to.
-        next: Option<tokio::net::windows::named_pipe::NamedPipeServer>,
+        /// The instances currently listening for clients, topped up to [`PARKED_INSTANCES`] by
+        /// every accept. They stay owned by the listener across each await: see
+        /// [`IpcListener::accept`].
+        parked: Vec<tokio::net::windows::named_pipe::NamedPipeServer>,
     },
+}
+
+/// How many pipe instances the daemon keeps listening. With one, every client that arrived
+/// between a connection being accepted and the accept loop coming back around saw
+/// `ERROR_PIPE_BUSY`; on a saturated machine that gap is long, and the desktop, the CLI and each
+/// agent's bridge all connect.
+#[cfg(windows)]
+const PARKED_INSTANCES: usize = 4;
+
+/// How long a client keeps retrying a pipe whose instances are all busy. Busy proves a daemon
+/// owns the name and has not come back to listen yet, so the right response is to wait. Callers
+/// sit under their own longer timeouts.
+#[cfg(windows)]
+const PIPE_BUSY_CEILING: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `ERROR_PIPE_BUSY`: the pipe exists and every instance is connected or not yet listening.
+pub const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
+
+/// Whether a failed connect shows that something is listening at the endpoint but could not
+/// take this client right now, as opposed to nothing being there.
+///
+/// A launcher must never answer this by starting another daemon: the endpoint is owned, the new
+/// process cannot bind it, and its startup only adds load to a machine that is already slow.
+pub fn endpoint_is_busy(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        error.raw_os_error() == Some(WINDOWS_ERROR_PIPE_BUSY)
+    }
+    #[cfg(not(windows))]
+    {
+        // A Unix stream socket whose accept queue is full: only a live listener has a queue.
+        error.kind() == io::ErrorKind::WouldBlock
+    }
 }
 
 /// Create a pipe with a protected current-user-only DACL; the first instance also claims the name
@@ -97,12 +131,36 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
     match endpoint {
         #[cfg(unix)]
         Endpoint::Unix(path) => {
-            if let Some(parent) = path.parent() {
-                use std::os::unix::fs::DirBuilderExt;
+            {
+                use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+                // A bare file name binds in the working directory, which is checked like any
+                // other.
+                let parent = match path.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => parent,
+                    _ => Path::new("."),
+                };
                 std::fs::DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(parent)?;
+                // The directory may have been there already, and then nothing above says who
+                // owns it. Follow a symlinked parent (`/tmp` on macOS): what matters is the
+                // directory the socket really lands in.
+                let metadata = std::fs::metadata(parent)?;
+                if let Err(reason) = socket_parent_is_safe(
+                    metadata.is_dir(),
+                    metadata.uid(),
+                    metadata.mode(),
+                    own_uid(),
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to bind the daemon socket in {}: {reason}",
+                            parent.display()
+                        ),
+                    ));
+                }
             }
             if let Ok(metadata) = std::fs::symlink_metadata(path) {
                 use std::os::unix::fs::FileTypeExt;
@@ -113,8 +171,13 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
                     ));
                 }
                 // Probe before unlinking: removing a live socket would orphan its daemon and allow
-                // two daemons to control the same backend.
-                if tokio::net::UnixStream::connect(path).await.is_ok() {
+                // two daemons to control the same backend. A full accept queue is a live daemon
+                // too, one that is merely slow to accept.
+                let live = match tokio::net::UnixStream::connect(path).await {
+                    Ok(_) => true,
+                    Err(error) => endpoint_is_busy(&error),
+                };
+                if live {
                     return Err(io::Error::new(
                         io::ErrorKind::AddrInUse,
                         format!(
@@ -125,8 +188,12 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
                 }
                 let _ = std::fs::remove_file(path);
             }
-            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let listener = tokio::net::UnixListener::bind(path)?;
+            // Bind creates the socket with whatever the umask leaves, and connecting needs write
+            // permission on it. Owner only, whatever directory the path is in. A client that
+            // slips in before this line is still turned away by the peer check in `accept`.
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
             let metadata = std::fs::symlink_metadata(path)?;
             Ok(IpcListener {
                 inner: ListenerInner::Unix(listener),
@@ -138,13 +205,81 @@ pub async fn listen(endpoint: &Endpoint) -> io::Result<IpcListener> {
             let security =
                 repomon_host::dacl::PipeSecurity::current_user_only().map_err(io::Error::other)?;
             let first = pipe_instance(name, &security, true)?;
+            let mut parked = vec![first];
+            top_up(name, &security, &mut parked);
             Ok(IpcListener {
                 inner: ListenerInner::Pipe {
                     name: name.clone(),
                     security,
-                    next: Some(first),
+                    parked,
                 },
             })
+        }
+    }
+}
+
+/// The user this process acts as, which is who owns the files and sockets it creates.
+#[cfg(unix)]
+fn own_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// Whether a directory is a safe place for the daemon socket, given what `stat` says about it.
+///
+/// Whoever can rename or unlink entries in the directory can swap the socket for their own, and
+/// clients would then talk to them. That is the directory's owner, and anyone with write access
+/// to it unless the sticky bit is set. So the owner must be this user or root, and a directory
+/// others can write to must be sticky, as the shared temporary directory is. A directory others
+/// can merely read is fine: the socket itself is owner only.
+#[cfg(unix)]
+fn socket_parent_is_safe(
+    is_dir: bool,
+    owner: u32,
+    mode: u32,
+    own: u32,
+) -> Result<(), &'static str> {
+    const STICKY: u32 = 0o1000;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    if !is_dir {
+        return Err("it is not a directory");
+    }
+    if owner != own && owner != 0 {
+        return Err("it belongs to another user");
+    }
+    if mode & GROUP_OR_OTHER_WRITE != 0 && mode & STICKY == 0 {
+        return Err("other users can replace files in it");
+    }
+    Ok(())
+}
+
+/// Whether the process on the other end of an accepted connection may talk to this daemon: the
+/// same user, or root, who needs no socket to do anything this daemon can do. The same rule
+/// `ssh-agent` applies to its own socket.
+#[cfg(unix)]
+fn peer_may_connect(peer: u32, own: u32) -> bool {
+    peer == own || peer == 0
+}
+
+/// Whether asking who is on the other end failed only because nobody is there any more. A
+/// client that connects just to see whether the daemon is listening, as the desktop app does
+/// while it waits for a start, is gone before the daemon looks. That is not a refusal.
+#[cfg(unix)]
+fn peer_already_left(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotConnected
+}
+
+/// Bring `parked` up to [`PARKED_INSTANCES`]. A creation failure is tolerated here: the caller
+/// decides what an empty set means.
+#[cfg(windows)]
+fn top_up(
+    name: &str,
+    security: &repomon_host::dacl::PipeSecurity,
+    parked: &mut Vec<tokio::net::windows::named_pipe::NamedPipeServer>,
+) {
+    while parked.len() < PARKED_INSTANCES {
+        match pipe_instance(name, security, false) {
+            Ok(instance) => parked.push(instance),
+            Err(_) => break,
         }
     }
 }
@@ -160,71 +295,100 @@ impl IpcListener {
     pub async fn accept(&mut self) -> io::Result<IpcStream> {
         match &mut self.inner {
             #[cfg(unix)]
-            ListenerInner::Unix(listener) => {
+            ListenerInner::Unix(listener) => loop {
                 let (stream, _addr) = listener.accept().await?;
-                Ok(IpcStream::Unix(stream))
-            }
+                // File permissions are the first gate and this is the second: the kernel's own
+                // record of who is on the other end. Nothing is awaited after the accept, so an
+                // abandoned call still cannot strand a connection.
+                match stream.peer_cred() {
+                    Ok(peer) if peer_may_connect(peer.uid(), own_uid()) => {
+                        return Ok(IpcStream::Unix(stream));
+                    }
+                    Ok(peer) => tracing::warn!(
+                        peer_uid = peer.uid(),
+                        "refused a daemon connection from another user"
+                    ),
+                    Err(error) if peer_already_left(&error) => tracing::debug!(
+                        %error,
+                        "a daemon connection closed before its peer was identified"
+                    ),
+                    Err(error) => tracing::warn!(
+                        %error,
+                        "refused a daemon connection whose peer could not be identified"
+                    ),
+                }
+            },
             #[cfg(windows)]
             ListenerInner::Pipe {
                 name,
                 security,
-                next,
+                parked,
             } => {
-                if next.is_none() {
-                    // The previous accept failed to pre-create an instance (e.g. a transient
-                    // resource error); retry here rather than being wedged forever.
-                    *next = Some(pipe_instance(name, security, false)?);
+                // A previous accept may have failed to create replacements (a transient resource
+                // error); retry here rather than listening on fewer instances forever.
+                top_up(name, security, parked);
+                if parked.is_empty() {
+                    // Surface the creation error instead of waiting on nothing.
+                    parked.push(pipe_instance(name, security, false)?);
                 }
-                // The instance stays owned by the listener across the await. A client's CreateFile
-                // can land on it before the server has accepted it, and `serve` polls this future
-                // inside a select, so holding the instance in a local would let a cancelled accept
-                // close a pipe the client is already holding: its first read then fails with
-                // ERROR_NO_DATA. `NamedPipeServer::connect` is itself cancel safe, so a later
-                // accept picks the same waiting client up.
-                let connected = match next.as_ref() {
-                    Some(parked) => parked.connect().await,
-                    None => return Err(io::Error::other("named pipe listener lost its instance")),
+                // Wait on every parked instance at once. The instances stay in `parked`, owned by
+                // the listener, for the whole await; only the borrowed `connect` futures live in
+                // this call. A client's CreateFile can land on an instance before the server has
+                // accepted it, and `serve` polls this future inside a select, so an instance held
+                // in a local would be closed by a cancelled accept while a client already holds
+                // it, and that client's first read would fail with ERROR_NO_DATA.
+                // `NamedPipeServer::connect` is itself cancel safe, so dropping these futures
+                // loses nothing: a later accept picks the same waiting client up.
+                let (index, connected) = {
+                    type Wait<'a> =
+                        Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>>;
+                    let mut waits: Vec<Wait<'_>> = parked
+                        .iter()
+                        .map(|instance| Box::pin(instance.connect()) as Wait<'_>)
+                        .collect();
+                    std::future::poll_fn(|cx| {
+                        for (index, wait) in waits.iter_mut().enumerate() {
+                            if let Poll::Ready(result) = wait.as_mut().poll(cx) {
+                                return Poll::Ready((index, result));
+                            }
+                        }
+                        Poll::Pending
+                    })
+                    .await
                 };
-                if let Err(error) = connected {
-                    // A broken instance must not be handed to the next accept.
-                    *next = None;
-                    return Err(error);
-                }
-                let replacement = pipe_instance(name, security, false).ok();
-                let Some(server) = std::mem::replace(next, replacement) else {
-                    return Err(io::Error::other("named pipe listener lost its instance"));
-                };
-                Ok(IpcStream::PipeServer(server))
+                // No await between the wait resolving and the hand-off, so this cannot be
+                // cancelled with the instance in limbo.
+                let server = parked.swap_remove(index);
+                // Listen again before returning, so the set is full while the caller is busy.
+                top_up(name, security, parked);
+                // A broken instance is dropped here, never handed to the next accept.
+                connected.map(|()| IpcStream::PipeServer(server))
             }
         }
     }
 }
 
-/// Connects to local IPC, briefly retrying Windows pipe-busy races while returning other errors to
-/// the caller.
+/// Connects to local IPC, retrying a busy Windows pipe for up to [`PIPE_BUSY_CEILING`] while
+/// returning other errors to the caller at once. A busy error that outlasts the ceiling is
+/// returned as is, so callers can tell it from an absent endpoint with [`endpoint_is_busy`].
 pub async fn connect(endpoint: &Endpoint) -> io::Result<IpcStream> {
     match endpoint {
+        // Only ever the endpoint that was asked for. An older client also tried a second,
+        // well-known path under the shared temporary directory when this one was absent; any
+        // local user can bind that name, and whoever does is then spoken to as the daemon.
         #[cfg(unix)]
-        Endpoint::Unix(path) => {
-            let legacy = (*path == crate::config::socket_path(&crate::Config::default()))
-                .then(crate::config::legacy_socket_path);
-            connect_unix(path, legacy.as_deref())
-                .await
-                .map(IpcStream::Unix)
-        }
+        Endpoint::Unix(path) => tokio::net::UnixStream::connect(path)
+            .await
+            .map(IpcStream::Unix),
         #[cfg(windows)]
         Endpoint::Pipe(name) => {
             use tokio::net::windows::named_pipe::ClientOptions;
-            const ERROR_PIPE_BUSY: i32 = 231;
             let mut delay = std::time::Duration::from_millis(10);
             let mut waited = std::time::Duration::ZERO;
-            const BUSY_CEILING: std::time::Duration = std::time::Duration::from_secs(2);
             loop {
                 match ClientOptions::new().open(name) {
                     Ok(client) => return Ok(IpcStream::PipeClient(client)),
-                    Err(e)
-                        if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && waited < BUSY_CEILING =>
-                    {
+                    Err(e) if endpoint_is_busy(&e) && waited < PIPE_BUSY_CEILING => {
                         tokio::time::sleep(delay).await;
                         waited += delay;
                         delay = (delay * 2).min(std::time::Duration::from_millis(100));
@@ -232,27 +396,6 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<IpcStream> {
                     Err(e) => return Err(e),
                 }
             }
-        }
-    }
-}
-
-#[cfg(unix)]
-async fn connect_unix(path: &Path, legacy: Option<&Path>) -> io::Result<tokio::net::UnixStream> {
-    match tokio::net::UnixStream::connect(path).await {
-        Ok(stream) => Ok(stream),
-        Err(error) => {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-            ) {
-                if let Some(legacy) = legacy {
-                    if let Ok(stream) = tokio::net::UnixStream::connect(legacy).await {
-                        tracing::warn!(path = %legacy.display(), "deprecated temporary daemon socket; restart repomond to migrate to the runtime directory");
-                        return Ok(stream);
-                    }
-                }
-            }
-            Err(error)
         }
     }
 }
@@ -416,6 +559,149 @@ mod tests {
         }
     }
 
+    /// Several clients arriving before the server gets back to its accept loop must all get
+    /// in. On Windows this is the parked-instance set; on unix the kernel queue already does it.
+    #[tokio::test]
+    async fn a_burst_of_clients_connects_before_any_is_accepted() {
+        let ep = test_endpoint("burst");
+        let mut listener = listen(&ep).await.unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..3 {
+            clients.push(connect(&ep).await.unwrap());
+        }
+        for (i, client) in clients.iter_mut().enumerate() {
+            write_frame(client, &[b'a' + i as u8]).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let mut server = listener.accept().await.unwrap();
+            seen.push(read_frame(&mut server).await.unwrap().expect("frame")[0]);
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, b"abc");
+    }
+
+    /// Connecting to a Unix socket needs write permission on it, so the mode is the first thing
+    /// keeping other users out when the socket sits in a directory they can reach.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_bound_socket_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A directory other users can enter, as `--socket /tmp/x.sock` would be.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("d.sock");
+        let _listener = listen(&Endpoint::Unix(path.clone())).await.unwrap();
+        let mode = std::fs::symlink_metadata(&path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "socket mode is {:o}", mode & 0o777);
+    }
+
+    /// A directory the daemon creates for its socket is private from the start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_socket_directory_created_by_listen_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run").join("d.sock");
+        let _listener = listen(&Endpoint::Unix(path.clone())).await.unwrap();
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// Anyone who can write to the directory can replace the socket, unless the directory is
+    /// sticky. Binding there would hand the daemon's clients to them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refuses_a_directory_where_others_can_replace_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = shared.join("d.sock");
+        match listen(&Endpoint::Unix(path.clone())).await {
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+            Ok(_) => panic!("bound a socket in a world-writable directory"),
+        }
+        assert!(!path.exists(), "nothing may be created before the refusal");
+
+        // The same directory with the sticky bit is how a shared temporary directory works:
+        // others can add their own files there and cannot touch this one.
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        listen(&Endpoint::Unix(path)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_directory_rule() {
+        let me = 1000;
+        // Private, or readable by others: both fine.
+        assert!(socket_parent_is_safe(true, me, 0o700, me).is_ok());
+        assert!(socket_parent_is_safe(true, me, 0o755, me).is_ok());
+        // Root-owned system directories, sticky ones included.
+        assert!(socket_parent_is_safe(true, 0, 0o755, me).is_ok());
+        assert!(socket_parent_is_safe(true, 0, 0o1777, me).is_ok());
+        // Another user's directory, however tight its mode.
+        assert!(socket_parent_is_safe(true, 1001, 0o700, me).is_err());
+        assert!(socket_parent_is_safe(true, 1001, 0o1777, me).is_err());
+        // Writable by group or by everyone, without the sticky bit.
+        assert!(socket_parent_is_safe(true, me, 0o775, me).is_err());
+        assert!(socket_parent_is_safe(true, me, 0o777, me).is_err());
+        assert!(socket_parent_is_safe(true, 0, 0o777, me).is_err());
+        // Not a directory at all.
+        assert!(socket_parent_is_safe(false, me, 0o700, me).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_this_user_and_root_may_connect() {
+        assert!(peer_may_connect(1000, 1000));
+        assert!(peer_may_connect(0, 1000));
+        assert!(!peer_may_connect(1001, 1000));
+        assert!(!peer_may_connect(65534, 1000));
+        assert!(peer_may_connect(0, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_that_left_before_it_was_identified_is_not_a_refusal() {
+        // ENOTCONN, which macOS reports as "Socket is not connected (os error 57)".
+        assert!(peer_already_left(&io::Error::from(
+            io::ErrorKind::NotConnected
+        )));
+        assert!(peer_already_left(&io::Error::from_raw_os_error(
+            libc::ENOTCONN
+        )));
+        assert!(!peer_already_left(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn only_a_busy_endpoint_reads_as_busy() {
+        assert!(!endpoint_is_busy(&io::Error::from(io::ErrorKind::NotFound)));
+        assert!(!endpoint_is_busy(&io::Error::from(
+            io::ErrorKind::ConnectionRefused
+        )));
+        assert!(!endpoint_is_busy(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        #[cfg(windows)]
+        assert!(endpoint_is_busy(&io::Error::from_raw_os_error(
+            WINDOWS_ERROR_PIPE_BUSY
+        )));
+        #[cfg(not(windows))]
+        assert!(endpoint_is_busy(&io::Error::from(
+            io::ErrorKind::WouldBlock
+        )));
+    }
+
     /// The in-memory pair used by unit tests behaves like a connected socket.
     #[tokio::test]
     async fn round_trips_over_a_duplex_pair() {
@@ -425,19 +711,60 @@ mod tests {
         assert_eq!(got, b"hello");
     }
 
+    /// A missing daemon is an error. Nothing listening at any other path, however plausible its
+    /// name, may answer in the daemon's place.
     #[cfg(unix)]
     #[tokio::test]
-    async fn migration_prefers_new_listener_and_only_falls_back_when_enabled() {
+    async fn an_absent_endpoint_is_never_answered_by_another_socket() {
         let dir = tempfile::tempdir().unwrap();
-        let new = dir.path().join("new.sock");
-        let old = dir.path().join("old.sock");
-        let legacy = tokio::net::UnixListener::bind(&old).unwrap();
-        assert!(connect_unix(&new, None).await.is_err());
-        let _old_client = connect_unix(&new, Some(&old)).await.unwrap();
-        legacy.accept().await.unwrap();
-        let current = tokio::net::UnixListener::bind(&new).unwrap();
-        let _new_client = connect_unix(&new, Some(&old)).await.unwrap();
-        current.accept().await.unwrap();
+        let wanted = dir.path().join("repomon.sock");
+        // A stranger's listener beside the real endpoint, where a fallback would look.
+        let _stranger = tokio::net::UnixListener::bind(dir.path().join("other.sock")).unwrap();
+
+        let error = match connect(&Endpoint::Unix(wanted)).await {
+            Err(error) => error,
+            Ok(_) => panic!("an absent endpoint must not connect"),
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    /// The default endpoint gets no special treatment: with no daemon bound there, the connect
+    /// fails even when a socket is listening at the temporary-directory path an older client
+    /// fell back to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_default_endpoint_has_no_temporary_directory_fallback() {
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let default = crate::config::socket_path(&crate::Config::default());
+        if tokio::net::UnixStream::connect(&default).await.is_ok() {
+            return; // a real daemon is running on this machine; nothing to prove here
+        }
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "user".into());
+        let old = if cfg!(target_os = "macos") {
+            std::path::PathBuf::from(format!("/tmp/repomon-{user}.sock"))
+        } else {
+            std::env::temp_dir().join(format!("repomon-{user}.sock"))
+        };
+        if std::fs::symlink_metadata(&old).is_ok() {
+            return; // never disturb a file that is already there
+        }
+        let Ok(_impostor) = tokio::net::UnixListener::bind(&old) else {
+            return; // the shared directory is not writable here
+        };
+        let _remove = Remove(old);
+        assert!(
+            connect(&Endpoint::Unix(default)).await.is_err(),
+            "connected to a socket nobody asked for"
+        );
     }
 
     /// Pipe-name mapping is pure string logic, verified on every OS.

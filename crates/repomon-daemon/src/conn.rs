@@ -51,6 +51,9 @@ pub struct ConnSession {
     /// Whether this connection currently has the repomind live pane visible. Keeping this per
     /// connection prevents one client from stopping the stream while another still needs it.
     pub orchestrator_watched: Mutex<bool>,
+    /// What this connection has shown itself to be (see [`crate::roles`]). Starts as
+    /// [`crate::roles::ConnRole::Local`] and only ever becomes more restricted.
+    pub role: std::sync::Mutex<crate::roles::ConnRole>,
 }
 
 impl ConnSession {
@@ -68,7 +71,13 @@ impl ConnSession {
             output_filter: std::sync::Mutex::new((HashSet::new(), HashSet::new())),
             last_interaction: Mutex::new(None),
             orchestrator_watched: Mutex::new(false),
+            role: std::sync::Mutex::new(crate::roles::ConnRole::Local),
         }
+    }
+
+    /// The role this connection holds now.
+    pub fn role(&self) -> crate::roles::ConnRole {
+        self.role.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// True if this connection is the local TUI.

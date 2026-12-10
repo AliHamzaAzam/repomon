@@ -26,6 +26,9 @@ const MAX_BYTES: u64 = 256 * 1024;
 
 static EVENTS: AtomicUsize = AtomicUsize::new(0);
 
+/// Set by [`install`]. Until then nothing is written.
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Where the operator reads the result.
 pub fn path() -> std::path::PathBuf {
     repomon_core::config::data_dir().join("chat-open-trace.log")
@@ -76,6 +79,11 @@ fn write(fields: std::fmt::Arguments<'_>) {
 
 /// The append itself, shared by the chat-open and stall budgets.
 fn write_line(fields: std::fmt::Arguments<'_>) {
+    // Only a daemon that was started as one keeps a trace. A daemon served in-process by a test
+    // never calls `install`, so its chat opens leave the operator's real file alone.
+    if !INSTALLED.load(Ordering::Relaxed) {
+        return;
+    }
     append_line(&path(), fields);
 }
 
@@ -83,17 +91,13 @@ fn write_line(fields: std::fmt::Arguments<'_>) {
 /// write per format fragment, so writers that wake on the same alarm interleaved mid-line.
 fn append_line(path: &std::path::Path, fields: std::fmt::Arguments<'_>) {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = repomon_core::private_fs::create_dir_all(parent);
     }
     if std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_BYTES) {
         let _ = std::fs::remove_file(path);
     }
     use std::io::Write;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    if let Ok(mut file) = repomon_core::private_fs::open_append(path) {
         let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let _ = file.write_all(format!("{at} {fields}\n").as_bytes());
     }
@@ -186,6 +190,7 @@ fn short(name: &'static str) -> &'static str {
 
 /// Install the store reporter. Called once at daemon start.
 pub fn install() {
+    INSTALLED.store(true, Ordering::Relaxed);
     repomon_core::store::set_slow_call_hook(store_wait);
 }
 

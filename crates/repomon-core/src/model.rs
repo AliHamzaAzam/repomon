@@ -57,6 +57,21 @@ pub struct ResolvedAgentAddress {
     pub agent_kind: Option<String>,
 }
 
+/// A controller credential resolved from its plaintext token. Daemon-internal: it never goes on
+/// the wire, so it carries no TypeScript binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControllerCredential {
+    /// The stored hash of the token: a stable key for per-controller state (the action cap)
+    /// that is not itself the secret.
+    pub key: String,
+    pub lane_id: Option<LaneId>,
+    pub window: Option<String>,
+    /// The controller's action cap; `None` takes the daemon's default.
+    pub max_actions: Option<u64>,
+    /// A headless standing run, with no human watching.
+    pub unattended: bool,
+}
+
 /// The durable delivery state of a fleet message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
@@ -170,17 +185,25 @@ pub struct Repo {
     pub description: Option<String>,
 }
 
-/// Stores a named revocable device token locally, excluding plaintext tokens from device listings
-/// and remote responses while the bridge allowlist enforces authority.
+/// A named, individually revocable paired device. The store keeps only a SHA-256 of its bridge
+/// token, so the token itself is never part of this record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 #[cfg_attr(feature = "ts", ts(export))]
 pub struct RemoteDevice {
     pub name: String,
-    pub token: String,
     pub role: String,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: Option<DateTime<Utc>>,
+}
+
+/// The result of pairing a device: the only moment its plaintext token exists outside the device.
+/// `rotated` is true when the name was already paired and this token replaced its previous one.
+#[derive(Debug, Clone)]
+pub struct RemotePairing {
+    pub device: RemoteDevice,
+    pub token: String,
+    pub rotated: bool,
 }
 
 /// A single worktree of a repo (the main checkout is also a worktree).
@@ -250,6 +273,10 @@ pub struct WorktreeState {
     /// and omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merged: bool,
+    /// Set when this state is the last one read rather than a current one: the worktree's drive
+    /// has not answered, or its repo's `git worktree list` failed. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_known: bool,
 }
 
 /// A single commit, summarized for timelines and the Today view.

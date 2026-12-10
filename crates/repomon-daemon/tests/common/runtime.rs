@@ -6,6 +6,39 @@ use std::sync::Arc;
 
 pub struct TestCtx;
 
+/// Give this test process a home directory of its own, once, before its first daemon is built.
+///
+/// A daemon reads the user's agent state from under the home directory: Claude and Codex
+/// transcripts, plugin and skill settings, the usage ledger. With the developer's real home that
+/// made a test's speed depend on how much history they have, and let tests write into their real
+/// data directory. Ambient overrides that would point back outside are dropped; a test that sets
+/// one itself afterwards still wins.
+#[cfg(unix)]
+fn isolate_home() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("home-{}", std::process::id()));
+        // A process id comes round again; never inherit an earlier run's files.
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).expect("create the test home");
+        // Set before any daemon thread of this process exists to read it.
+        unsafe {
+            std::env::set_var("HOME", &home);
+            for ambient in [
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_STATE_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "CODEX_HOME",
+            ] {
+                std::env::remove_var(ambient);
+            }
+        }
+    });
+}
+
 #[allow(dead_code)]
 impl TestCtx {
     pub fn create(store: Store, config: Config, db: Option<PathBuf>) -> Arc<Ctx> {
@@ -37,6 +70,7 @@ impl TestCtx {
     ) -> Arc<Ctx> {
         #[cfg(unix)]
         {
+            isolate_home();
             let backend = Arc::new(repomon_core::TmuxRuntime::isolated(
                 config.tmux_session.clone(),
             ));

@@ -14,7 +14,7 @@ import ImageViewer from "./ImageViewer";
 import BinaryViewer from "./BinaryViewer";
 import PdfViewer from "./PdfViewer";
 import ConfirmDialog from "./ConfirmDialog";
-import type { TranslatedError } from "../ipc/errors";
+import { folderAccessHint, type TranslatedError } from "../ipc/errors";
 import type { FleetStore } from "../stores/fleet";
 import {
   createEditorStore,
@@ -98,6 +98,7 @@ function TreeLevel(props: {
   activePath: () => string | null;
   onToggleDir: (path: string) => void;
   onOpenFile: (path: string) => void;
+  onRetry: (path: string) => void;
 }) {
   const state = createMemo(() => props.dirCache().get(props.dirPath));
 
@@ -109,9 +110,31 @@ function TreeLevel(props: {
             <TreeSkeleton depth={props.depth} />
           </Match>
           <Match when={s().status === "error"}>
-            <p class="px-1.5 py-1 text-[10px] text-fault" style={{ "padding-left": `${props.depth * 12 + 8}px` }}>
-              {(s() as { status: "error"; error: TranslatedError }).error.friendly}
-            </p>
+            {(() => {
+              const err = () => (s() as { status: "error"; error: TranslatedError }).error;
+              const hint = () => folderAccessHint(err());
+              return (
+                <div
+                  role="alert"
+                  class="flex items-start gap-1.5 px-1.5 py-1 text-[10px] text-fault"
+                  style={{ "padding-left": `${props.depth * 12 + 8}px` }}
+                >
+                  <div class="min-w-0 flex-1 space-y-0.5 break-words">
+                    <p>{err().friendly}</p>
+                    <Show when={hint()}>
+                      {(msg) => <p class="leading-snug text-muted">{msg()}</p>}
+                    </Show>
+                  </div>
+                  <button
+                    type="button"
+                    class="focus-ring shrink-0 rounded px-1 text-muted hover:bg-raised hover:text-foreground"
+                    onClick={() => props.onRetry(props.dirPath)}
+                  >
+                    Retry
+                  </button>
+                </div>
+              );
+            })()}
           </Match>
           <Match when={s().status === "loaded"}>
             {(() => {
@@ -143,6 +166,7 @@ function TreeLevel(props: {
                             activePath={props.activePath}
                             onToggleDir={props.onToggleDir}
                             onOpenFile={props.onOpenFile}
+                            onRetry={props.onRetry}
                           />
                         </Show>
                       </>
@@ -400,6 +424,7 @@ export default function FileEditorPanel(props: FileEditorPanelProps) {
                   expanded={expandedDirs}
                   activePath={activePath}
                   onToggleDir={(path) => editor()?.toggleDir(path)}
+                  onRetry={(path) => editor()?.retryDir(path)}
                   onOpenFile={(path) => {
                     setPanelTreeExpanded(false);
                     void editor()?.openFile(path);
@@ -502,16 +527,33 @@ export default function FileEditorPanel(props: FileEditorPanelProps) {
                     <Show
                       when={!file().loadError}
                       fallback={
-                        <div class="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center">
+                        <div
+                          class="flex flex-1 flex-col items-center justify-center gap-2 p-4 text-center"
+                          role="alert"
+                        >
                           <p class="text-xs font-medium text-foreground">Can't open this file</p>
-                          <p class="max-w-[220px] text-xs text-muted">{file().loadError?.friendly}</p>
-                          <button
-                            type="button"
-                            class="focus-ring rounded-lg border border-line px-2.5 py-1 text-xs font-medium text-foreground hover:bg-raised"
-                            onClick={() => requestClose(file().path)}
-                          >
-                            Close tab
-                          </button>
+                          <p class="max-w-[260px] text-xs text-muted">{file().loadError?.friendly}</p>
+                          <Show when={folderAccessHint(file().loadError)}>
+                            {(hint) => (
+                              <p class="max-w-[260px] text-[11px] leading-snug text-muted/90">{hint()}</p>
+                            )}
+                          </Show>
+                          <div class="mt-1 flex items-center gap-2">
+                            <button
+                              type="button"
+                              class="focus-ring rounded-lg border border-signal/40 bg-signal/10 px-2.5 py-1 text-xs font-medium text-signal transition-colors hover:bg-signal/20"
+                              onClick={() => void editor()?.reloadFile(file().path)}
+                            >
+                              Retry
+                            </button>
+                            <button
+                              type="button"
+                              class="focus-ring rounded-lg border border-line px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:bg-raised"
+                              onClick={() => requestClose(file().path)}
+                            >
+                              Close tab
+                            </button>
+                          </div>
                         </div>
                       }
                     >

@@ -1,0 +1,9 @@
+╭──────────────────────────────────────────────────────────────╮
+│ Edit file                                                    │
+│                                                              │
+│   src/lib.rs                                                 │
+│                                                              │
+│ Do you want to make this edit to lib.rs?                     │
+│ ❯ 1. Yes, allow all edits during this session                │
+│   2. No, and tell Claude what to do                          │
+╰──────────────────────────────────────────────────────────────╯

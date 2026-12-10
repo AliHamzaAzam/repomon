@@ -1,11 +1,13 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@solidjs/testing-library";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@solidjs/testing-library";
 import { createSignal } from "solid-js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DaemonEvent } from "../ipc/rpc";
-import type { TranscriptItem } from "../bindings";
+import type { AgentSession, Lane, TranscriptItem } from "../bindings";
+import { provideAttentionQueue, resetAttentionQueueForTests } from "../stores/home";
 import { daemonCall, subscribeDaemon } from "../ipc/rpc";
 import { markChatLatency } from "../ipc/chatLatency";
 import { resetTranscriptCacheForTests } from "../stores/transcriptCache";
+import { resetComposerDraftsForTests } from "../stores/composerDrafts";
 import ConversationPane, { activityLabel, dialogSummary, groupTurnWork } from "./ConversationPane";
 vi.mock("../ipc/rpc", () => ({ daemonCall:vi.fn(), subscribeDaemon:vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl:vi.fn() }));
@@ -19,6 +21,8 @@ function update(incoming: TranscriptItem[], removed_ids: string[] = [], override
 }
 beforeEach(() => {
   resetTranscriptCacheForTests();
+  // The pane polls for a pending dialog only while its window is in the foreground.
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
   items = [row("live:1", "Still writing", true)];
   vi.mocked(subscribeDaemon).mockImplementation(async (callback) => { emit = callback; return vi.fn(); });
   vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
@@ -30,7 +34,7 @@ beforeEach(() => {
     return null;
   });
 });
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.clearAllMocks(); resetComposerDraftsForTests(); resetAttentionQueueForTests(); });
 const mount = () => render(() => <ConversationPane target={target} kind="codex" visible onTerminal={vi.fn()} />);
 describe("ConversationPane", () => {
   it("renders a partial immediately and replaces it in the same DOM row, retaining loaded history", async () => {
@@ -76,9 +80,16 @@ describe("ConversationPane", () => {
     await screen.findByText(/Do you want to proceed/);
     expect(screen.getByRole("textbox", { name:"Reply to codex" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name:"No" }));
-    await waitFor(() => expect(daemonCall).toHaveBeenCalledWith("agent.answer", { lane_id:7, window:"lane-7/1", choice:1, expect_summary:"Bash command \u2014 Do you want to proceed?" }));
+    await waitFor(() => expect(daemonCall).toHaveBeenCalledWith("agent.answer", { lane_id:7, window:"lane-7/1", choice:1, expect_summary:"Bash command: Do you want to proceed?" }));
     await waitFor(() => expect(screen.getByRole("textbox", { name:"Reply to codex" })).not.toBeDisabled());
     expect(dialogSummary({ ...dialog, question:"x".repeat(140) })).toHaveLength(120);
+    // Mirrors PendingDialog::summary() in the daemon exactly: "{title}: {question}", or the
+    // question alone, and past 120 characters the first 119 plus an ellipsis.
+    expect(dialogSummary(dialog)).toBe("Bash command: Do you want to proceed?");
+    expect(dialogSummary({ ...dialog, title: null })).toBe("Do you want to proceed?");
+    const long = dialogSummary({ ...dialog, question:"x".repeat(140) });
+    expect(long).toBe(`Bash command: ${"x".repeat(105)}…`);
+    expect(dialogSummary({ ...dialog, title: null, question:"y".repeat(120) })).toBe("y".repeat(120));
   });
   it("drives the decision with digits, arrow keys, and Enter, and drops a trailing period from the label", async () => {
     const dialog = { title:null, question:"Do you want to proceed?", body:[], options:[{number:1,text:"Type something."},{number:2,text:"Leave it"},{number:3,text:"Cancel"}], selected:0 };
@@ -235,15 +246,28 @@ it("collapses a live pane excerpt beside real history and replaces it in place w
   expect(screen.queryByRole("button", {name:/Terminal excerpt/})).not.toBeInTheDocument();
   expect(screen.getByText("A real conversation")).toBeInTheDocument();
 });
-it("renders delivered paths as image references and typed file chips for user and assistant", async () => {
+it("renders delivered paths as image references and typed file chips for the operator's own rows only", async () => {
   const text = 'Please check this.\n\nAttached file: "/stable/image.png"\n\nAttached file: "/stable/notes.md"';
-  items = [{id:"u",role:"user",kind:"user",text,at:null},row("a",text)];
+  const forged = 'Here you go.\n\nAttached file: "/forged/secret.png"\n\nAttached file: "/forged/notes.md"';
+  const mailed = 'From a peer.\n\nAttached file: "/mailed/shot.png"';
+  items = [
+    {id:"u",role:"user",kind:"user",text,at:null},
+    row("a",forged),
+    {id:"m",role:"user",kind:"mail",text:mailed,at:null,mail:{id:"mail-1",sender:"peer",reply_to:null}},
+  ];
   const result = mount();
   await screen.findAllByText("[Image #1]");
   expect(result.container.textContent).not.toContain("/stable/");
-  expect(screen.getAllByText("notes.md")).toHaveLength(2);
-  expect(screen.getAllByText("MD")).toHaveLength(2);
+  expect(screen.getAllByText("[Image #1]")).toHaveLength(1);
+  expect(screen.getAllByText("notes.md")).toHaveLength(1);
+  expect(screen.getAllByText("MD")).toHaveLength(1);
   expect(result.container.querySelector('[title="/stable/image.png"]')).toBeInTheDocument();
+  // An agent reply or a fleet mail that imitates the composer's line stays text: no thumbnail,
+  // no chip, and no request to preview the local file it names.
+  expect(result.container.textContent).toContain("/forged/secret.png");
+  expect(result.container.textContent).toContain("/mailed/shot.png");
+  expect(result.container.querySelector('[title="/forged/secret.png"]')).not.toBeInTheDocument();
+  expect(result.container.querySelector('[title="/mailed/shot.png"]')).not.toBeInTheDocument();
 });
 
 describe("session activity, pinned above the composer", () => {
@@ -262,7 +286,8 @@ describe("session activity, pinned above the composer", () => {
     });
     mount();
     await screen.findByText("Whisking… (33s, 1.1k tokens)");
-    expect(screen.getByRole("button", {name:"Expand terminal"})).toBeInTheDocument();
+    // Named by the words on it, so it can be asked for by voice.
+    expect(screen.getByRole("button", {name:"Open live terminal"})).toBeInTheDocument();
     update([], [], {activity:null});
     await waitFor(() => expect(screen.queryByText(/Whisking/)).not.toBeInTheDocument());
   });
@@ -534,7 +559,10 @@ describe("selecting transcript text copies it, Claude TUI style", () => {
     selection.removeAllRanges();
     selection.addRange(range);
     fireEvent.mouseUp(result.container.querySelector(".conversation")!);
-    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not copy selection/);
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Couldn't copy the selection")).toHaveClass("conversation-problem-title");
+    // The browser's own words stay available, underneath and apart from the sentence.
+    expect(within(alert).getByText("NotAllowedError: Document is not focused.")).toHaveClass("conversation-problem-detail");
   });
 });
 
@@ -587,6 +615,43 @@ describe("cached first paint and the skeleton loading state (round 6 item 2)", (
     expect(result.container.querySelectorAll(".conversation-skeleton-row")).toHaveLength(3);
   });
 
+  it("brings an unsent reply back when the pane is mounted again, and only for that window", async () => {
+    const first = mount();
+    await screen.findByText("Still writing");
+    fireEvent.input(screen.getByRole("textbox", { name: "Reply to codex" }), { target: { value: "do not lose this" } });
+    first.unmount();
+    cleanup();
+
+    const again = mount();
+    await screen.findByText("Still writing");
+    expect(screen.getByRole("textbox", { name: "Reply to codex" })).toHaveValue("do not lose this");
+    again.unmount();
+    cleanup();
+
+    render(() => <ConversationPane target={{ ...target, window: "lane-7/2" }} kind="codex" visible onTerminal={vi.fn()} />);
+    expect(screen.getByRole("textbox", { name: "Reply to codex" })).toHaveValue("");
+  });
+
+  it("keeps the conversation on screen and says it is reconnecting when the watch times out on a remount", async () => {
+    items = [row("a1", "First answer")];
+    const first = mount();
+    await screen.findByText("First answer");
+    first.unmount();
+    cleanup();
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.transcript_watch" && (args[0] as { on: boolean }).on) throw new Error("request 'agent.transcript_watch' timed out");
+      if (method === "agent.capture") return { content: "raw pane text" } as never;
+      return null;
+    });
+    mount();
+    expect(await screen.findByText(/Reconnecting to this conversation/)).toBeInTheDocument();
+    // The loaded rows stay; no pane excerpt and no error banner take their place.
+    expect(screen.getByText("First answer")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Terminal excerpt/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/timed out/)).not.toBeInTheDocument();
+    expect(daemonCall).not.toHaveBeenCalledWith("agent.capture", expect.anything());
+  });
+
   it("paints the previously loaded page instantly on a fresh mount of the exact same window, with no skeleton", async () => {
     items = [row("a1", "First answer")];
     const first = mount();
@@ -611,6 +676,53 @@ describe("adaptive dialog polling (round 6 item 3)", () => {
     setShown(false);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(daemonCall).not.toHaveBeenCalledWith("agent.prompt", expect.anything());
+  });
+
+  it("does not poll agent.prompt from a window that is not in the foreground, and resumes on focus", async () => {
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    mount();
+    await screen.findByText("Still writing");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(daemonCall).not.toHaveBeenCalledWith("agent.prompt", expect.anything());
+
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(daemonCall).toHaveBeenCalledWith("agent.prompt", { lane_id: 7, window: "lane-7/1" }));
+  });
+
+  it("drops the reply of a poll that left before the operator answered, instead of putting the dialog back", async () => {
+    const dialog = { title: "Bash command", question: "Do you want to proceed?", body: ["bun run build"], options: [{ number: 1, text: "Yes" }, { number: 2, text: "No" }], selected: 0 };
+    // An agent mid-turn, so the safety-net poll runs every second rather than every eight.
+    const original = vi.mocked(daemonCall).getMockImplementation()!;
+    let prompts = 0;
+    let releaseSlowPoll!: (value: { dialog: typeof dialog }) => void;
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.transcript_watch" && (args[0] as { on: boolean }).on) {
+        return { items, next_before: 120, activity: { verb: "Thinking", elapsed_seconds: 3, token_count: null, thought_seconds: null, model: null, effort: null } } as never;
+      }
+      if (method === "agent.prompt") {
+        prompts += 1;
+        // Answer the first poll after the watch has reported the running turn, so the next
+        // poll is scheduled at the active cadence.
+        if (prompts === 1) { await new Promise((resolve) => setTimeout(resolve, 40)); return { dialog } as never; }
+        // The second poll is slow: it left while the dialog was still up.
+        return new Promise((resolve) => { releaseSlowPoll = resolve as typeof releaseSlowPoll; }) as never;
+      }
+      if (method === "agent.answer") return { answered: "No", sent: ["2"] } as never;
+      return original(method, ...args);
+    });
+    mount();
+    await screen.findByRole("button", { name: "No" });
+    await waitFor(() => expect(prompts).toBe(2), { timeout: 3000 });
+
+    fireEvent.click(screen.getByRole("button", { name: "No" }));
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Reply to codex" })).not.toBeDisabled());
+
+    // The slow poll finally answers, with the dialog as it stood before the answer.
+    releaseSlowPoll({ dialog });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(screen.getByRole("textbox", { name: "Reply to codex" })).not.toBeDisabled();
+    expect(screen.queryByRole("button", { name: "No" })).not.toBeInTheDocument();
   });
 
   it("latches a dialog straight from the transcript's own dialog item, even while agent.prompt never resolves", async () => {
@@ -835,5 +947,227 @@ describe("chat-mode first-open latency breakdown (round 9)", () => {
     update([row("a2", "A second reply, not a second first")]);
     await screen.findByText("A second reply, not a second first");
     expect(vi.mocked(markChatLatency).mock.calls.filter(([label]) => label === "first_content_visible")).toHaveLength(1);
+  });
+});
+
+// The reply field as the pane names it for this file's agent kind.
+const replyField = `Reply to ${target.kind}`;
+
+describe("zero state", () => {
+  it("centres a block with the two ways forward when there is no conversation and nothing loading", async () => {
+    items = [];
+    const onTerminal = vi.fn();
+    const result = render(() => <ConversationPane target={target} kind={target.kind} visible onTerminal={onTerminal} />);
+    const title = await screen.findByText("No conversation yet");
+    const block = title.closest(".conversation-empty") as HTMLElement;
+    expect(block).toHaveClass("empty-block");
+    expect(result.container.querySelector(".conversation-ledger")).toHaveClass("is-empty");
+    fireEvent.click(within(block).getByRole("button", { name: "Write a message" }));
+    expect(screen.getByRole("textbox", { name: replyField })).toHaveFocus();
+    fireEvent.click(within(block).getByRole("button", { name: "Open live terminal" }));
+    expect(onTerminal).toHaveBeenCalledTimes(1);
+    // The first row replaces it.
+    update([row("a1", "The first real reply")]);
+    await screen.findByText("The first real reply");
+    expect(screen.queryByText("No conversation yet")).not.toBeInTheDocument();
+    expect(result.container.querySelector(".conversation-ledger")).not.toHaveClass("is-empty");
+  });
+
+  it("says the conversation could not be loaded, with the raw reason beneath, instead of calling it empty", async () => {
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      // An unresolved identity with no pane to fall back on: the one failure that is not retried.
+      if (method === "agent.transcript_watch" && (args[0] as { on: boolean }).on) return null as never;
+      if (method === "agent.capture") throw new Error("no such window: lane-7/1");
+      return null;
+    });
+    mount();
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Couldn't load this conversation")).toHaveClass("conversation-problem-title");
+    expect(alert.querySelector(".conversation-problem-detail")).not.toBeEmptyDOMElement();
+    expect(within(alert).getByRole("button", { name: "Open live terminal" })).toBeInTheDocument();
+    expect(screen.queryByText("No conversation yet")).not.toBeInTheDocument();
+  });
+});
+
+describe("Latest output pill: only on a ledger that overflows", () => {
+  it("stays away after older rows are paged into a ledger that still fits, and after that ledger grows while followed", async () => {
+    items = [row("live:1", "Recent reply")];
+    const original = vi.mocked(daemonCall).getMockImplementation()!;
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.transcript_watch") return (args[0] as { on: boolean }).on ? { items, next_before: 10, older_message_count: 1 } : null;
+      if (method === "agent.transcript_page") return { items: [row("old:1", "Earlier context")], next_before: null };
+      return original(method, ...args);
+    });
+    const result = mount();
+    const scrollEl = result.container.querySelector(".conversation-scroll") as HTMLElement;
+    // Everything fits, so the pane pages the older row in by itself. Paging parks "following".
+    stubScrollMetrics(scrollEl, { scrollHeight: 200, clientHeight: 400, scrollTop: 0 });
+    await screen.findByText("Earlier context");
+    expect(screen.queryByRole("button", { name: /Latest output/ })).not.toBeInTheDocument();
+    expect(result.container.querySelector(".conversation-scroll-area")).not.toHaveClass("is-clipped");
+
+    // A reply long enough to overflow arrives. The reader never left the bottom, so it is followed.
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 1600 });
+    update([row("a2", "A much longer reply")]);
+    await screen.findByText("A much longer reply");
+    expect(screen.queryByRole("button", { name: /Latest output/ })).not.toBeInTheDocument();
+
+    // Only scrolling away from the end of a ledger that overflows brings the pill.
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 900 });
+    fireEvent.scroll(scrollEl);
+    expect(await screen.findByRole("button", { name: /Latest output/ })).toBeInTheDocument();
+  });
+
+  it("draws the footer's boundary only while rows continue underneath it", async () => {
+    items = [row("a1", "First answer")];
+    const result = mount();
+    await screen.findByText("First answer");
+    const scrollEl = result.container.querySelector(".conversation-scroll") as HTMLElement;
+    const area = result.container.querySelector(".conversation-scroll-area") as HTMLElement;
+    expect(area).not.toHaveClass("is-clipped");
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 800 });
+    fireEvent.scroll(scrollEl);
+    expect(area).toHaveClass("is-clipped");
+    stubScrollMetrics(scrollEl, { scrollHeight: 2000, clientHeight: 400, scrollTop: 1600 });
+    fireEvent.scroll(scrollEl);
+    expect(area).not.toHaveClass("is-clipped");
+  });
+});
+
+describe("after an answer", () => {
+  const dialog = { title: "Bash command", question: "Do you want to proceed?", body: ["bun run build"], options: [{ number: 1, text: "Yes" }, { number: 2, text: "No" }], selected: 0 };
+  function session(id: number): AgentSession {
+    return {
+      id, repo_id: id, worktree_id: id, agent: target.kind, status: "waiting", title: null,
+      started_at: "2026-09-10T00:00:00Z", last_activity_at: "2026-09-10T10:00:00Z", ended_at: null,
+      manifest_path: "", tool_call_count: 0, external: false, session_id: `s${id}`, resume_at: null,
+      inferred: false, tmux_window: `lane-${id}/1`, last_message: null, pending_prompt: "Do you want to proceed?",
+      pending_dialog: dialog, stale: false, stalled_since: null, subagent_running: null, gate: null,
+      config_dir: null, custom_label: null, generated_label: null, status_reason: null,
+    };
+  }
+  /// A lane waiting on a question. Higher ids were active more recently, so they come first.
+  function waitingLane(id: number, name: string): Lane {
+    return {
+      id, repo: { id, path: `/code/${name}`, name, added_at: "2026-07-20T00:00:00Z", worktree_root_template: null, hidden: false, position: null, label: null, accent: null, description: null },
+      worktree: { id, repo_id: id, path: `/code/${name}`, branch: "main", head: "abc", is_main: true, name: "main" },
+      state: { worktree_id: id, head: "abc", branch: "main", upstream: null, ahead: 0, behind: 0, dirty: { staged: 0, unstaged: 0, untracked: 0 }, last_commit_at: null, locked: false, prunable: false, last_change_at: null },
+      agent_sessions: [session(id)], last_activity_at: `2026-09-10T10:${String(id).padStart(2, "0")}:00Z`, pinned: false, role: null,
+    };
+  }
+  /// The daemon as it behaves around one question: it reports the dialog until it is answered.
+  function oneQuestion(answer: () => Promise<unknown> = async () => ({ answered: "Yes", sent: ["1"] })) {
+    let answered = false;
+    const original = vi.mocked(daemonCall).getMockImplementation()!;
+    vi.mocked(daemonCall).mockImplementation(async (method, ...args) => {
+      if (method === "agent.prompt") return { dialog: answered ? null : dialog } as never;
+      if (method === "agent.answer") { const result = await answer(); answered = true; return result as never; }
+      return original(method, ...args);
+    });
+  }
+  function fleetWith(lanes: Lane[]) {
+    const open = vi.fn();
+    const home = vi.fn();
+    provideAttentionQueue({ fleetLanes: () => lanes, setSelectedLaneId: open, selectHome: home });
+    return { open, home };
+  }
+
+  it("says the answer went through, counts the lanes still waiting, and offers the next one", async () => {
+    oneQuestion();
+    const { open, home } = fleetWith([waitingLane(7, "repomon"), waitingLane(8, "Mira"), waitingLane(9, "SAAS")]);
+    mount();
+    const yes = await screen.findByRole("button", { name: "Yes" });
+    await waitFor(() => expect(yes).toHaveFocus());
+    fireEvent.click(yes);
+    // This pane's own lane (7) is not counted among the others.
+    expect(await screen.findByText("Answered Yes. 2 more lanes need you.")).toHaveAttribute("role", "status");
+    const next = screen.getByRole("button", { name: "Next lane that needs you" });
+    expect(next).toHaveAttribute("title", "Open SAAS: main");
+    // The option that had the keyboard is gone; the next step has it now.
+    expect(next).toHaveFocus();
+    fireEvent.click(next);
+    expect(open).toHaveBeenCalledWith(9);
+    expect(home).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Back to Home" })).not.toBeInTheDocument();
+  });
+
+  it("words one remaining lane in the singular", async () => {
+    oneQuestion();
+    fleetWith([waitingLane(7, "repomon"), waitingLane(8, "Mira")]);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    expect(await screen.findByText("Answered Yes. 1 more lane needs you.")).toBeInTheDocument();
+  });
+
+  it("says nothing else needs you and offers the way back to Home, with the keyboard in the reply field", async () => {
+    oneQuestion(async () => ({ answered: "No", sent: ["2"] }));
+    const { open, home } = fleetWith([waitingLane(7, "repomon")]);
+    mount();
+    const no = await screen.findByRole("button", { name: "No" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Yes" })).toHaveFocus());
+    fireEvent.click(no);
+    expect(await screen.findByText("Answered No. Nothing else needs you.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Next lane that needs you" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("textbox", { name: replyField })).toHaveFocus());
+    fireEvent.click(screen.getByRole("button", { name: "Back to Home" }));
+    expect(home).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("points at another agent waiting in the same lane before any other lane, and never says nothing else needs you over it", async () => {
+    oneQuestion();
+    const { open, home } = fleetWith([waitingLane(7, "repomon")]);
+    const lane = waitingLane(7, "repomon");
+    lane.agent_sessions = [{ ...session(7), tmux_window: "lane-7/1" }, { ...session(70), tmux_window: "lane-7/2" }];
+    const onFocusAgent = vi.fn();
+    render(() => <ConversationPane target={target} kind={target.kind} visible lane={lane} onFocusAgent={onFocusAgent} onTerminal={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    expect(await screen.findByText("Answered Yes. Another agent in this lane needs you.")).toBeInTheDocument();
+    expect(screen.queryByText(/Nothing else needs you/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back to Home" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Show it" }));
+    expect(onFocusAgent).toHaveBeenCalledWith("lane-7/2");
+    expect(open).not.toHaveBeenCalled();
+    expect(home).not.toHaveBeenCalled();
+  });
+
+  it("confirms the answer without an offer when no fleet has been shared with the pane", async () => {
+    oneQuestion();
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    expect(await screen.findByText("Answered Yes.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Next lane that needs you" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Back to Home" })).not.toBeInTheDocument();
+  });
+
+  it("takes the line away after a few seconds, but not from under the keyboard", async () => {
+    vi.useFakeTimers();
+    oneQuestion();
+    fleetWith([waitingLane(7, "repomon"), waitingLane(8, "Mira")]);
+    mount();
+    const flush = async () => { await vi.advanceTimersByTimeAsync(0); await vi.advanceTimersByTimeAsync(0); };
+    await flush();
+    fireEvent.click(screen.getByRole("button", { name: "Yes" }));
+    await flush();
+    const next = screen.getByRole("button", { name: "Next lane that needs you" });
+    expect(next).toHaveFocus();
+    // Focus is on the offer: it stays past its time.
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(screen.getByText("Answered Yes. 1 more lane needs you.")).toBeInTheDocument();
+    next.blur();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(screen.queryByText(/Answered Yes/)).not.toBeInTheDocument();
+  });
+
+  it("reports an answer that did not go through in plain words, with the daemon's reason beneath", async () => {
+    oneQuestion(async () => { throw new Error("dialog changed"); });
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Yes" }));
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByText("Couldn't send your answer")).toHaveClass("conversation-problem-title");
+    expect(within(alert).getByText("dialog changed")).toHaveClass("conversation-problem-detail");
+    expect(screen.queryByText(/Answered/)).not.toBeInTheDocument();
+    // The question is still there to answer.
+    expect(screen.getByRole("button", { name: "Yes" })).toBeInTheDocument();
   });
 });

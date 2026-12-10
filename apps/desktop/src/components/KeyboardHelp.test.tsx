@@ -54,12 +54,13 @@ describe("keyboard reference", () => {
 });
 
 describe("KeyboardHelp variant", () => {
-  it("shows the print action in the full (default) variant", () => {
-    render(() => <KeyboardHelp />);
-    expect(screen.getByText("Print cheat sheet")).toBeInTheDocument();
-  });
-
-  it("hides the print action and the Ctrl caveat in the compact overlay variant", () => {
+  // The print action opened a `data:` page through the opener, which the opener has never been
+  // allowed to do, so the button did nothing. It is gone rather than granted.
+  it("offers no print action in either variant", () => {
+    const full = render(() => <KeyboardHelp />);
+    expect(screen.queryByText("Print cheat sheet")).not.toBeInTheDocument();
+    expect(full.container.querySelector("button")).toBeNull();
+    full.unmount();
     render(() => <KeyboardHelp variant="compact" />);
     expect(screen.queryByText("Print cheat sheet")).not.toBeInTheDocument();
   });

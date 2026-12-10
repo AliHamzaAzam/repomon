@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
-use crate::{Ctx, rpc};
+use crate::Ctx;
 
 /// Bounds silent-reader lifetime so abandoned connections cannot accumulate tasks.
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -48,6 +48,7 @@ async fn serve_with_watchdog(
     let mut watchdog = tokio::time::interval(interval);
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut touched = std::time::Instant::now();
+    let mut accept_failures: u32 = 0;
     loop {
         tokio::select! {
             _ = watchdog.tick() => {
@@ -73,10 +74,23 @@ async fn serve_with_watchdog(
             _ = ctx.shutdown.notified() => break,
             accepted = listener.accept() => match accepted {
                 Ok(stream) => {
+                    accept_failures = 0;
                     let ctx = ctx.clone();
                     tokio::spawn(async move { handle_conn(ctx, stream).await });
                 }
-                Err(e) => tracing::warn!("accept error: {e}"),
+                Err(e) => {
+                    // An accept that fails once fails again at once: out of descriptors, out of
+                    // pipe instances. Retrying immediately spins a core and floods the log at the
+                    // moment the machine has nothing to spare, so wait, and say it once.
+                    accept_failures = accept_failures.saturating_add(1);
+                    if accept_failures == 1 || accept_failures % 100 == 0 {
+                        tracing::warn!(failures = accept_failures, "accept error: {e}");
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(accept_backoff(accept_failures)) => {}
+                        _ = ctx.shutdown.notified() => break,
+                    }
+                }
             },
         }
     }
@@ -87,6 +101,21 @@ async fn serve_with_watchdog(
         let _ = std::fs::remove_file(socket_path);
     }
     Ok(())
+}
+
+/// How long to wait before accepting again after `failures` consecutive accept errors: 50 ms
+/// doubling to one second.
+fn accept_backoff(failures: u32) -> Duration {
+    Duration::from_millis(50)
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(5))
+        .min(Duration::from_secs(1))
+}
+
+/// Requests only a user interface sends: the TUI and the desktop both claim a viewport, and the
+/// desktop shell polls `daemon.status`. An agent's MCP bridge is a local client too and polls
+/// `lane.list` every couple of seconds, but it sends neither, and nobody is looking at it.
+fn marks_ui_client(method: &str) -> bool {
+    matches!(method, "viewport.set" | "daemon.status" | "watcher.park")
 }
 
 #[cfg(unix)]
@@ -127,11 +156,16 @@ async fn handle_conn(ctx: Arc<Ctx>, stream: IpcStream) {
         // reader permanently rather than resume parsing the same stream.
         loop {
             let frame = tokio::select! {
-                _ = reader_ctx.shutdown.notified() => break,
+                // Polled in this order every time. Without it the branch is picked at random
+                // among those ready, and a daemon that was starved past the idle limit with a
+                // frame already waiting could pick the timer and drop a client that had been
+                // talking to it all along.
+                biased;
                 read = protocol::read_frame(&mut read_half) => match read {
                     Ok(Some(frame)) => frame,
                     _ => break, // clean EOF or read error
                 },
+                _ = reader_ctx.shutdown.notified() => break,
                 _ = tokio::time::sleep(READ_IDLE_TIMEOUT) => break,
             };
             if in_tx.send(frame).await.is_err() {
@@ -180,8 +214,11 @@ async fn handle_conn(ctx: Arc<Ctx>, stream: IpcStream) {
                         // that watch its window, `event.agent.output` only those whose viewport
                         // covers its lane/window; every other topic forwards unchanged.
                         let deliver = {
-                            let watched = sess.watched_bytes.lock().unwrap();
-                            let out = sess.output_filter.lock().unwrap();
+                            // A poisoned filter is still a filter. Panicking here would end this
+                            // connection's event forwarding for good.
+                            let watched =
+                                sess.watched_bytes.lock().unwrap_or_else(|e| e.into_inner());
+                            let out = sess.output_filter.lock().unwrap_or_else(|e| e.into_inner());
                             crate::transcript::deliver_to(&value, sess.id)
                                 && crate::pubsub::deliver_to(&value, &watched, &out.0, &out.1)
                         };
@@ -209,6 +246,8 @@ async fn handle_conn(ctx: Arc<Ctx>, stream: IpcStream) {
         OrderKey,
         tokio::sync::oneshot::Receiver<(String, f64)>,
     > = std::collections::HashMap::new();
+    // Whether this connection has shown itself to be a user interface (see `marks_ui_client`).
+    let mut ui_client = false;
     while let Some(frame) = in_rx.recv().await {
         while requests.try_join_next().is_some() {}
         if requests.len() >= 128 {
@@ -228,15 +267,37 @@ async fn handle_conn(ctx: Arc<Ctx>, stream: IpcStream) {
                 continue;
             }
         };
-        // A local request means a UI is actively watching; refresh the heartbeat (or zero it on the
-        // explicit `watcher.park`) so the notification engine knows when to take over desktop popups.
+        // A request from a user interface means someone is actively watching; refresh the
+        // heartbeat (or zero it on the explicit `watcher.park`) so the notification engine knows
+        // when to take over desktop popups. Requests from other local clients do not count: every
+        // managed agent's MCP bridge polls this socket, which kept the heartbeat fresh for as
+        // long as any agent ran and so kept the daemon from ever taking over.
+        ui_client |= marks_ui_client(&req.method);
         if req.method == "watcher.park" {
             *ctx.local_watcher_seen.lock().await = None;
-        } else {
+        } else if ui_client {
             *ctx.local_watcher_seen.lock().await = Some(std::time::Instant::now());
         }
         if req.method == "subscribe" {
             forwarding.store(true, Ordering::Relaxed);
+        }
+        // Identification runs here, to completion, before the next frame is read: every request
+        // after it on the wire is then judged by the role it settled, whichever ordering chain
+        // that request joins. Dispatched like the rest, a pane send queued right behind it
+        // could overtake it and run as a plain local client.
+        if req.method == "client.identify" {
+            let resp = match crate::roles::identify(&ctx, &sess, req.params).await {
+                Ok(value) => Response::ok(req.id, value),
+                Err(err) => Response::err(req.id, err),
+            };
+            if out_tx
+                .send(serde_json::to_vec(&resp).unwrap_or_default())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
         }
         // The oneshot carries the predecessor's identity so a stalled successor can name what
         // held the chain; see `chat_open_trace::ordered_wait`.
@@ -287,7 +348,8 @@ async fn handle_conn(ctx: Arc<Ctx>, stream: IpcStream) {
                     }
                 })
             };
-            let resp = match rpc::dispatch(&ctx, &sess, &req.method, req.params).await {
+            let resp = match crate::disk_guard::dispatch(&ctx, &sess, &req.method, req.params).await
+            {
                 Ok(value) => Response::ok(req.id, value),
                 Err(err) => Response::err(req.id, err),
             };
@@ -327,6 +389,9 @@ enum OrderKey {
     /// order the client made them, and `agent.fit` arbitrates on those claims, so it shares the
     /// key rather than being scoped to the window it resizes.
     Session,
+    /// Reading or writing one worktree's files. Ordered against the same worktree only, so a
+    /// folder that never answers holds up nothing else; see [`crate::disk_guard`].
+    Tree(String),
     /// Everything else ordered: fleet and store mutations, and the reads that must see them.
     /// Kept as one chain rather than split per method, because a create and the call that acts on
     /// what it created are routinely different methods.
@@ -361,6 +426,9 @@ const SESSION_SCOPED: [&str; 4] = ["viewport.set", "subscribe", "watcher.park", 
 fn ordering_key(method: &str, params: &Option<serde_json::Value>) -> OrderKey {
     if SESSION_SCOPED.contains(&method) {
         return OrderKey::Session;
+    }
+    if let Some(scope) = crate::disk_guard::scope(method, params) {
+        return OrderKey::Tree(scope);
     }
     if !PANE_SCOPED.contains(&method) {
         return OrderKey::Fleet;
@@ -465,6 +533,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accept_errors_back_off_instead_of_spinning() {
+        assert_eq!(accept_backoff(1), Duration::from_millis(50));
+        assert_eq!(accept_backoff(2), Duration::from_millis(100));
+        assert_eq!(accept_backoff(5), Duration::from_millis(800));
+        assert_eq!(accept_backoff(6), Duration::from_secs(1));
+        assert_eq!(accept_backoff(u32::MAX), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn only_requests_a_user_interface_sends_mark_one() {
+        for method in ["viewport.set", "daemon.status", "watcher.park"] {
+            assert!(marks_ui_client(method), "{method}");
+        }
+        // What an agent's MCP bridge sends, day in and day out.
+        for method in [
+            "subscribe",
+            "lane.list",
+            "ping",
+            "message.send",
+            "agent.capture",
+        ] {
+            assert!(!marks_ui_client(method), "{method}");
+        }
+    }
+
+    async fn request(client: &mut tokio::net::UnixStream, id: u64, method: &str) {
+        protocol::write_message(client, &Request::new(id, method, None))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), protocol::read_frame(client))
+            .await
+            .expect("a reply")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bridge_polling_the_socket_is_not_someone_watching() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ui.sock");
+        let mut listener = transport::listen(&Endpoint::from_path(&path))
+            .await
+            .unwrap();
+        let ctx = Ctx::new_with_paths(
+            repomon_core::Store::open_in_memory().unwrap(),
+            repomon_core::Config::default(),
+            None,
+            dir.path().join("config"),
+            dir.path().join("notes"),
+        );
+
+        let mut bridge = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let server = listener.accept().await.unwrap();
+        tokio::spawn(handle_conn(ctx.clone(), server));
+        request(&mut bridge, 1, "subscribe").await;
+        request(&mut bridge, 2, "ping").await;
+        assert!(
+            ctx.local_watcher_seen.lock().await.is_none(),
+            "a client that never claimed a viewport does not hold off the daemon's own popups"
+        );
+
+        let mut ui = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let server = listener.accept().await.unwrap();
+        tokio::spawn(handle_conn(ctx.clone(), server));
+        request(&mut ui, 1, "daemon.status").await;
+        assert!(ctx.local_watcher_seen.lock().await.is_some());
+        // Once known to be a UI, every request it makes is a heartbeat.
+        *ctx.local_watcher_seen.lock().await = None;
+        request(&mut ui, 2, "ping").await;
+        assert!(ctx.local_watcher_seen.lock().await.is_some());
+    }
+
+    #[test]
     fn ordering_keys_separate_panes_sessions_and_the_fleet() {
         let win = |w: &str| Some(serde_json::json!({ "lane_id": 7, "window": w }));
         let lane_only = Some(serde_json::json!({ "lane_id": 7 }));
@@ -481,6 +621,17 @@ mod tests {
         );
         // A mail send and a lane read share nothing with any pane.
         assert_eq!(ordering_key("message.send", &None), OrderKey::Fleet);
+        // A worktree's file requests queue behind each other and nothing else.
+        let lane = Some(serde_json::json!({ "lane_id": 7 }));
+        assert_eq!(
+            ordering_key("file.list", &lane),
+            OrderKey::Tree("lane-7".into())
+        );
+        assert_eq!(
+            ordering_key("file.write", &lane),
+            OrderKey::Tree("lane-7".into())
+        );
+        assert_eq!(ordering_key("terminal.open", &lane), OrderKey::Fleet);
         assert_ne!(
             ordering_key("message.send", &None),
             ordering_key("agent.send_input", &win("lane-7"))

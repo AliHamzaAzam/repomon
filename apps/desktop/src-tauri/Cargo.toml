@@ -21,7 +21,9 @@ tauri-build = { version = "2", features = [] }
 tempfile = { workspace = true }
 anyhow = { workspace = true }
 base64 = { workspace = true }
-tauri = { version = "~2.9.0", features = ["devtools", "protocol-asset"] }
+# No "devtools" feature: Tauri already provides the inspector in debug builds, and naming the
+# feature here would also compile it into release builds.
+tauri = { version = "~2.9.0", features = ["protocol-asset"] }
 tauri-plugin-dialog = "~2.4.0"
 tauri-plugin-notification = "~2.3.0"
 tauri-plugin-process = "~2.3.0"
@@ -30,6 +32,8 @@ repomon-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
+# Fetches a remote image only after the user asks for it; see `src/remote_image.rs`.
+ureq = { workspace = true }
 tauri-plugin-opener = "=2.5.0"
 
 # User PATH installation needs HKCU environment writes and WM_SETTINGCHANGE notifications.
@@ -39,3 +43,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# The mock runtime: lets a test publish events to real listeners without a window.
+tauri = { version = "~2.9.0", features = ["test"] }

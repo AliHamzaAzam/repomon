@@ -95,6 +95,11 @@ pub struct Config {
     pub auto_continue: bool,
     /// What to type when auto-continuing a rate-limited agent (sent with Enter).
     pub auto_continue_message: String,
+    /// Name new agent sessions from their first prompt with a small model that runs locally.
+    /// The model is downloaded once (about 400 MB) and each naming is a short burst of CPU, run
+    /// one at a time on two low-priority threads and deferred while the machine is busy. Turn it
+    /// off to skip both the download and the inference; sessions then keep their default titles.
+    pub session_naming: bool,
     /// Prompt (with a quick agent picker) every time you spawn an agent on a lane (`e`). When
     /// off, `e` spawns the configured default agent immediately.
     pub spawn_prompt: bool,
@@ -218,6 +223,7 @@ impl Default for Config {
             agent_status_rows: HashMap::new(),
             auto_continue: true,
             auto_continue_message: "continue".to_string(),
+            session_naming: true,
             spawn_prompt: true,
             notify_enabled: true,
             notify_needs_you: true,
@@ -281,6 +287,10 @@ pub struct RepomindConfig {
     /// four characters to a token; over budget, the journal is dropped first, then profile
     /// notes, then plans, and the document names what it cut.
     pub boot_budget_tokens: usize,
+    /// Whether a controller's merge waits for a human. On by default. Off lets an attended
+    /// controller at the autonomous level merge at once, as it did before merges were held.
+    /// Deletes and approval rule changes are held either way, and an unattended run never merges.
+    pub merge_needs_approval: bool,
 }
 
 impl Default for RepomindConfig {
@@ -291,6 +301,7 @@ impl Default for RepomindConfig {
             max_controllers: DEFAULT_MAX_CONTROLLERS,
             basic_memory_config: None,
             boot_budget_tokens: DEFAULT_BOOT_BUDGET_TOKENS,
+            merge_needs_approval: true,
         }
     }
 }
@@ -375,6 +386,99 @@ pub struct RemoteConfig {
     pub token: Option<String>,
 }
 
+/// Who can reach a bridge bound to a given address. The bridge speaks plaintext `ws://` and its
+/// only protection is the bearer token, so where it listens is most of its security.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindExposure {
+    /// Loopback, a Tailscale address, or a private or link-local network address.
+    Private,
+    /// `0.0.0.0` or `::`: every interface the machine has, including any public one.
+    AllInterfaces,
+    /// A globally routable address.
+    Public,
+    /// A host name, or something that does not parse: nothing can be said without resolving it.
+    Unknown,
+}
+
+impl BindExposure {
+    /// A sentence for the operator when the address is wider than a private network, and
+    /// `None` when there is nothing to warn about. A warning only: an existing setup that binds
+    /// this way keeps working.
+    pub fn warning(self, bind: &str) -> Option<String> {
+        let reach = match self {
+            BindExposure::AllInterfaces => "listens on every network interface",
+            BindExposure::Public => "is a public address",
+            BindExposure::Private | BindExposure::Unknown => return None,
+        };
+        Some(format!(
+            "remote bridge bind {bind} {reach}. The bridge is unencrypted ws:// and anyone who \
+             can reach the port can try tokens against it. Bind a private address instead, \
+             such as this machine's Tailscale IP (`repomon remote enable --bind <ip:port>`)."
+        ))
+    }
+}
+
+/// Classify a `[remote] bind` value (`ip:port`, `[v6]:port`, or `host:port`) without resolving
+/// anything.
+pub fn remote_bind_exposure(bind: &str) -> BindExposure {
+    use std::net::{IpAddr, SocketAddr};
+    let ip = match bind.trim().parse::<SocketAddr>() {
+        Ok(addr) => addr.ip(),
+        Err(_) => {
+            let host = bind.trim().rsplit_once(':').map_or(bind.trim(), |(h, _)| h);
+            return if host.eq_ignore_ascii_case("localhost") {
+                BindExposure::Private
+            } else {
+                BindExposure::Unknown
+            };
+        }
+    };
+    // An IPv4 address written in IPv6 form is judged as the IPv4 address it is.
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    if ip.is_unspecified() {
+        return BindExposure::AllInterfaces;
+    }
+    let private = match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                // 100.64.0.0/10, the carrier-grade NAT range Tailscale hands out.
+                || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                // fc00::/7 unique local (Tailscale's fd7a:115c:a1e0::/48 is inside it).
+                || first & 0xfe00 == 0xfc00
+                // fe80::/10 link local.
+                || first & 0xffc0 == 0xfe80
+        }
+    };
+    if private {
+        BindExposure::Private
+    } else {
+        BindExposure::Public
+    }
+}
+
+/// A token shortened for display: its first and last four characters, or just the fact that
+/// one is set when it is too short to shorten. Counted in characters, so a hand-edited token
+/// with non-ASCII text in it is displayed rather than panicking the caller.
+pub fn mask_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.len() < 8 {
+        return "(set)".to_string();
+    }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{head}…{tail}")
+}
+
 /// How sidebar repo groups are ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -453,7 +557,9 @@ impl Config {
         use std::io::Write;
         let parent = path.parent();
         if let Some(p) = parent {
-            std::fs::create_dir_all(p)?;
+            // The file can hold the shared bridge token, so a directory created for it is owner
+            // only, and so is the file itself (below).
+            crate::private_fs::create_dir_all(p)?;
         }
         let body = toml::to_string(self).map_err(|e| Error::Config(e.to_string()))?;
 
@@ -469,7 +575,9 @@ impl Config {
             .unwrap_or("config.toml");
         let tmp = path.with_file_name(format!(".{base}.{}.{nanos}.tmp", std::process::id()));
 
-        let mut f = std::fs::File::create(&tmp)?;
+        // Created owner only before a byte is written, and renamed into place with that mode:
+        // the live file is never readable by other users, not even for an instant.
+        let mut f = crate::private_fs::create_new(&tmp)?;
         f.write_all(body.as_bytes())?;
         f.sync_all()?; // flush data to disk before it becomes the live file
         drop(f);
@@ -620,6 +728,7 @@ pub fn socket_path(cfg: &Config) -> PathBuf {
     default_socket_path()
 }
 
+#[cfg(windows)]
 fn current_user() -> String {
     current_user_from(
         std::env::var("USER").ok(),
@@ -630,6 +739,7 @@ fn current_user() -> String {
 
 /// `USER`/`LOGNAME` are the unix conventions; `USERNAME` is the Windows one. Factored pure so
 /// the fallback order is unit-testable without mutating the process environment.
+#[cfg(any(windows, test))]
 fn current_user_from(
     user: Option<String>,
     logname: Option<String>,
@@ -657,16 +767,6 @@ fn runtime_dir_from(os: &str, home: &std::path::Path, xdg: Option<&std::ffi::OsS
         home.join("Library/Application Support/repomon/run")
     } else {
         home.join(".local/share/repomon/run")
-    }
-}
-
-/// The pre-runtime-directory endpoint, supported by clients for one migration release.
-#[cfg(unix)]
-pub fn legacy_socket_path() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from(format!("/tmp/repomon-{}.sock", current_user()))
-    } else {
-        std::env::temp_dir().join(format!("repomon-{}.sock", current_user()))
     }
 }
 
@@ -704,6 +804,94 @@ pub fn resolve_agent_view<'a>(config: &'a Config, kind: &str, lane: Option<&'a s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_addresses_are_classified_by_who_can_reach_them() {
+        use BindExposure::*;
+        for (bind, expected) in [
+            ("127.0.0.1:7878", Private),
+            ("[::1]:7878", Private),
+            ("localhost:7878", Private),
+            ("100.101.102.103:7878", Private), // Tailscale
+            ("100.64.0.1:7878", Private),
+            ("100.127.255.254:7878", Private),
+            ("[fd7a:115c:a1e0::1]:7878", Private), // Tailscale IPv6
+            ("192.168.1.20:7878", Private),
+            ("10.0.0.5:7878", Private),
+            ("172.16.4.4:7878", Private),
+            ("169.254.10.10:7878", Private),
+            ("[fe80::1]:7878", Private),
+            ("0.0.0.0:7878", AllInterfaces),
+            ("[::]:7878", AllInterfaces),
+            ("[::ffff:0.0.0.0]:7878", AllInterfaces),
+            ("203.0.113.9:7878", Public),
+            ("8.8.8.8:7878", Public),
+            ("100.63.255.255:7878", Public), // just below the Tailscale range
+            ("100.128.0.1:7878", Public),    // just above it
+            ("172.32.0.1:7878", Public),
+            ("[2001:db8::1]:7878", Public),
+            ("[::ffff:8.8.8.8]:7878", Public),
+            ("[::ffff:192.168.1.2]:7878", Private),
+            ("my-host.example:7878", Unknown),
+            ("not an address", Unknown),
+        ] {
+            assert_eq!(remote_bind_exposure(bind), expected, "{bind}");
+        }
+    }
+
+    #[test]
+    fn only_a_wide_bind_carries_a_warning() {
+        assert!(
+            remote_bind_exposure("100.101.102.103:7878")
+                .warning("100.101.102.103:7878")
+                .is_none()
+        );
+        assert!(remote_bind_exposure("host:1").warning("host:1").is_none());
+        let all = remote_bind_exposure("0.0.0.0:7878")
+            .warning("0.0.0.0:7878")
+            .expect("a warning");
+        assert!(all.contains("0.0.0.0:7878") && all.contains("every network interface"));
+        assert!(!all.contains("  "), "one sentence, single spaced: {all:?}");
+        let public = remote_bind_exposure("203.0.113.9:7878")
+            .warning("203.0.113.9:7878")
+            .expect("a warning");
+        assert!(public.contains("public address"));
+    }
+
+    #[test]
+    fn a_token_is_masked_on_character_boundaries() {
+        assert_eq!(mask_token("0123456789abcdef"), "0123…cdef");
+        assert_eq!(mask_token("12345678"), "1234…5678");
+        assert_eq!(mask_token("short"), "(set)");
+        assert_eq!(mask_token(""), "(set)");
+        // Byte offset 4 falls inside the `é` here, and inside the `€` counted from the end;
+        // slicing by byte panicked `config.get` and `repomon remote status`.
+        assert_eq!(mask_token("aaaébbbbbbbb"), "aaaé…bbbb");
+        assert_eq!(mask_token("bbbbbbbb€aa"), "bbbb…b€aa");
+        assert_eq!(mask_token("ééééééé"), "(set)");
+    }
+
+    /// The config file can carry the shared bridge token, so neither it nor a directory created
+    /// for it may be readable by other accounts, and a rewrite keeps it that way.
+    #[cfg(unix)]
+    #[test]
+    fn the_saved_config_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("repomon");
+        let path = config_dir.join("config.toml");
+        let mut c = Config::default();
+        c.remote.token = Some("0123456789abcdef".into());
+        c.save_to(&path).unwrap();
+        assert_eq!(mode(&config_dir), 0o700);
+        assert_eq!(mode(&path), 0o600);
+
+        // An older release left the file world-readable; the next save replaces it privately.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        c.save_to(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+    }
 
     #[test]
     fn a_repository_that_declares_a_template_uses_it() {
@@ -1129,7 +1317,7 @@ mod tests {
                 updated_at: chrono::Utc::now(),
             }),
         );
-        assert_eq!(effective.classes.len(), 9);
+        assert_eq!(effective.classes.len(), 10);
         assert_eq!(
             effective
                 .classes

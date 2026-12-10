@@ -7,7 +7,7 @@ JSON-RPC 2.0 over a Unix domain socket on macOS/Linux or a named pipe on Windows
 
 | Topic | Sections |
 |---|---|
-| Transport | [Remote bridge](#remote-transport-websocket), [envelope](#envelope) |
+| Transport | [Remote bridge](#remote-transport-websocket), [envelope](#envelope), [connection roles](#connection-roles) |
 | API | [Methods](#methods), [events](#events) |
 | Usage | [Ledger and recount](#usage-ledger-and-recount), [model rates](#usage-model-rates), [manual refresh](#manual-usage-refresh) |
 
@@ -22,9 +22,18 @@ JSON-RPC 2.0 over a Unix domain socket on macOS/Linux or a named pipe on Windows
 Test it by hand on macOS: `nc -U "${XDG_RUNTIME_DIR:-$HOME/Library/Application Support/repomon/run}/repomon.sock"`
 and send framed JSON, or use the `repomon` CLI which speaks this protocol.
 
-For one migration release, clients targeting the default endpoint try the old `/tmp/repomon-$USER.sock`
-listener if the new endpoint is absent or refuses a connection, and log a deprecation warning. New daemons
-always bind the resolved runtime endpoint; `--socket` and `socket_path` still override it.
+Clients connect to the resolved endpoint and nowhere else. An earlier release also tried
+`/tmp/repomon-$USER.sock` when the endpoint was absent or refused a connection; that fallback is gone, because
+any local user can bind a name in a shared temporary directory and would then be spoken to as the daemon.
+Daemons always bind the resolved runtime endpoint; `--socket` and `socket_path` still override it, for the
+daemon and its clients alike.
+
+The socket is created with mode `0600`, and the daemon refuses to bind in a directory owned by another user or
+one that others can write to without the sticky bit. Each accepted connection's peer credentials are checked:
+only the daemon's own user and root are served. Frames are read as they arrive, so a length prefix alone
+cannot make the daemon reserve the 64 MiB maximum. The config file, the database (with its `-wal` and `-shm`
+files) and the logs are created owner only, and the daemon tightens copies left readable by an older release
+when it starts.
 
 Every ten minutes, the daemon checks its listener pathname against the device and inode captured when it
 bound. If the pathname is removed, the still-running daemon binds a replacement listener at the same path,
@@ -63,20 +72,40 @@ shared bearer token, detects the Tailscale address, and writes `[remote] enabled
 daemon restart).
 
 - **Auth: per-device tokens.** `repomon remote pair --name <device>` mints that device its own named,
-  individually revocable token (re-running it for the same name re-shows the same token rather than
-  minting a second one; capped at 16 paired devices) and renders a
-  `repomon://<host:port>#<token>&name=<device>` QR. `repomon remote devices` lists paired devices (name,
-  role, created/last-seen - never the token); `repomon remote revoke <name>` revokes one, and a live
-  connection authenticated with that token is kicked on its very next request with `-32000` `"device
-  revoked"`. The legacy shared `[remote] token` from config still authenticates exactly as before (it
-  isn't a row in `remote.devices`'s list - the CLI calls it out separately as the shared config token).
+  individually revocable token (capped at 16 paired devices) and renders a
+  `repomon://<host:port>?name=<device>#<token>` QR. **The token is shown once, at pairing.** The daemon
+  stores only its SHA-256 (in `remote_devices.token_hash`), so it cannot show it again: re-running
+  `pair --name` for a name that is already paired issues a new token, the old one stops authenticating
+  at once (a live connection holding it is kicked on its next request), and the CLI says so. Databases
+  from earlier releases are converted in place on the first start (migration 36 hashes each stored
+  token and drops the plaintext), so devices paired before the upgrade keep connecting without
+  re-pairing. `repomon remote devices` lists paired devices (name, role, created/last-seen - never the
+  token); `repomon remote revoke <name>` revokes one, and a live connection authenticated with that
+  token is kicked on its very next request with `-32000` `"device revoked"`. The legacy shared
+  `[remote] token` from config still authenticates exactly as before and stays in `config.toml` as
+  written, because `repomon remote pair` (without `--name`) renders it as the shared QR; it isn't a row
+  in `remote.devices`'s list (the CLI calls it out separately as the shared config token), and
+  `config.get` and `repomon remote status` show it only masked. The daemon hashes it when it builds its
+  authentication cache, so every presented token is hashed and compared against SHA-256 digests in
+  constant time.
   `remote.pair`, `remote.devices`, and `remote.revoke` are themselves local-socket only: no client can
   mint or enumerate tokens over the same network it authenticates onto.
 - **Checked before the WS upgrade completes** - `Authorization: Bearer <token>` header or a
   `?token=<token>` query parameter; anything else gets a 401 and no connection.
 - **Bind it privately** (the Tailscale IP). Any paired device's token exercises the full allowlist below.
+  The daemon and `repomon remote enable` print a warning for a bind of `0.0.0.0`, `::` or a public address;
+  such a bind still works.
+- **Connection limits.** At most 16 handshakes that have not yet authenticated are served at once, and at most
+  4 from one address; further connections are closed straight away. A client message larger than 1 MiB
+  closes the connection (the daemon's own messages are not limited this way).
 - `ping` → `"pong"` serves as an application-level keep-alive; events flow after `subscribe` exactly as
   on the Unix socket.
+- **Which agents a caller may launch.** The `agent` of `agent.spawn` and `agent.adopt` is a built-in kind, a
+  discovered Claude account variant, or a name registered in `[agents]` (through `agent.add`, which is
+  local-only). A remote device can launch nothing else. A local caller may additionally name a program or path
+  directly, but only a plain one: anything with whitespace or shell syntax is refused, because a window's
+  command line is run by a shell. The orchestrator's `spawn_agent` tool applies the same list on its side, so
+  the model cannot choose a program the operator has not registered.
 - **Method allowlist (default-deny), full fleet control:** paired devices can read the fleet, drive
   existing agents, AND spawn/stop/adopt agents and create/delete/merge lanes (`agent.spawn`,
   `agent.stop`, `agent.adopt`, `agent.detect`, `lane.create`, `lane.delete`, `lane.merge`, `lane.focus`,
@@ -92,6 +121,9 @@ daemon restart).
   orchestrator's `start`/`stop`/`watch`/`resize` (spawning/killing repomind and its pane geometry stay
   local), and credential minting (`remote.*`). Anything else answers `-32601` `"not permitted over remote
   bridge"`.
+- **Windows a remote call may address.** Every `agent.*` call that names a `window`, and `supervision.nudge`,
+  must name one of `lane_id`'s own windows: an agent window (`lane-<id>` or `lane-<id>-<slot>`) or one of the
+  lane's plain shells (`term-<id>-<n>`); anything else is `invalid_params`. A remote `agent.spawn` into the controller lane is refused like `orchestrator.start`.
 - **Per-connection viewports and byte watches.** Each connection (Unix socket or WebSocket) owns its own
   `viewport.set` state and its own `agent.watch_bytes` windows - an iPhone, an iPad, and the Mac TUI can
   each hold a different view (or watch the same window) at once without clobbering one another. The
@@ -125,12 +157,81 @@ daemon restart).
 { "jsonrpc": "2.0", "method": "event.agent.output", "params": { "lane_id": 7, "content": "…" } }
 ```
 
-Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid params, `-32000` internal.
+Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid params, `-32000` internal,
+`-32003` refused for this connection's role (see below), `-32010` dialog gone or changed (fingerprint/summary
+mismatch), `-32012` folder unavailable (a drive or macOS privacy prompt did not answer in time).
+
+## Connection roles
+
+The daemon decides what each local connection is, and enforces it, instead of believing what a call claims.
+A connection starts as a plain local client and can only ever become more restricted.
+
+| Role | How a connection gets it | What it may do |
+|---|---|---|
+| `local` | Presents nothing. The TUI, the desktop app and the `repomon` CLI. | Everything the local socket offers, including releasing held actions. |
+| `controller` | `client.identify { controller_token }` with a credential the daemon minted when it launched that controller. | Steer the fleet. Mail goes out as `repomind`; claiming `source: "operator"` is refused. Its fleet-changing calls count against an action cap the daemon holds per credential. `lane.delete`, `lane.merge` and `approval.allow` are held for a human (see [held actions](#held-actions)). It cannot call `pending_approval.approve` or `pending_approval.reject`. |
+| `agent` | `client.identify { identity_token }` with a managed agent's identity, `client.identify { restricted: true }`, an unrecognized token in either field, or any call that carries a valid `identity_token`. | Only `ping`, `client.identify`, `subscribe`, `lane.list`, `message.send`, `message.inbox`, `message.mark_read`, `supervision.status` and `supervision.audit`. Mail must carry its own `identity_token`: mail without one (which would be the operator) and any `source: "operator"` or `"repomind"` is refused. Everything else is refused with `-32003`, including every fleet-changing method the orchestrator tools use (`agent.spawn`, `agent.send_input`, `agent.key`, `agent.signal`, `agent.stop`, `approval.record`, `approval.allow`, `lane.create`, `lane.delete`, `lane.merge`, `journal.append`, `playbook.save`, `repo.notes.set`) and the operator settings (`config.set`, `supervision.set`, `remote.pair` and the rest). |
+
+Where the credentials come from: when the daemon launches a controller (`orchestrator.start`, `agent.spawn` into
+the controller lane, or a standing run) it mints a controller credential, stores only its SHA-256 hash beside the
+managed-agent identities (the same table, under a role of its own, so neither kind of token resolves as the
+other), and hands it to the controller's process in `REPOMON_MCP_CONTROLLER_TOKEN`, the way managed agents get
+`REPOMON_MCP_IDENTITY_TOKEN`. Every other agent window gets that variable set empty. Stopping the controller's
+window revokes its credential; a standing run's credential is revoked when the run ends.
+
+The MCP bridge (`repomond mcp`) identifies as soon as it connects, and again first thing after every reconnect.
+It serves the full fleet catalog only when it was launched with `REPOMON_MCP_MODE=orchestrator` and the daemon
+answers `role: "controller"`. Otherwise it serves the worker catalog; a bridge with nothing to present asks to be
+restricted, so it never holds a plain local client's rights. A controller started by an older daemon has no
+credential: after the upgrade it gets the worker tools and a notice (in the MCP `initialize` instructions, in
+`fleet_status` and on tool errors) asking the human to restart it.
+
+The limit: any process running as the user can still open the socket and present nothing, which makes it a plain
+local client, because the TUI and the desktop present nothing either. Closing that would need a credential for
+the human clients too, and is not attempted. What roles close is self-promotion: a bridge, and the agent behind
+it, cannot turn a worker identity into a controller or a controller into the operator.
+
+`client.identify` is answered before the daemon reads the connection's next frame, so every request after it is
+judged by the role it settled. A remote (paired device) connection cannot identify.
+
+The action cap counts these controller calls, one per call: `agent.spawn`, `agent.send_input`, `agent.key`,
+`agent.signal`, `agent.stop`, `lane.create`, `lane.delete`, `lane.merge`, `approval.allow`, `playbook.save` and
+`repo.notes.set`. The default is 100 for an interactive controller; a standing run gets its schedule's
+`max_actions`. Past the cap these calls are refused with `-32003` until the controller is restarted (a new
+credential). The count is kept in memory, so it survives a bridge restart and resets with the daemon.
+
+### Held actions
+
+A controller's `lane.delete`, `lane.merge` and `approval.allow` do not run. The daemon records a pending approval
+and answers the call with `{ held: true, pending_approval: PendingApproval }`; asking again for the same action
+with the same params returns the same approval. Only a plain local connection (not a controller, an agent or a
+paired device) can approve or reject it. Approving runs the original call with the approver's rights and returns
+its outcome. A pending approval expires 15 minutes after it was made and is refused after that. An unattended
+controller (a standing run) is refused outright, since nobody is there to approve. Anything on the controller lane
+is refused outright too. A daemon restart drops pending approvals; the controller has to ask again.
+
+When no Repomon window is watching, a new pending approval also raises a native notification.
+
+`PendingApproval`: `{ id, action, params, summary, lane_id?, requested_by, created_at, expires_at, status,
+resolved_at?, result?, error? }`. `action` is the daemon method that runs on approval and `params` its params;
+`summary` is one line to decide on. `status` is `pending`, `running` (approved, the action is running), `approved`
+(done; `result` is what the action returned), `failed` (approved, but the action failed; `error` says why),
+`rejected` (`error` carries the reason, if one was given) or `expired`. Resolved approvals stay readable for an hour.
+
+Interactive controllers used to get the same protection from the MCP layer alone: `delete_lane` and
+`approval_allow` returned a token that the controller then passed back itself, and `merge_lane` ran at once. The
+MCP tools now report `{ pending_approval: true, approval_id, status, summary, expires_at, instructions }` and the
+controller checks the outcome with the `pending_approval_status` tool.
 
 ## Methods
 
 | Method | Params | Result |
 |---|---|---|
+| `client.identify` | `{ identity_token?, controller_token?, restricted=false }` | `{ role: "local" \| "agent" \| "controller", address?, lane_id?, max_actions?, actions_used?, unattended?, notice? }`. Records this connection's role (see [connection roles](#connection-roles)). `notice` says why a presented token did not count, or that a connection already holding a more restricted role kept it. Local socket only. |
+| `pending_approval.list` | `{ include_resolved=false }` | `{ approvals: [PendingApproval] }`, oldest first: the ones waiting (and running), plus those resolved in the last hour with `include_resolved`. See [held actions](#held-actions). Local socket only. |
+| `pending_approval.get` | `{ id }` | `{ approval: PendingApproval }`, resolved or not. How a controller learns the outcome. |
+| `pending_approval.approve` | `{ id }` | `{ approval: PendingApproval }` once the held call has run; the held call's own error if it failed. Refused with `-32003` unless the connection is a plain local client; refused with `-32602` once expired or already resolved. |
+| `pending_approval.reject` | `{ id, reason? }` | `{ approval: PendingApproval }` with `status: "rejected"`. Same callers and refusals as `approve`. |
 | `repo.list` | - | `[Repo]` |
 | `repo.add` | `{ path }` | `Repo` |
 | `repo.remove` | `{ repo_id }` | `null` |
@@ -154,11 +255,12 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `timeline` | `{ from_iso, to_iso, bucket_secs=3600 }` | `TimelineData` |
 | `sessions` | `{ from_iso, to_iso }` | `[WorkSession]` |
 | `agent.detect` | none | `[AgentChoice]` (one Claude entry per config dir + codex/hermes/opencode/antigravity/aider/cursor + config customs; `default` flags the configured default) |
-| `agent.adopt` | `{ lane_id, session_id?, agent? }` | `{ lane_id, window }` (take over an external session; every agent kind is adoptable. Claude, Hermes, OpenCode, and Antigravity resume that exact identity/session with their resume flag; Codex, Cursor, Aider, and custom agents have no session-resume flag, so adopting relaunches the same command fresh in the worktree instead. Omitted `agent` retains account-aware Claude behavior) |
+| `agent.adopt` | `{ lane_id, session_id?, agent? }` | `{ lane_id, window }` (take over an external session; every agent kind is adoptable. Claude, Codex, Hermes, OpenCode, and Antigravity resume that exact identity/session with their resume flag; Cursor, Aider, and custom agents have no session-resume flag, so adopting relaunches the same command fresh in the worktree instead. Omitted `agent` retains account-aware Claude behavior; remote callers cannot adopt into the controller lane) |
 | `agent.add` | `{ name, command }` | `null` (upsert a custom agent; rejects built-in names; persists to config.toml) |
 | `agent.remove` | `{ name }` | `null` (drop a custom agent; clears it as default; rejects built-ins) |
 | `agent.set_default` | `{ name? }` | `null` (set/clear the New Lane default; `name` may be a built-in or custom) |
-| `agent.spawn` | `{ lane_id, agent, task?, effort?, mode?, model?, identity_token? }` | `{ lane_id, window, agent, role? }`. `role` is `"controller"` when `lane_id` is the repomind controller lane, and absent otherwise. A controller is launched with `REPOMON_MCP_MODE=orchestrator` (the full fleet catalog) and counted against `[repomind] max_controllers`; `identity_token` is the caller's own MCP identity, and a caller whose identity belongs to another lane is refused with `invalid_params` when it targets the controller lane. |
+| `agent.spawn` | `{ lane_id, agent, task?, effort?, mode?, model?, identity_token? }` | `{ lane_id, window, agent, role? }`. `role` is `"controller"` when `lane_id` is the repomind controller lane, and absent otherwise. A controller is launched with `REPOMON_MCP_MODE=orchestrator` and a fresh controller credential in `REPOMON_MCP_CONTROLLER_TOKEN`, and counted against `[repomind] max_controllers`. The MCP bridge serves the full catalog only when
+`REPOMON_MCP_MODE=orchestrator` is set and the daemon confirms the credential; anything else gets the restricted worker catalog; `identity_token` is the caller's own MCP identity, and a caller whose identity belongs to another lane is refused with `invalid_params` when it targets the controller lane. |
 | `agent.capture` | `{ lane_id, lines?, window?, include_state=false }` | `{ content }` normally. With `include_state=true`, also returns `{ alternate, cols, rows, cursor?, generation?, sequence?, stable }` as a terminal checkpoint. A sequenced client must only resume with stream chunks after the checkpoint cursor and recapture when `stable=false`. |
 | `agent.transcript` | `{ lane_id, session_id?, limit=50 }` | `[TranscriptItem]` - `{ role, text, at? }` with role `user`/`assistant`/`tools`; full unwrapped message text for clients that lay text out themselves (the mobile chat view). Claude sessions only (empty otherwise). |
 | `agent.transcript_page` | `{ lane_id, window?, session_id?, kind?, before? }` | `{ items: [TranscriptItem], next_before: number?, page_count, older_message_count?, order, removed_ids }`. Claude, Codex, Antigravity and OpenCode use their transcript source; other kinds use an explicit `terminal_block` pane excerpt. `window` is authoritative: a contradictory `kind` or `session_id`, or an unavailable/foreign-lane window, returns `invalid_params` (-32602), never a fallback success. Omit `session_id` for window-only addressing; `win:<window>` must match that exact window. Session-only historical reads remain supported. `next_before` is an opaque exclusive cursor, not bytes scanned; pass it as `before` to prepend earlier rows. |
@@ -167,20 +269,20 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `agent.key` | `{ lane_id, key, literal=false, window? }` | `null` (one keystroke: literal char or key name; `window` targets one agent in a multi-agent lane) |
 | `agent.signal` | `{ lane_id, key, window? }` | `null` |
 | `agent.watch_bytes` | `{ lane_id, window?, on }` | on `on: true`, `{ cols, rows, generation, sequence }`; `null` on `off`. Streams the pane's raw PTY bytes as `event.agent.bytes`, delivered only to connections watching that window. Every chunk carries the same generation and a contiguous sequence. A gap or generation change invalidates cursor-relative emulator state and requires a fresh sequenced `agent.capture` checkpoint. Per-connection and refcounted, not single-watch: a window has one shared backend stream no matter how many connections watch it; this connection may watch several windows at once. `on:false` with a `window` releases just that one; `on:false` without a `window` releases every window this connection watches for the lane. A matching `event.agent.stream_closed` means the target window died and the client must release its local watch. Render at the authoritative grid from the ack or `agent.fit`. |
-| `agent.prompt` | `{ lane_id, window? }` | `{ dialog: PendingDialog\|null }` - fresh pane capture parsed for the interactive dialog actually on screen right now (never the sniff cache). `PendingDialog` = `{ title?, question, body?: [String], options: [{ number?, text }], selected? }`; `lane.list` carries the same object on `AgentSession.pending_dialog` alongside the `pending_prompt` summary. |
-| `agent.answer` | `{ lane_id, choice, window?, expect_summary? }` | `{ answered, sent }` - re-captures the pane, verifies a dialog is still up (and, when `expect_summary` is set, that it still summarizes to that string), then steers to `choice` (0-based) and confirms. On a stale view it does NOT send anything: error `-32010` (`no pending dialog` / `dialog changed`) with `error.data.dialog` carrying what's actually on screen (possibly `null`) so the client re-renders instead of re-fetching. Any input path (`send_input`/`key`/`signal`/`answer`) drops the window's sniff-cache entry, so an answered dialog can't be re-advertised for the rest of its TTL. |
+| `agent.prompt` | `{ lane_id, window? }` | `{ dialog: PendingDialog\|null }` - fresh pane capture parsed for the interactive dialog actually on screen right now (never the sniff cache). `PendingDialog` = `{ title?, question, body?: [String], options: [{ number?, text, description? }], selected?, context?: [String], fingerprint? }`; `lane.list` carries the same object on `AgentSession.pending_dialog` alongside the `pending_prompt` summary. `fingerprint` is a stable short hash of what the dialog asks: 32 lowercase hex characters (SHA-256, first 128 bits) over the title, question, body, options (number, label, description) and context, in that order and length prefixed. The cursor position (`selected`) is not part of it. The same dialog on screen always gives the same fingerprint, across captures and daemon restarts; a different command under the same title and question gives a different one. A daemon older than this field omits it. |
+| `agent.answer` | `{ lane_id, choice, window?, expect_summary?, expect_fingerprint? }` | `{ answered, sent }` - re-captures the pane, verifies a dialog is still up (and, when `expect_summary` is set, that it still summarizes to that string; when `expect_fingerprint` is set, that its `PendingDialog.fingerprint` is exactly that string), then steers to `choice` (0-based) and confirms. Clients should send `expect_fingerprint` with the fingerprint of the dialog the user was shown: the summary reads `Bash command: Do you want to proceed?` for every Claude Bash dialog, so only the fingerprint stops a choice made for one command from landing on another. Omitting both keeps the old behavior (whatever dialog is on screen is answered). On a stale view it does NOT send anything: error `-32010` (`no pending dialog` / `dialog changed`, or `dialog changed: the dialog on screen is not the one expected (fingerprint mismatch)` when only the fingerprint differs) with `error.data.dialog` carrying what's actually on screen (possibly `null`) so the client re-renders instead of re-fetching. Any input path (`send_input`/`key`/`signal`/`answer`) drops the window's sniff-cache entry, so an answered dialog can't be re-advertised for the rest of its TTL. |
 | `agent.stop` | `{ lane_id, window? }` | `null` (stops one specific agent window; `None` = the lane's first slot) |
 | `agent.pin` | `{ lane_id, pinned }` | `null` |
 | `session.rename` | `{ session_id, label? }` | `null` (set/clear a user label for a session, keyed by its durable transcript id; empty/absent `label` clears it; overlaid onto `AgentSession.custom_label`) |
-| `agent.target` | `{ lane_id, window? }` | `{ target, available, attach? }` (also resets the window to follow the attaching client's size; `attach` - optional, additive - is `{ program, args }`, the exact command to run in a real terminal to attach; clients without it keep deriving the tmux invocation from `target`) |
+| `agent.target` | `{ lane_id, window? }` | `{ target, available, attach? }` (also resets the window to follow the attaching client's size; `attach` - optional, additive - is `{ program, args }`, the exact command to run in a real terminal to attach; clients without it keep deriving the tmux invocation from `target`). `available: false` means a window listing succeeded and the window is not in it; a listing that failed or timed out is an error, so a client never drops a pane on it. |
 | `agent.resize` | `{ lane_id, cols, rows, window? }` | `null` (resize the agent's pane so the mediated view reflows to fit; clamped to a floor) |
 | `agent.fit` | `{ lane_id, cols, rows, window? }` | `{ applied, cols, rows }` - the arbitrated resize for remote viewers: reflows the shared pane to the caller's grid ONLY while no live local viewport focus owns the window (the TUI heartbeats its viewport every ~5s; ownership lapses 15s after the last beat, and a clean TUI quit releases it immediately) AND no other remote session that's also focused on this window right now drove the agent more recently than the caller (last-interaction-wins among remotes; an applied fit counts as an interaction). Refused (`applied: false`) it answers with the pane's current grid so the caller renders pinned at the shared size instead of fighting. Poll it (~10s) to adapt when the TUI starts or stops viewing. |
 | `agent.scroll` | `{ lane_id, up, ticks=1, window?, col=1, row=1 }` | `{ forwarded }`. Forward wheel ticks to the live alternate-screen application. On tmux, snapshot the pane ID and mouse modes per gesture and encode SGR, UTF-8 or legacy mouse bytes accordingly; missing target, disabled mouse reporting, copy mode or normal screen returns `forwarded:false` so the client scrolls its own buffer. A target lost after the probe returns an error instead of claiming successful delivery. |
 | `terminal.open` | `{ lane_id }` | `{ id, target, attach? }` (a new plain shell window in the worktree; `attach` as in `agent.target`) |
-| `terminal.list` | `{ lane_id }` | `[String]` (open terminal window names for the lane) |
-| `terminal.list_all` | - | `[{ lane_id, id }]` (every lane's open terminals, sorted - what the Grid tiles) |
+| `terminal.list` | `{ lane_id }` | `[String]` (open terminal window names for the lane). A window listing that fails or times out is an error, never an empty list: keep the previous value. |
+| `terminal.list_all` | - | `[{ lane_id, id }]` (every lane's open terminals, sorted - what the Grid tiles). Errors like `terminal.list` when the listing fails. |
 | `terminal.close` | `{ id }` | `null` |
-| `terminal.target` | `{ id }` | `{ target, available, attach? }` (`attach` as in `agent.target`) |
+| `terminal.target` | `{ id }` | `{ target, available, attach? }` (`attach` as in `agent.target`). `available: false` means a listing succeeded and the window is not in it; a listing that failed is an error. |
 | `fs.browse` | `{ path? }` | `BrowseResult` (subdirs, repos, added flags) |
 | `file.list` | `{ lane_id, path? }` | `FileListResult`: `{ entries: [FileEntry], truncated }`, one directory level of the lane's worktree (`path` relative to the worktree root, omitted lists the root); `FileEntry` = `{ name, path, is_dir, size, ignored }` (`ignored` from a batched `git check-ignore`; `.git` itself is never listed). Backs the in-app editor's lazy file tree. Local socket only, like `fs.browse`. |
 | `file.read` | `{ lane_id, path }` | `FileReadResult`: `{ content, mtime_ms, size, truncated, kind, large }`; `kind` is "text", "binary", "image", or "pdf" (SVG is treated as text for CodeMirror editing; raster images are "image"; `.pdf` is classified before the binary sniff, with empty `content` - the editor streams the file itself via the Tauri asset protocol instead of reading it through this RPC); `large` is true when file size exceeds 2 MiB (opens read-only in editor); rejects (does not truncate) a file over the 8 MiB read cap so the editor never silently saves back a partial copy. `mtime_ms` round-trips into `file.write`'s `expected_mtime_ms`. Local socket only. |
@@ -195,12 +297,12 @@ Error codes: `-32700` parse error, `-32601` method not found, `-32602` invalid p
 | `viewport.set` | `{ lane_ids, focus_lane?, focus_window?, windows? }` | `null` (`focus_lane`/`focus_window` pick which agent window the focused lane streams; others stream their first slot. `windows` names plain-terminal windows - `term-{lane}-{n}` - to stream as extra panes alongside the lanes, e.g. the Grid's shell tiles; non-terminal names are ignored. Per-connection: each connection owns its own viewport and focus; the capture loop streams the union across every live connection, and `event.agent.output` is filtered to the connections whose viewport actually covers it) |
 | `subscribe` | `{ topics? }` | `null` |
 | `ping` | - | `"pong"` (remote keep-alive / connectivity probe) |
-| `remote.pair` | `{ name }` | `{ name, token, url }` - mints (or, for a name already paired, re-shows) that device's own revocable token and its `repomon://` pairing URL. Capped at 16 paired devices. Local socket only. |
+| `remote.pair` | `{ name }` | `{ name, token, url, rotated }` - mints that device's own revocable token and its `repomon://` pairing URL. Only the token's SHA-256 is stored, so this response is the one time it is shown; for a name already paired it issues a new token that replaces the old one and returns `rotated: true`. Capped at 16 paired devices. Local socket only. |
 | `remote.devices` | - | `[{ name, role, created_at, last_seen_at? }]` - never includes the token. Local socket only. |
 | `remote.revoke` | `{ name }` | `{ revoked }` - `true` if a device by that name existed; drops it from the auth cache so live connections holding its token are kicked on their next request. Local socket only. |
-| `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent) |
+| `push.register` | `{ device_token }` | `null` (register an APNs device for push; idempotent). The token must be 64 to 200 hex characters, or the call fails with invalid params |
 | `push.unregister` | `{ device_token }` | `null` |
-| `daemon.status` | - | `{ uptime_secs, repos, lanes, db_size_bytes, version, protocol_revision, capabilities }`; terminal checkpoint and stream-sequence support is advertised in `capabilities`. |
+| `daemon.status` | - | `{ uptime_secs, repos, lanes, db_size_bytes, version, protocol_revision, capabilities }`; `protocol_revision` is `2` in 0.11.0 (covering `WorktreeState.last_known`, `PendingDialog.fingerprint`/`expect_fingerprint`, controller allowlists, and `repo_code_exec`); terminal checkpoint and stream-sequence support is advertised in `capabilities`. |
 | `daemon.shutdown` | - | `null` |
 | `system.doctor` | - | `SystemDoctorResult`: `{ tmux: TmuxDoctorInfo, git: GitDoctorInfo, agents: [AgentDoctorInfo] }`, a machine-health snapshot backing Settings > System. `TmuxDoctorInfo` = `{ available, version?, source?, path? }` with `source` one of `"system"`/`"bundled"` (the portable tmux sidecar shipped with the app); `GitDoctorInfo` = `{ available, version?, path? }`; `AgentDoctorInfo` = `{ kind, name, command, detected }` per configured/built-in agent CLI. Local socket only. |
 | `usage.get` | - | `[AccountUsage]` (per agent account, scraped from Claude `/usage` and Codex `/status`; empty unless `usage_probe` is enabled and a local desktop or TUI client is active) |
@@ -335,6 +437,8 @@ and only present when readable (a partial parse still returns what it could).
 | `event.agent.changed` | `{ name }` or `{ default }` (a custom agent was added/removed, or the default changed) |
 | `event.file.changed` | `{ lane_id, path }`, a worktree file was saved through `file.write` (so other viewers of the same file can reload). |
 | `event.notification` | `{ lane_id, session_id?, kind, title, body, prompt?, attention, dialog? }` - daemon-side agent alert (kinds: `needs_you`, `rate_limited`, `resumed`, `idle`, `stalled`; `prompt` is the agent's pending question verbatim). `attention` refines `needs_you`: `permission` (routine tool-call ask) / `decision` (a real question) / `done_candidate` (turn finished on a clean lane with a this-turn commit - ready to review) / `end_of_turn` (turn finished, no dialog) / `none`; `dialog` is the full `PendingDialog` when one is on screen, so an actionable client can offer its real options. `stalled` fires once when a managed agent's pane and transcript both freeze mid-work for ~5 min while its process lives (see `AgentSession.stale`/`stalled_since` on `lane.list` - additive overlay fields, with `stalled_since` marking the pane's last change). Emitted to every subscribed client. When `[remote]` is enabled, the same alert also goes to APNs devices with category `AGENT_PROMPT` (actionable) or `AGENT_ALERT`. |
+| `event.pending_approval.created` | `{ approval: PendingApproval }` - a controller's destructive call is waiting for a human (see [held actions](#held-actions)). |
+| `event.pending_approval.resolved` | `{ approval: PendingApproval }` - it was approved (with its outcome), rejected or expired. |
 | `event.message.stored` | `{ id, lane_id?, from, body, message }` for one newly accepted durable fleet message. Clients deduplicate only by `id`. |
 | `event.orchestrator.output` | `{ content, cursor? }` - the repomind pane's text (and `[col, row]` cursor) streamed while watched; same shape as `event.agent.output` without `lane_id`. |
 | `event.orchestrator.status` | `{ running, agent?, model?, backend?, window?, autonomy?, session_id?, attention, headline? }` - broadcast when the orchestrator starts, stops, is reconciled to stopped after its window died, or its `attention` changes. |

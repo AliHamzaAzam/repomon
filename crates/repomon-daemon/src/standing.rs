@@ -80,10 +80,27 @@ pub async fn run_standing(
 ) {
     let cfg = ctx.config.read().await.clone();
     let socket = repomon_core::config::socket_path(&cfg);
-    let (ok, output) = match build_run_command(&cfg, &socket, prompt, max_actions) {
+    let (ok, output) = match build_run_command(&cfg, &socket, prompt) {
         Ok(command) => {
             let timeout = Duration::from_secs(cfg.standing_timeout_secs.max(30));
-            run_bounded(&command, timeout).await
+            // The run's bridge is a controller for exactly this run: unattended, with this
+            // schedule's cap held by the daemon, and revoked the moment the run ends.
+            match ctx
+                .store
+                .create_controller_credential(None, None, u64::from(max_actions), true)
+                .await
+            {
+                Ok(token) => {
+                    let env = [(crate::roles::CONTROLLER_TOKEN_ENV, token.as_str())];
+                    let result = run_bounded_with_env(&command, &env, timeout).await;
+                    let _ = ctx.store.revoke_controller_credential(token).await;
+                    result
+                }
+                Err(e) => (
+                    false,
+                    format!("couldn't mint the run's controller credential: {e}"),
+                ),
+            }
         }
         Err(e) => (false, e),
     };
@@ -135,7 +152,6 @@ fn build_run_command(
     cfg: &repomon_core::Config,
     socket: &std::path::Path,
     prompt: &str,
-    max_actions: u32,
 ) -> Result<String, String> {
     use repomon_core::agent::tmux::shell_quote;
     let backend = crate::rpc::resolve_orchestrator_backend(&cfg.orchestrator_agent, &cfg.agents)
@@ -151,10 +167,9 @@ fn build_run_command(
     {
         return Ok(format!("{base} {}", shell_quote(prompt)));
     }
-    let extra_env = [
-        ("REPOMON_MCP_UNATTENDED", "1".to_string()),
-        ("REPOMON_MCP_MAX_ACTIONS", max_actions.to_string()),
-    ];
+    // The run's action cap is held by the daemon, on the controller credential `run_standing`
+    // mints for it, so it no longer travels in the bridge's environment.
+    let extra_env = [("REPOMON_MCP_UNATTENDED", "1".to_string())];
     let mcp_path = crate::rpc::write_orchestrator_mcp_config_named(
         socket,
         "autonomous",
@@ -204,10 +219,21 @@ pub fn build_headless_command(
 /// Run `command` via `sh -c` with a wall clock. Returns `(succeeded, combined output)`; on
 /// timeout the child is killed (`kill_on_drop`) and the output explains why.
 pub async fn run_bounded(command: &str, timeout: Duration) -> (bool, String) {
+    run_bounded_with_env(command, &[], timeout).await
+}
+
+/// [`run_bounded`] with extra environment variables for the child, so a secret such as the
+/// run's controller credential never appears on its command line.
+pub async fn run_bounded_with_env(
+    command: &str,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> (bool, String) {
     use std::process::Stdio;
     let out = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(command)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

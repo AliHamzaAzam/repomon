@@ -9,8 +9,8 @@ use repomon_core::agent::{self, shell_quote};
 use repomon_core::git::{diff, reader};
 use repomon_core::model::{
     AgentAddress, AgentChoice, AgentDoctorInfo, AgentKind, AgentSession, AgentStatus, BrowseEntry,
-    BrowseResult, Commit, CreateLaneParams, Lane, RemoteDevice, RepoId, ResolvedAgentAddress,
-    SystemDoctorResult, TimeRange,
+    BrowseResult, Commit, CreateLaneParams, Lane, RepoId, ResolvedAgentAddress, SystemDoctorResult,
+    TimeRange,
 };
 use repomon_core::protocol::RpcError;
 use repomon_core::{Indexer, TmuxRuntime, analytics, config, session};
@@ -46,25 +46,31 @@ fn to_value<T: serde::Serialize>(v: T) -> Result<Value, RpcError> {
 }
 
 /// Rebuild the authentication cache from paired devices and the configured token while the caller
-/// holds `remote_mutate_lock` across both the store mutation and this refresh.
+/// holds `remote_mutate_lock` across both the store mutation and this refresh. The cache holds only
+/// SHA-256 digests: paired devices' tokens are stored hashed, and the legacy `[remote] token` is
+/// hashed here so every entry is compared the same way.
 pub async fn refresh_remote_tokens(ctx: &Ctx) -> Result<(), RpcError> {
-    let devices = ctx.store.remote_device_list().await.map_err(internal)?;
+    let devices = ctx
+        .store
+        .remote_device_token_hashes()
+        .await
+        .map_err(internal)?;
     let config_token = ctx.config.read().await.remote.token.clone();
-    let mut tokens: Vec<(String, Option<String>)> = devices
+    let mut hashes: Vec<(String, Option<String>)> = devices
         .into_iter()
-        .map(|d| (d.token, Some(d.name)))
+        .map(|(hash, name)| (hash, Some(name)))
         .collect();
     if let Some(t) = config_token {
         if !t.is_empty() {
-            tokens.push((t, None));
+            hashes.push((repomon_core::store::remote_token_hash(&t), None));
         }
     }
-    *ctx.remote_tokens.write().unwrap() = tokens;
+    *ctx.remote_token_hashes.write().unwrap() = hashes;
     Ok(())
 }
 
 /// Builds a pairing URL with the encoded device name in the query and the bare token in the fragment.
-async fn remote_pair_url(ctx: &Ctx, dev: &RemoteDevice) -> String {
+async fn remote_pair_url(ctx: &Ctx, name: &str, token: &str) -> String {
     let bind = ctx
         .config
         .read()
@@ -73,11 +79,7 @@ async fn remote_pair_url(ctx: &Ctx, dev: &RemoteDevice) -> String {
         .bind
         .clone()
         .unwrap_or_default();
-    format!(
-        "repomon://{bind}?name={}#{}",
-        percent_encode(&dev.name),
-        dev.token,
-    )
+    format!("repomon://{bind}?name={}#{token}", percent_encode(name))
 }
 
 /// Percent-encodes the device-name query value while preserving URL-unreserved bytes.
@@ -127,13 +129,11 @@ fn cap_chars(s: &str, max_chars: usize) -> (String, bool) {
 
 /// The editable subset of the config exposed to the Settings view.
 fn config_json(cfg: &repomon_core::config::Config) -> Value {
-    let remote_token_masked = cfg.remote.token.as_ref().map(|token| {
-        if token.len() >= 8 {
-            format!("{}…{}", &token[..4], &token[token.len() - 4..])
-        } else {
-            "(set)".to_string()
-        }
-    });
+    let remote_token_masked = cfg
+        .remote
+        .token
+        .as_deref()
+        .map(repomon_core::config::mask_token);
     let mut value = json!({
         "accent": cfg.accent,
         "theme": cfg.theme,
@@ -177,6 +177,8 @@ fn config_json(cfg: &repomon_core::config::Config) -> Value {
         "agent_icons": cfg.agent_icons,
         "supervision": cfg.supervision,
     });
+    value["session_naming"] = json!(cfg.session_naming);
+    value["merge_needs_approval"] = json!(cfg.repomind.merge_needs_approval);
     value["agent_views"] = json!(cfg.agent_views);
     value["agent_status_rows"] = json!(cfg.agent_status_rows);
     value["message_hop_refresh_senders"] = json!(cfg.message_hop_refresh_senders);
@@ -868,6 +870,12 @@ struct AgentAnswer {
     /// this exact string - the client's stale-view guard.
     #[serde(default)]
     expect_summary: Option<String>,
+    /// When set, the answer is sent only if the dialog on screen has this exact
+    /// `PendingDialog.fingerprint`. Unlike the summary, which reads the same for every Claude Bash
+    /// dialog, the fingerprint changes with the command, so the user's choice can only land on the
+    /// dialog they actually saw.
+    #[serde(default)]
+    expect_fingerprint: Option<String>,
 }
 #[derive(Deserialize)]
 struct AgentStop {
@@ -939,6 +947,10 @@ struct ConfigSet {
     auto_continue: Option<bool>,
     #[serde(default)]
     auto_continue_message: Option<String>,
+    #[serde(default)]
+    session_naming: Option<bool>,
+    #[serde(default)]
+    merge_needs_approval: Option<bool>,
     #[serde(default)]
     default_agent: Option<String>,
     #[serde(default)]
@@ -1638,7 +1650,20 @@ pub async fn dispatch(
     ) {
         *sess.last_interaction.lock().await = Some(std::time::Instant::now());
     }
+    // The connection's role decides what it may call, before any handler runs.
+    if method == "client.identify" {
+        return crate::roles::identify(ctx, sess, params).await;
+    }
+    if let crate::roles::Gate::Respond(value) =
+        crate::roles::gate(ctx, sess, method, params.as_ref()).await?
+    {
+        return Ok(value);
+    }
     match method {
+        "pending_approval.list" => crate::approvals::list(ctx, params),
+        "pending_approval.get" => crate::approvals::get(ctx, params),
+        "pending_approval.approve" => crate::approvals::approve(ctx, sess, params).await,
+        "pending_approval.reject" => crate::approvals::reject(ctx, params),
         // `socket` ages out local watcher ownership before this acknowledgement so daemon
         // notifications resume during a full-screen attach.
         "watcher.park" => to_value(()),
@@ -1656,6 +1681,9 @@ pub async fn dispatch(
             if let Some(w) = ctx.watcher.lock().await.as_mut() {
                 let _ = w.watch_path(&repo.path);
             }
+            // The new repo's lanes belong in the very next fleet read, not the one after the
+            // cached overlay expires.
+            ctx.invalidate_overlay().await;
             ctx.broadcast(crate::pubsub::topic::REPO_ADDED, json!({ "repo": repo }));
 
             let indexer = Indexer::new(ctx.store.clone(), ctx.registry.clone());
@@ -1720,6 +1748,7 @@ pub async fn dispatch(
                 }
             }
             ctx.registry.remove(p.repo_id).await.map_err(internal)?;
+            ctx.invalidate_overlay().await;
             ctx.broadcast(
                 crate::pubsub::topic::REPO_REMOVED,
                 json!({ "repo_id": p.repo_id }),
@@ -2128,12 +2157,12 @@ pub async fn dispatch(
             Ok(Value::Null)
         }
 
-        "lane.list" => to_value(lanes_with_agents(ctx).await?),
+        "lane.list" => to_value(lanes_with_agents_prompt(ctx).await?),
         "lane.get" => {
             let p: LaneId = parse(params)?;
             // Scanning one lane costs the same as scanning the fleet, so share `lane.list`'s
             // coalesced snapshot. A lane newer than it falls back; `lane.create` invalidates.
-            let fresh = lanes_with_agents(ctx)
+            let fresh = lanes_with_agents_prompt(ctx)
                 .await?
                 .into_iter()
                 .find(|lane| lane.id == p.lane_id);
@@ -2479,17 +2508,17 @@ pub async fn dispatch(
             let p: FileWrite = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let Some(target) = crate::files::worktree_path_allowed(&root, &p.path) else {
-                return Err(RpcError::invalid_params("path escapes the worktree root"));
-            };
+            let path = p.path.clone();
             let content = p.content.clone();
             let expected = p.expected_mtime_ms;
-            let result = tokio::task::spawn_blocking(move || {
-                crate::files::write_file(&target, &content, expected)
+            let result = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
+                let Some(target) = crate::files::worktree_path_allowed(&root, &path) else {
+                    return Err(RpcError::invalid_params("path escapes the worktree root"));
+                };
+                crate::files::write_file(&target, &content, expected).map_err(file_write_error)
             })
             .await
-            .map_err(internal)?
-            .map_err(file_write_error)?;
+            .map_err(internal)??;
             ctx.invalidate_file_index(p.lane_id).await;
             ctx.broadcast(
                 "event.file.changed",
@@ -2558,7 +2587,7 @@ pub async fn dispatch(
             let p: FileCreate = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
                 crate::files::create_file_or_dir(&root, &p.path, p.is_dir)
             })
             .await
@@ -2581,7 +2610,7 @@ pub async fn dispatch(
             let p: FileRename = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
                 crate::files::rename_path(&root, &p.from, &p.to)
             })
             .await
@@ -2605,7 +2634,7 @@ pub async fn dispatch(
             let p: FileDelete = parse(params)?;
             let lane = ctx.lanes.get(p.lane_id).await.map_err(internal)?;
             let root = lane.worktree.path.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let res = crate::disk_guard::run_blocking_in_folder(root.clone(), move || {
                 crate::files::delete_path(&root, &p.path, p.recursive)
             })
             .await
@@ -3427,6 +3456,12 @@ pub async fn dispatch(
                 if let Some(m) = p.auto_continue_message {
                     cfg.auto_continue_message = m;
                 }
+                if let Some(b) = p.session_naming {
+                    cfg.session_naming = b;
+                }
+                if let Some(b) = p.merge_needs_approval {
+                    cfg.repomind.merge_needs_approval = b;
+                }
                 if let Some(d) = p.default_agent {
                     cfg.default_agent = Some(d);
                 }
@@ -3625,6 +3660,13 @@ pub async fn dispatch(
             let is_controller =
                 ctx.store.controller_lane().await.map_err(internal)? == Some(p.lane_id);
             if is_controller {
+                // Starting the orchestrator is local-only, and a controller is the orchestrator by
+                // another name: the full fleet catalog, in autonomous mode.
+                if matches!(sess.kind, crate::conn::ConnKind::Remote { .. }) {
+                    return Err(RpcError::invalid_params(
+                        "a controller can only be started from the computer running Repomon",
+                    ));
+                }
                 let caller_lane = match &p.identity_token {
                     Some(token) => Some(
                         ctx.store
@@ -3645,16 +3687,20 @@ pub async fn dispatch(
                 let max = ctx.config.read().await.repomind.max_controllers;
                 let backend = ctx.backend.clone();
                 let lane = p.lane_id;
+                // A listing that failed is not zero controllers. Counting it as zero would wave
+                // a spawn past the cap exactly when the machine is too busy to answer.
                 let running = tokio::task::spawn_blocking(move || {
-                    backend
-                        .list_windows()
-                        .map(|windows| {
-                            repomon_core::TmuxRuntime::lane_windows_in(&windows, lane).len()
-                        })
-                        .unwrap_or(0)
+                    backend.list_windows().map(|windows| {
+                        repomon_core::TmuxRuntime::lane_windows_in(&windows, lane).len()
+                    })
                 })
                 .await
-                .map_err(internal)?;
+                .map_err(internal)?
+                .map_err(|error| {
+                    internal(format!(
+                        "cannot count running controllers, so the cap cannot be checked: {error}"
+                    ))
+                })?;
                 if let Some(refusal) = controller_cap_refusal(running, max) {
                     return Err(RpcError::invalid_params(refusal));
                 }
@@ -3687,8 +3733,15 @@ pub async fn dispatch(
                 {
                     (cmd, AgentKind::ClaudeCode)
                 } else {
-                    let k = AgentKind::from_kind_str(&p.agent);
-                    (k.command().to_string(), k)
+                    match AgentKind::from_kind_str(&p.agent) {
+                        AgentKind::Other(name) => {
+                            let command =
+                                unregistered_agent_command(&name, &sess.kind, &sess.role())?
+                                    .to_string();
+                            (command, AgentKind::Other(name))
+                        }
+                        k => (k.command().to_string(), k),
+                    }
                 }
             };
             // Apply backend-specific launch options without changing the command when no options
@@ -3736,12 +3789,54 @@ pub async fn dispatch(
                 .await
                 .map_err(internal)?;
             let token_for_fingerprint = identity_token.clone();
+            // A controller's bridge also gets the credential that makes the daemon serve it as
+            // the controller. Every other lane gets the variable set empty, so nothing inherited
+            // from the daemon's own environment can stand in for one.
+            let controller_token = if is_controller {
+                match ctx
+                    .store
+                    .create_controller_credential(
+                        Some(p.lane_id),
+                        None,
+                        crate::roles::DEFAULT_CONTROLLER_MAX_ACTIONS,
+                        false,
+                    )
+                    .await
+                {
+                    Ok(token) => token,
+                    Err(error) => {
+                        let _ = ctx
+                            .store
+                            .revoke_mcp_identity_for_window(expected_window.clone())
+                            .await;
+                        return Err(internal(error));
+                    }
+                }
+            } else {
+                String::new()
+            };
+            let controller_token_for_bind = controller_token.clone();
             let socket = {
                 let config = ctx.config.read().await;
                 repomon_core::config::socket_path(&config)
             };
             let command = if matches!(kind, AgentKind::ClaudeCode | AgentKind::Codex) {
-                let mcp_config = write_agent_mcp_config(&expected_window).map_err(internal)?;
+                let mcp_config = match write_agent_mcp_config(&expected_window) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        let _ = ctx
+                            .store
+                            .revoke_mcp_identity_for_window(expected_window.clone())
+                            .await;
+                        if !controller_token_for_bind.is_empty() {
+                            let _ = ctx
+                                .store
+                                .revoke_controller_credential(controller_token_for_bind)
+                                .await;
+                        }
+                        return Err(internal(error));
+                    }
+                };
                 attach_agent_mcp(plan.command, &kind, &mcp_config)
             } else {
                 plan.command
@@ -3764,15 +3859,30 @@ pub async fn dispatch(
                 ),
                 ("REPOMON_MCP_MODE".into(), mcp_mode.into()),
                 ("REPOMON_MCP_IDENTITY_TOKEN".into(), identity_token),
+                (crate::roles::CONTROLLER_TOKEN_ENV.into(), controller_token),
             ]);
-            configure_backend_mcp(&kind, &mut spec, boot.as_deref()).map_err(internal)?;
+            if let Err(error) = configure_backend_mcp(&kind, &mut spec, boot.as_deref()) {
+                remove_agent_mcp_config(&expected_window);
+                let _ = ctx
+                    .store
+                    .revoke_mcp_identity_for_window(expected_window.clone())
+                    .await;
+                if !controller_token_for_bind.is_empty() {
+                    let _ = ctx
+                        .store
+                        .revoke_controller_credential(controller_token_for_bind)
+                        .await;
+                }
+                return Err(internal(error));
+            }
             let inject = plan.effort_inject;
             spec = crate::spawn_input::task_spec(spec, &kind, task.as_deref());
             let tmux = ctx.backend.clone();
             let lane = p.lane_id;
             let kind_str = kind.as_str().into_owned();
             let delivery_kind = kind.clone();
-            let spawned = tokio::task::spawn_blocking(
+            let cleanup_spec = spec.clone();
+            let spawned = match tokio::task::spawn_blocking(
                 move || -> repomon_core::Result<(String, Vec<String>)> {
                     let window = tmux.spawn_for_launch(lane, &spec)?;
                     let _ = tmux.set_window_agent_kind(&window, &kind_str);
@@ -3786,37 +3896,126 @@ pub async fn dispatch(
                     let warnings = match result {
                         Ok(warnings) => warnings,
                         Err(error) => {
-                            if let Err(cleanup) = tmux.kill_named(&window) {
-                                tracing::warn!(%window, %cleanup, "failed launch cleanup failed");
+                            // The launch check failed, which on a starved machine may only mean
+                            // a probe timed out. Ask once more, and tear the window down (and,
+                            // below, revoke its identity) only when it is confirmed dead.
+                            let recheck = tmux.window_is_alive(&window);
+                            match after_failed_launch_check(&recheck) {
+                                FailedLaunch::TearDown => {
+                                    if let Err(cleanup) = tmux.kill_named(&window) {
+                                        tracing::warn!(%window, %cleanup, "failed launch cleanup failed");
+                                    }
+                                    return Err(error);
+                                }
+                                FailedLaunch::Keep => {
+                                    // The check may have stopped before releasing the
+                                    // startup-only output retention. Left on, the window would
+                                    // outlive its agent and keep reading as a live one.
+                                    if let Err(release) = tmux.finish_launch(&window) {
+                                        tracing::warn!(%window, %release, "could not release launch retention");
+                                    }
+                                    tracing::warn!(
+                                        %window,
+                                        %error,
+                                        recheck = ?recheck.as_ref().map_err(ToString::to_string),
+                                        "launch check failed but the window is not confirmed dead; keeping it"
+                                    );
+                                    vec![format!(
+                                        "Agent started, but its launch could not be verified: {error} Inspect the agent before relying on it."
+                                    )]
+                                }
                             }
-                            return Err(error);
                         }
                     };
                     Ok((window, warnings))
                 },
             )
             .await
-            .map_err(internal)?;
-            let (window, spawn_warnings) = match spawned {
-                Ok((window, warnings)) if window == expected_window => (window, warnings),
-                Ok((window, _)) => {
+            {
+                Ok(res) => res,
+                Err(error) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    remove_agent_mcp_config(&expected_window);
                     let _ = ctx
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
                         .await;
+                    if !controller_token_for_bind.is_empty() {
+                        let _ = ctx
+                            .store
+                            .revoke_controller_credential(controller_token_for_bind)
+                            .await;
+                    }
+                    return Err(internal(error));
+                }
+            };
+            let (window, spawn_warnings) = match spawned {
+                Ok((window, warnings)) if window == expected_window => (window, warnings),
+                Ok((window, _)) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    remove_agent_mcp_config(&expected_window);
+                    let _ = ctx
+                        .store
+                        .revoke_mcp_identity_for_window(expected_window.clone())
+                        .await;
+                    if !controller_token_for_bind.is_empty() {
+                        let _ = ctx
+                            .store
+                            .revoke_controller_credential(controller_token_for_bind)
+                            .await;
+                    }
+                    // The agent came up under a name its identity and bridge config were not
+                    // written for. Left running it would be live but untracked.
+                    crate::reap::kill_and_forget(ctx, &window).await;
                     return Err(internal(format!(
                         "spawn allocated {window}, expected {expected_window}"
                     )));
                 }
                 Err(error) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    remove_agent_mcp_config(&expected_window);
                     tracing::error!(lane_id = p.lane_id, agent = %p.agent, window = %expected_window, %error, "agent.spawn failed");
                     let _ = ctx
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
                         .await;
+                    if !controller_token_for_bind.is_empty() {
+                        let _ = ctx
+                            .store
+                            .revoke_controller_credential(controller_token_for_bind)
+                            .await;
+                    }
                     return Err(internal(error));
                 }
             };
+            if !controller_token_for_bind.is_empty() {
+                if let Err(error) = ctx
+                    .store
+                    .set_controller_credential_window(
+                        controller_token_for_bind.clone(),
+                        window.clone(),
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        %window,
+                        %error,
+                        "could not bind the controller credential to its window; rolling back spawn"
+                    );
+                    let _ = ctx
+                        .store
+                        .revoke_controller_credential(controller_token_for_bind)
+                        .await;
+                    let _ = ctx
+                        .store
+                        .revoke_mcp_identity_for_window(window.clone())
+                        .await;
+                    remove_agent_mcp_config(&expected_window);
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    crate::reap::kill_and_forget(ctx, &window).await;
+                    return Err(internal(error));
+                }
+            }
             if let Ok(Some(fingerprint)) = tokio::task::spawn_blocking({
                 let backend = ctx.backend.clone();
                 let window = window.clone();
@@ -3845,6 +4044,7 @@ pub async fn dispatch(
             }
             let label_key = managed_session_key(&window);
             reset_managed_session_labels(ctx, &label_key).await;
+            ctx.naming.forget(&label_key);
             if let Some(prompt) = naming_prompt {
                 schedule_local_naming(ctx, label_key, prompt);
             }
@@ -3873,6 +4073,13 @@ pub async fn dispatch(
             // Take over an agent running in another terminal and resume its exact backend session.
             // Omitting `agent` preserves the original Claude-only RPC behavior.
             let mut p: AgentAdopt = parse(params)?;
+            let is_controller =
+                ctx.store.controller_lane().await.map_err(internal)? == Some(p.lane_id);
+            if is_controller && matches!(sess.kind, crate::conn::ConnKind::Remote { .. }) {
+                return Err(RpcError::invalid_params(
+                    "a controller can only be started or adopted from the computer running Repomon",
+                ));
+            }
             let backend = ctx.backend.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || backend.maintain_socket())
                 .await
@@ -3920,6 +4127,15 @@ pub async fn dispatch(
             }
             let session_id = p.session_id.clone();
             let adopt_kind = kind.clone();
+            // A custom agent is re-launched with the command it is registered under. The name
+            // itself is only ever run for the local operator, and only as a plain program.
+            let custom_program = match &kind {
+                AgentKind::Other(name) => Some(match customs.get(name) {
+                    Some(command) => command.clone(),
+                    None => unregistered_agent_command(name, &sess.kind, &sess.role())?.to_string(),
+                }),
+                _ => None,
+            };
             let mut spec = tokio::task::spawn_blocking(move || match adopt_kind {
                 AgentKind::ClaudeCode => {
                     let (config_dir, resume) = match &session_id {
@@ -3976,10 +4192,10 @@ pub async fn dispatch(
                     cwd: path,
                     env: Vec::new(),
                 },
-                AgentKind::Other(ref cmd) => {
+                AgentKind::Other(_) => {
                     // Custom agent: re-launch the configured command. No session-resume support.
                     SpawnSpec {
-                        program: cmd.clone(),
+                        program: custom_program.unwrap_or_default(),
                         args: Vec::new(),
                         cwd: path,
                         env: Vec::new(),
@@ -4036,6 +4252,7 @@ pub async fn dispatch(
                 ),
                 ("REPOMON_MCP_MODE".into(), "agent".into()),
                 ("REPOMON_MCP_IDENTITY_TOKEN".into(), token),
+                (crate::roles::CONTROLLER_TOKEN_ENV.into(), String::new()),
             ]);
             // Adopt resumes a session that already has its own context; only a fresh spawn is
             // handed the boot document.
@@ -4057,6 +4274,7 @@ pub async fn dispatch(
                         .store
                         .revoke_mcp_identity_for_window(expected_window.clone())
                         .await;
+                    crate::reap::kill_and_forget(ctx, &window).await;
                     return Err(internal(format!(
                         "adopt allocated {window}, expected {expected_window}"
                     )));
@@ -4152,9 +4370,7 @@ pub async fn dispatch(
             let opts = CaptureOpts {
                 last_lines: p.lines,
             };
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             if p.include_state {
                 // Retry captures crossed by raw PTY output so the repaint has an exact stream
                 // cursor; clients discard queued chunks through that cursor.
@@ -4214,7 +4430,7 @@ pub async fn dispatch(
             let p: AgentInput = parse(params)?;
             let tmux = ctx.backend.clone();
             let (lane, text, enter) = (p.lane_id, p.text, p.enter);
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let pending = if enter {
                 crate::transcript::prepare_input(ctx, lane, &window, &text).await
             } else {
@@ -4241,7 +4457,7 @@ pub async fn dispatch(
             let p: AgentSignal = parse(params)?;
             let tmux = ctx.backend.clone();
             let (lane, key) = (p.lane_id, p.key);
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let win = window.clone();
             tokio::task::spawn_blocking(move || tmux.send_key_named(&win, &key))
                 .await
@@ -4254,7 +4470,7 @@ pub async fn dispatch(
             let p: AgentKey = parse(params)?;
             let tmux = ctx.backend.clone();
             let (lane, key, literal) = (p.lane_id, p.key, p.literal);
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let win = window.clone();
             tokio::task::spawn_blocking(move || {
                 if literal {
@@ -4274,10 +4490,7 @@ pub async fn dispatch(
             // client cannot stop another client's watch.
             let p: AgentWatchBytes = parse(params)?;
             if p.on {
-                let window = p
-                    .window
-                    .clone()
-                    .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+                let window = lane_window(p.lane_id, p.window.clone())?;
                 let stream = crate::bytes_stream::watch(
                     ctx.backend.clone(),
                     ctx.events.clone(),
@@ -4331,9 +4544,7 @@ pub async fn dispatch(
         "agent.prompt" => {
             let p: AgentPrompt = parse(params)?;
             let tmux = ctx.backend.clone();
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             let win = window.clone();
             let (dialog, sub, spinner, quota) = tokio::task::spawn_blocking(move || {
                 tmux.capture_named(&win, CaptureOpts::last(45)).map(|pane| {
@@ -4377,9 +4588,7 @@ pub async fn dispatch(
         "agent.answer" => {
             let p: AgentAnswer = parse(params)?;
             let tmux = ctx.backend.clone();
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             // Re-capture and verify before sending anything: the dialog the client saw may have
             // been answered, replaced, or scrolled away since. Never steer a pane blind.
             let win = window.clone();
@@ -4404,25 +4613,37 @@ pub async fn dispatch(
                     data: Some(json!({ "dialog": Value::Null })),
                 });
             };
-            if let Some(expect) = &p.expect_summary {
-                if *expect != dialog.summary() {
-                    ctx.prompt_cache.lock().await.insert(
-                        window,
-                        (
-                            std::time::Instant::now(),
-                            None,
-                            Some(dialog.clone()),
-                            None,
-                            None,
-                            None,
-                        ),
-                    );
-                    return Err(RpcError {
-                        code: DIALOG_CHANGED,
-                        message: "dialog changed".into(),
-                        data: Some(json!({ "dialog": dialog })),
-                    });
-                }
+            let summary_changed = p
+                .expect_summary
+                .as_ref()
+                .is_some_and(|expect| *expect != dialog.summary());
+            let fingerprint_changed = p
+                .expect_fingerprint
+                .as_ref()
+                .is_some_and(|expect| *expect != dialog.fingerprint);
+            if summary_changed || fingerprint_changed {
+                ctx.prompt_cache.lock().await.insert(
+                    window,
+                    (
+                        std::time::Instant::now(),
+                        None,
+                        Some(dialog.clone()),
+                        None,
+                        None,
+                        None,
+                    ),
+                );
+                let message = if fingerprint_changed && !summary_changed {
+                    "dialog changed: the dialog on screen is not the one expected \
+                     (fingerprint mismatch)"
+                } else {
+                    "dialog changed"
+                };
+                return Err(RpcError {
+                    code: DIALOG_CHANGED,
+                    message: message.into(),
+                    data: Some(json!({ "dialog": dialog })),
+                });
             }
             if p.choice >= dialog.options.len() {
                 return Err(RpcError::invalid_params(format!(
@@ -4451,8 +4672,15 @@ pub async fn dispatch(
         }
         "agent.stop" => {
             let p: AgentStop = parse(params)?;
+            let is_controller =
+                ctx.store.controller_lane().await.map_err(internal)? == Some(p.lane_id);
+            if is_controller && matches!(sess.kind, crate::conn::ConnKind::Remote { .. }) {
+                return Err(RpcError::invalid_params(
+                    "a controller can only be stopped from the computer running Repomon",
+                ));
+            }
             let lane = p.lane_id;
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             // Reconcile liveness immediately after killing the window so the next lane.get cannot
             // revive it from the vanish debounce.
             crate::reap::kill_and_forget(ctx, &window).await;
@@ -4461,12 +4689,13 @@ pub async fn dispatch(
                 .revoke_mcp_identity_for_window(window.clone())
                 .await;
             let tmux = ctx.backend.clone();
-            let remaining = tokio::task::spawn_blocking(move || {
-                tmux.windows_for(lane).unwrap_or_default().len()
-            })
-            .await
-            .unwrap_or(0);
-            if remaining == 0 {
+            // Only a listing that succeeded and shows no window left clears the lane's recorded
+            // window. A failed listing says nothing, and the record is durable.
+            let remaining = tokio::task::spawn_blocking(move || tmux.windows_for(lane))
+                .await
+                .ok()
+                .and_then(|listed| listed.ok());
+            if remaining.is_some_and(|windows| windows.is_empty()) {
                 let _ = ctx.store.set_lane_tmux_window(p.lane_id, None).await;
             }
             ctx.broadcast(
@@ -4486,17 +4715,18 @@ pub async fn dispatch(
         "agent.target" => {
             let p: AgentTarget = parse(params)?;
             let tmux = ctx.backend.clone();
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             // Restore client-follow before a real terminal attaches; the mediated TUI returns the
             // window to manual sizing on return.
             let w = window.clone();
+            // A listing that failed is an error, not "unavailable": a client told the window is
+            // gone drops the pane of an agent that is still running.
             let available = tokio::task::spawn_blocking(move || {
                 let _ = tmux.follow_client_named(&w);
                 tmux.has_named(&w)
             })
             .await
+            .map_err(internal)?
             .map_err(internal)?;
             let target = ctx.backend.exact_target_named(&window);
             let attach = attach_json(&*ctx.backend, &target);
@@ -4517,9 +4747,7 @@ pub async fn dispatch(
             // Respect viewport ownership and return the authoritative grid even when refusing a
             // resize, so clients render at the shared size.
             let p: AgentResize = parse(params)?;
-            let window = p
-                .window
-                .unwrap_or_else(|| TmuxRuntime::window_name(p.lane_id));
+            let window = lane_window(p.lane_id, p.window)?;
             let now = std::time::Instant::now();
             let caller = sess_snapshot(sess).await;
             let others = other_session_snapshots(ctx, sess.id).await;
@@ -4547,7 +4775,7 @@ pub async fn dispatch(
             let p: AgentScroll = parse(params)?;
             let tmux = ctx.backend.clone();
             let lane = p.lane_id;
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let (up, ticks, col, row) = (p.up, p.ticks.min(40), p.col, p.row);
             // Only forward to a full-screen agent (alternate screen) - it owns its scrollback, so
             // it can scroll itself. A plain shell would just get junk on its command line; the
@@ -4605,11 +4833,13 @@ pub async fn dispatch(
             let path = ctx.lanes.focus(p.lane_id).await.map_err(internal)?;
             let prefix = format!("term-{}-", p.lane_id);
             let tmux = ctx.backend.clone();
-            // Next free sequence for this lane's terminals.
+            // Next free sequence for this lane's terminals. A listing that failed must fail the
+            // open: numbering from an empty list restarts at 1 and collides with a live shell.
             let existing = {
                 let t = tmux.clone();
-                tokio::task::spawn_blocking(move || t.list_windows().unwrap_or_default())
+                tokio::task::spawn_blocking(move || t.list_windows())
                     .await
+                    .map_err(internal)?
                     .map_err(internal)?
             };
             let next = existing
@@ -4637,8 +4867,11 @@ pub async fn dispatch(
             let p: LaneId = parse(params)?;
             let prefix = format!("term-{}-", p.lane_id);
             let tmux = ctx.backend.clone();
-            let wins = tokio::task::spawn_blocking(move || tmux.list_windows().unwrap_or_default())
+            // An error, never an empty list: a client that is told there are no terminals
+            // unmounts every shell pane it has open.
+            let wins = tokio::task::spawn_blocking(move || tmux.list_windows())
                 .await
+                .map_err(internal)?
                 .map_err(internal)?;
             let mut terms: Vec<String> = wins
                 .into_iter()
@@ -4651,8 +4884,10 @@ pub async fn dispatch(
             // Every lane's open plain terminals - what the Grid tiles. Fleet-wide (unlike
             // `terminal.list`) so one call covers every visible lane.
             let tmux = ctx.backend.clone();
-            let wins = tokio::task::spawn_blocking(move || tmux.list_windows().unwrap_or_default())
+            // As in `terminal.list`: a failed listing is an error, not "no terminals".
+            let wins = tokio::task::spawn_blocking(move || tmux.list_windows())
                 .await
+                .map_err(internal)?
                 .map_err(internal)?;
             let mut terms: Vec<Value> = wins
                 .into_iter()
@@ -4683,6 +4918,7 @@ pub async fn dispatch(
             let id = p.id.clone();
             let available = tokio::task::spawn_blocking(move || tmux.has_named(&id))
                 .await
+                .map_err(internal)?
                 .map_err(internal)?;
             let target = ctx.backend.target_named(&p.id);
             let attach = attach_json(&*ctx.backend, &target);
@@ -4777,19 +5013,27 @@ pub async fn dispatch(
             // Serialize the store mutation and the cache rebuild together (see
             // `Ctx::remote_mutate_lock`): a concurrent `remote.revoke` must not interleave a stale
             // refresh between our write and rebuild and resurrect a revoked token.
-            let dev = {
+            let pairing = {
                 let _guard = ctx.remote_mutate_lock.lock().await;
-                let dev = ctx
+                let pairing = ctx
                     .store
                     .remote_device_pair(&p.name)
                     .await
                     .map_err(internal)?;
-                // Refresh the auth cache so the freshly minted token authenticates immediately.
+                // Refresh the auth cache so the freshly minted token authenticates immediately
+                // and, on a rotation, the replaced one stops.
                 refresh_remote_tokens(ctx).await?;
-                dev
+                pairing
             };
-            let url = remote_pair_url(ctx, &dev).await;
-            Ok(json!({ "name": dev.name, "token": dev.token, "url": url }))
+            // The store keeps only the token's hash, so this response is the one time the token is
+            // shown. Re-pairing an existing name therefore rotates it (`rotated: true`).
+            let url = remote_pair_url(ctx, &pairing.device.name, &pairing.token).await;
+            Ok(json!({
+                "name": pairing.device.name,
+                "token": pairing.token,
+                "url": url,
+                "rotated": pairing.rotated,
+            }))
         }
         "remote.devices" => {
             let devices = ctx.store.remote_device_list().await.map_err(internal)?;
@@ -4827,6 +5071,11 @@ pub async fn dispatch(
         }
         "push.register" => {
             let p: PushDevice = parse(params)?;
+            if !crate::push::valid_device_token(&p.device_token) {
+                return Err(RpcError::invalid_params(
+                    "device_token must be 64 to 200 hexadecimal characters",
+                ));
+            }
             ctx.store
                 .register_device(p.device_token)
                 .await
@@ -4880,7 +5129,21 @@ pub async fn dispatch(
             // per repo and measured 16.8 s on the operator's machine, with every other request on
             // that connection queued behind it.
             let repos = ctx.store.list_repos().await.map_err(internal)?.len();
-            let lanes = ctx.store.list_lane_meta().await.map_err(internal)?.len();
+            // The lanes of the fleet as last published, which is what `lane.list` answers with.
+            // Not the stored lane rows: a deleted lane keeps its row, because history and usage
+            // records refer to its id, so that count only ever grows (1480 against 83 listed
+            // lanes on one machine). Before the first fleet read there is nothing published, and
+            // the rows are the only number to hand without building the fleet.
+            let published = ctx
+                .overlay_cache
+                .lock()
+                .await
+                .last_known()
+                .map(|(_, lanes)| lanes.len());
+            let lanes = match published {
+                Some(lanes) => lanes,
+                None => ctx.store.list_lane_meta().await.map_err(internal)?.len(),
+            };
             let db_size = ctx
                 .db_path
                 .as_ref()
@@ -5212,8 +5475,11 @@ pub async fn dispatch(
             for candidate in adopt_candidates {
                 let tmux = ctx.backend.clone();
                 let probe = candidate.clone();
+                // Not knowing is a reason to stop, not to start: a second controller beside one
+                // that survived is worse than a start that has to be asked for again.
                 let exists = tokio::task::spawn_blocking(move || tmux.has_named(&probe))
                     .await
+                    .map_err(internal)?
                     .map_err(internal)?;
                 if exists {
                     adopted = Some(candidate);
@@ -5243,6 +5509,18 @@ pub async fn dispatch(
             }
             let socket = repomon_core::config::socket_path(&*ctx.config.read().await);
             let base = orchestrator_base_command(&agent, &customs);
+            // The credential the controller's bridge presents so the daemon serves it the fleet
+            // catalog. Its window is bound once the window exists, below.
+            let controller_token = ctx
+                .store
+                .create_controller_credential(
+                    Some(home.lane_id),
+                    None,
+                    crate::roles::DEFAULT_CONTROLLER_MAX_ACTIONS,
+                    false,
+                )
+                .await
+                .map_err(internal)?;
             let (command, session_id) = match backend {
                 crate::OrchestratorBackend::Claude => {
                     // Build the MCP config file that points the orchestrator's `claude` at the
@@ -5318,13 +5596,39 @@ pub async fn dispatch(
                 // Clear inherited worker identity so a controller started from an agent shell
                 // cannot send fleet mail as that worker.
                 ("REPOMON_MCP_IDENTITY_TOKEN".into(), String::new()),
+                (
+                    crate::roles::CONTROLLER_TOKEN_ENV.into(),
+                    controller_token.clone(),
+                ),
             ]);
             let tmux = ctx.backend.clone();
             let lane_id = home.lane_id;
-            let window = tokio::task::spawn_blocking(move || tmux.spawn(lane_id, &spec))
+            let cleanup_spec = spec.clone();
+            let spawned = tokio::task::spawn_blocking(move || tmux.spawn(lane_id, &spec))
                 .await
-                .map_err(internal)?
-                .map_err(internal)?;
+                .map_err(|e| {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    internal(e)
+                })?;
+            let window = match spawned {
+                Ok(window) => window,
+                Err(error) => {
+                    repomon_core::agent::tmux::cleanup_secret_env_for_spec(&cleanup_spec);
+                    let _ = ctx
+                        .store
+                        .revoke_controller_credential(controller_token)
+                        .await;
+                    return Err(internal(error));
+                }
+            };
+            // Bound to its window, the credential is revoked with it when the window is stopped.
+            if let Err(error) = ctx
+                .store
+                .set_controller_credential_window(controller_token, window.clone())
+                .await
+            {
+                tracing::warn!(%window, %error, "could not bind the controller credential to its window");
+            }
             // The lane owns the window now, so the store must know it: that is what lets a later
             // daemon adopt this controller instead of spawning a second one.
             let _ = ctx
@@ -5572,6 +5876,11 @@ pub async fn dispatch(
             let tmux = ctx.backend.clone();
             let kill = window.clone();
             let _ = tokio::task::spawn_blocking(move || tmux.kill_named(&kill)).await;
+            // The controller's credential goes with its window.
+            let _ = ctx
+                .store
+                .revoke_mcp_identity_for_window(window.clone())
+                .await;
 
             ctx.last_good_windows
                 .lock()
@@ -5600,6 +5909,7 @@ pub async fn dispatch(
                 tmux.has_named(&probe)
             })
             .await
+            .map_err(internal)?
             .map_err(internal)?;
             let target = ctx.backend.exact_target_named(&window);
             let attach = attach_json(&*ctx.backend, &target);
@@ -5826,7 +6136,7 @@ pub async fn dispatch(
         "supervision.nudge" => {
             let p: SupervisionNudge = parse(params)?;
             let lane = p.lane_id;
-            let window = p.window.unwrap_or_else(|| TmuxRuntime::window_name(lane));
+            let window = lane_window(lane, p.window)?;
             let text = match p.text {
                 Some(t) => t,
                 None => {
@@ -5911,6 +6221,34 @@ const RECENTLY_ACTIVE_SECS: i64 = 60;
 /// Coalesce burst requests for 500 ms while allowing ordinary client polls to see a fresh overlay.
 const OVERLAY_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// What one pane capture says about its agent: a pending dialog, running subagents, the spinner
+/// phrase, and a quota wall.
+type Sniff = (
+    Option<agent::prompt::PendingDialog>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The reading to fall back on while a window's sniff is being refreshed. An entry past its TTL
+/// is not fresh, but it beats nothing when the refresh fails; an entry taken under a different
+/// transcript status is not evidence about this one at all (see `sniff_cache_status_matches`).
+fn last_known_sniff(entry: Option<&crate::PromptCacheEntry>, status: AgentStatus) -> Sniff {
+    match entry {
+        Some((_, cached_status, dialog, subagent, spinner, quota))
+            if sniff_cache_status_matches(*cached_status, status) =>
+        {
+            (
+                dialog.clone(),
+                subagent.clone(),
+                spinner.clone(),
+                quota.clone(),
+            )
+        }
+        _ => (None, None, None, None),
+    }
+}
+
 /// A pane sniff captured for one transcript-derived status must not be reused after the base
 /// status changes. A direct `agent.prompt`/`agent.answer` capture has no base status and remains
 /// usable for all statuses; overlay captures record `Some(status)` and require an exact match.
@@ -5935,6 +6273,96 @@ pub(crate) async fn lanes_with_agents(ctx: &Ctx) -> Result<Vec<Lane>, RpcError> 
     lanes_with_agents_fresh(ctx).await
 }
 
+/// How long a fleet read waits on a recompute before it answers from the last published overlay.
+/// Well above an ordinary recompute (milliseconds), well below the 10 s a hung tmux call takes to
+/// run out its deadline.
+const OVERLAY_PROMPT_BUDGET: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// [`lanes_with_agents`] for the reads that only show the fleet (`lane.list`, `lane.get`): it
+/// answers within [`OVERLAY_PROMPT_BUDGET`] whenever any overlay has been published.
+///
+/// Stale-while-revalidate. A recompute that is not done within the budget keeps running in the
+/// background and publishes when it ends, and the read answers from the last published overlay
+/// meanwhile, even one a structural change has since invalidated. That overlay is the last state
+/// every agent was seen in, so a slow or hung probe delays news without ever reading as "the
+/// agent is gone"; the recompute itself still applies every last-known-good rule when its own
+/// probes fail. At most one background recompute exists at a time, and every recompute is
+/// serialized behind `overlay_flight`, so a wedged tmux holds one probe rather than one per poll.
+/// Before the first publish there is nothing to fall back on, and the read waits.
+pub(crate) async fn lanes_with_agents_prompt(ctx: &Arc<Ctx>) -> Result<Vec<Lane>, RpcError> {
+    lanes_with_agents_within(ctx, OVERLAY_PROMPT_BUDGET).await
+}
+
+async fn lanes_with_agents_within(
+    ctx: &Arc<Ctx>,
+    budget: std::time::Duration,
+) -> Result<Vec<Lane>, RpcError> {
+    {
+        let cache = ctx.overlay_cache.lock().await;
+        if let Some((t, lanes)) = cache.entry() {
+            if t.elapsed() < OVERLAY_TTL {
+                return Ok(lanes.clone());
+            }
+        }
+    }
+    // Subscribe before looking for a recompute, so one that ends in between still wakes us.
+    let mut round = ctx.overlay_round.subscribe();
+    let started = {
+        let mut refresh = ctx
+            .overlay_refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *refresh {
+            Some(started) => started,
+            None => {
+                let started = std::time::Instant::now();
+                *refresh = Some(started);
+                /// Ends the round however the recompute ends, a panic included: a round left
+                /// open would stop every later background recompute from starting.
+                struct RoundEnd(Arc<Ctx>);
+                impl Drop for RoundEnd {
+                    fn drop(&mut self) {
+                        *self
+                            .0
+                            .overlay_refresh
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = None;
+                        self.0.overlay_round.send_modify(|n| *n = n.wrapping_add(1));
+                    }
+                }
+                let end = RoundEnd(ctx.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = lanes_with_agents_fresh(&end.0).await {
+                        tracing::warn!("background overlay recompute failed: {}", e.message);
+                    }
+                    drop(end);
+                });
+                started
+            }
+        }
+    };
+    // The budget runs from when the recompute started, not from when this read joined it: one
+    // that has already outlasted it is slow, and a second reader waiting the whole budget again
+    // would only add latency.
+    let budget = budget.saturating_sub(started.elapsed());
+    let ended = tokio::time::timeout(budget, round.changed()).await.is_ok();
+    {
+        let cache = ctx.overlay_cache.lock().await;
+        // A round that ended published here unless it failed or lost a race with an invalidation.
+        if ended {
+            if let Some((_, lanes)) = cache.entry() {
+                return Ok(lanes.clone());
+            }
+        }
+        if let Some((_, lanes)) = cache.last_known() {
+            return Ok(lanes.clone());
+        }
+    }
+    // Nothing was ever published: there is no answer but a recompute. Run the strict path here,
+    // which waits its turn behind the one in flight and reports its error to this caller.
+    lanes_with_agents_fresh(ctx).await
+}
+
 /// Recompute the overlay from scratch and refresh the cache. Used by callers that must never read a
 /// stale snapshot - notably `notify_watch`, whose edge detection would miss a transition if two
 /// ticks reused the same cached list.
@@ -5952,6 +6380,7 @@ pub(crate) async fn lanes_with_agents_fresh(ctx: &Ctx) -> Result<Vec<Lane>, RpcE
     }
     let generation = ctx.overlay_cache.lock().await.generation();
     let mut lanes = ctx.lanes.list().await.map_err(internal)?;
+    mark_folders_not_answering(&mut lanes);
     overlay_agents(ctx, &mut lanes).await;
     ctx.overlay_cache
         .lock()
@@ -5960,47 +6389,138 @@ pub(crate) async fn lanes_with_agents_fresh(ctx: &Ctx) -> Result<Vec<Lane>, RpcE
     Ok(lanes)
 }
 
+/// Mark the lanes whose folder is known, right now, not to answer: a health probe of it is
+/// stuck, or a file request on it is still waiting. The listing itself only finds out when it
+/// next walks the worktree, and a worktree with cached state is not walked again for minutes, so
+/// without this a lane kept reading as current while every file request on it was refused.
+fn mark_folders_not_answering(lanes: &mut [Lane]) {
+    let stuck = repomon_core::fs_health::unresponsive();
+    for lane in lanes {
+        let folder = &lane.worktree.path;
+        if stuck.contains(folder) || crate::disk_guard::not_answering(folder) {
+            lane.state.last_known = true;
+        }
+    }
+}
+
+/// How long a fleet recompute waits for the first transcript scan after a start before it
+/// answers without the sessions.
+const FIRST_SCAN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The first transcript scan: the paths it covers and the task running it.
+pub(crate) type FirstScan<T> = Option<(Vec<std::path::PathBuf>, tokio::task::JoinHandle<T>)>;
+
+/// Wait up to `wait` for the first scan, starting it if no earlier call has. A scan that is not
+/// done stays in `slot` for the next call to wait on, so only one ever runs; one that is done
+/// leaves the slot and is returned with the paths it covered.
+async fn first_scan_within<T>(
+    slot: &mut FirstScan<T>,
+    wait: std::time::Duration,
+    start: impl FnOnce() -> (Vec<std::path::PathBuf>, tokio::task::JoinHandle<T>),
+) -> Option<(Vec<std::path::PathBuf>, Result<T, String>)> {
+    let (_, handle) = slot.get_or_insert_with(start);
+    let joined = tokio::time::timeout(wait, handle).await.ok()?;
+    let (paths, _) = slot.take()?;
+    Some((paths, joined.map_err(|e| e.to_string())))
+}
+
+/// Every lane's recent agent sessions, read from the transcripts on disk. Blocking.
+fn scan_lane_sessions(
+    paths: &[std::path::PathBuf],
+) -> Vec<Vec<repomon_core::agent::TranscriptSummary>> {
+    let within = chrono::Duration::hours(SESSION_WINDOW_HOURS);
+    let scan = |p: &std::path::PathBuf| {
+        // Catch a panic in one lane's transcript parse so it can't empty the whole batch
+        // (the outer join would otherwise return `Err` and drop every lane's sessions).
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut recent = agent::claude::summaries_for(p, within, MAX_SESSIONS_PER_LANE);
+            recent.extend(agent::opencode::summaries_for(
+                p,
+                within,
+                MAX_SESSIONS_PER_LANE,
+            ));
+            // Antigravity's last-conversation cwd map is not a window identity.
+            // Chat discovers its exported transcripts using unique pane evidence.
+            recent.sort_by_key(|summary| std::cmp::Reverse(summary.last_activity));
+            recent.truncate(MAX_SESSIONS_PER_LANE);
+            if recent.is_empty() {
+                agent::summary_for(p)
+                    .filter(|s| s.kind != AgentKind::Antigravity)
+                    .into_iter()
+                    .collect()
+            } else {
+                recent
+            }
+        }))
+        .unwrap_or_default()
+    };
+    // Split across a few threads. Once warm each lane costs a handful of `stat` calls, but
+    // the first scan after a start folds every lane's transcripts from the beginning, and
+    // one thread doing that for a large fleet kept the first fleet read waiting.
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(OVERLAY_SCAN_THREADS)
+        .min(paths.len().div_ceil(OVERLAY_SCAN_MIN_PER_THREAD))
+        .max(1);
+    if workers == 1 {
+        return paths.iter().map(scan).collect::<Vec<Vec<_>>>();
+    }
+    let scan = &scan;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = paths
+            .chunks(paths.len().div_ceil(workers))
+            .map(|chunk| scope.spawn(move || chunk.iter().map(scan).collect::<Vec<_>>()))
+            .collect();
+        handles
+            .into_iter()
+            // `scan` catches its own panics, so a join failure is not expected; if one
+            // happens anyway the whole batch fails and the last good sessions are reused.
+            .flat_map(|handle| handle.join().expect("lane scan thread"))
+            .collect::<Vec<Vec<_>>>()
+    })
+}
+
+/// The most threads one fleet scan spreads its lanes across.
+const OVERLAY_SCAN_THREADS: usize = 4;
+/// A thread is only worth starting for at least this many lanes.
+const OVERLAY_SCAN_MIN_PER_THREAD: usize = 8;
+
 async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     let paths: Vec<std::path::PathBuf> = lanes.iter().map(|l| l.worktree.path.clone()).collect();
     // All recently-active Claude sessions per worktree (one per transcript), so several
     // concurrent agents in one worktree each show up. Falls back to the generic monitor
     // (which also covers aider) when there's nothing recent from Claude.
     let scan_paths = paths.clone();
-    let fresh_sessions: Result<Vec<Vec<_>>, String> = match tokio::task::spawn_blocking(move || {
-        let within = chrono::Duration::hours(SESSION_WINDOW_HOURS);
-        paths
-            .iter()
-            .map(|p| {
-                // Catch a panic in one lane's transcript parse so it can't empty the whole batch
-                // (the outer join would otherwise return `Err` and drop every lane's sessions).
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut recent = agent::claude::summaries_for(p, within, MAX_SESSIONS_PER_LANE);
-                    recent.extend(agent::opencode::summaries_for(
-                        p,
-                        within,
-                        MAX_SESSIONS_PER_LANE,
-                    ));
-                    // Antigravity's last-conversation cwd map is not a window identity.
-                    // Chat discovers its exported transcripts using unique pane evidence.
-                    recent.sort_by_key(|summary| std::cmp::Reverse(summary.last_activity));
-                    recent.truncate(MAX_SESSIONS_PER_LANE);
-                    if recent.is_empty() {
-                        agent::summary_for(p)
-                            .filter(|s| s.kind != AgentKind::Antigravity)
-                            .into_iter()
-                            .collect()
-                    } else {
-                        recent
-                    }
-                }))
-                .unwrap_or_default()
-            })
-            .collect::<Vec<Vec<_>>>()
-    })
-    .await
-    {
-        Ok(v) => Ok(v),
-        Err(e) => Err(e.to_string()),
+    // The first scan after a start folds every lane's transcripts from the beginning, which on
+    // a large history takes many seconds. The fleet does not wait for it: lanes and live agent
+    // windows are answered now, and the sessions join them once the scan is in.
+    let cold = ctx.last_good_sessions.lock().await.is_empty();
+    let fresh_sessions: Result<Vec<Vec<_>>, String> = if cold {
+        let mut first = ctx.first_session_scan.lock().await;
+        let scanned = first_scan_within(&mut first, FIRST_SCAN_WAIT, || {
+            let paths = scan_paths.clone();
+            (
+                paths.clone(),
+                tokio::task::spawn_blocking(move || scan_lane_sessions(&paths)),
+            )
+        })
+        .await;
+        match scanned {
+            Some((scanned_paths, Ok(per_lane))) => {
+                // Filed by path: the fleet may have changed while the scan ran.
+                let mut last_good = ctx.last_good_sessions.lock().await;
+                for (path, sessions) in scanned_paths.into_iter().zip(per_lane) {
+                    last_good.insert(path, sessions);
+                }
+                Err("answered from the first scan".to_string())
+            }
+            Some((_, Err(e))) => Err(e),
+            None => Err("the first transcript scan is still running".to_string()),
+        }
+    } else {
+        tokio::task::spawn_blocking(move || scan_lane_sessions(&paths))
+            .await
+            .map_err(|e| e.to_string())
     };
     // On a scan-task failure, reuse the last-good per-worktree sessions rather than collapsing
     // every lane to empty (which detaches the TUI and fires stale notifications).
@@ -6034,15 +6554,9 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // successful empty result still clears them.
     let mut window_starts = HashMap::new();
     let fresh: Result<Vec<agent::WindowMeta>, String> =
-        match tokio::task::spawn_blocking(move || {
-            let windows = tmux.list_windows_meta()?;
-            let starts = windows
-                .iter()
-                .filter_map(|w| tmux.window_started_at(&w.name).map(|at| (w.wid, at)))
-                .collect();
-            Ok::<_, repomon_core::Error>((windows, starts))
-        })
-        .await
+        // One probe for the windows and their start times. Asking per window forked tmux once or
+        // twice for every agent on every overlay refresh.
+        match tokio::task::spawn_blocking(move || tmux.list_windows_meta_with_starts()).await
         {
             Ok(Ok((w, starts))) => {
                 window_starts = starts;
@@ -6085,6 +6599,26 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // transcript behind.
     let live = live_cwds_cached(ctx).await;
 
+    // Resolve worktree canonical paths off the async runtime and guarded by `fs_health` so a
+    // single hung drive can never wedge `overlay_flight` and stall every watcher.
+    let canonical_paths: Vec<Option<std::path::PathBuf>> = if live.is_some() {
+        let to_resolve: Vec<(std::path::PathBuf, bool)> = lanes
+            .iter()
+            .map(|l| (l.worktree.path.clone(), l.state.last_known))
+            .collect();
+        let resolved = tokio::task::spawn_blocking(move || lane_canonical_paths(&to_resolve)).await;
+        match resolved {
+            Ok(resolved) => resolved,
+            // No read was made: the last resolutions are still good.
+            Err(_) => lanes
+                .iter()
+                .map(|l| repomon_core::fs_health::last_canonical(&l.worktree.path))
+                .collect(),
+        }
+    } else {
+        vec![None; lanes.len()]
+    };
+
     // Usage-limit pauses (from the auto-continue watcher): when a managed lane is paused and
     // auto-continue is armed, its managed session shows as RateLimited with a resume time.
     let rate_limits = ctx.rate_limits.lock().await.clone();
@@ -6095,7 +6629,7 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
     // Per-lane binding candidates + their probe-window pools, resolved against pane
     // evidence and stamped as `@repomon_session` after the loop.
     let mut stamp_batches: Vec<StampBatch> = Vec::new();
-    for (lane, summaries) in lanes.iter_mut().zip(per_lane) {
+    for ((lane, summaries), canonical_path) in lanes.iter_mut().zip(per_lane).zip(canonical_paths) {
         // The lane's managed agent windows, in slot order. A window only exists while its
         // agent's process lives (tmux closes it on exit), so it doubles as proof of liveness
         // and as the routing target for keys/captures.
@@ -6104,11 +6638,10 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
         // Retain at least one transcript per live managed window even when the cached process count
         // has not seen a new agent.
         let alive = live.as_ref().and_then(|m| {
-            // A canonicalize failure (worktree path momentarily unreadable) must NOT degrade to a
-            // key miss → count 0 → `truncate(0)` that drops the lane's sessions. Skip filtering
-            // this tick instead (return None), like the probe-unavailable (`live == None`) path.
-            let key = lane.worktree.path.canonicalize().ok()?;
-            Some(m.get(&key).copied().unwrap_or(0))
+            // A canonicalize failure or hung drive must NOT degrade to a key miss -> count 0 ->
+            // `truncate(0)` that drops the lane's sessions. Skip filtering this tick instead.
+            let key = canonical_path.as_ref()?;
+            Some(m.get(key).copied().unwrap_or(0))
         });
         // Keep newest transcripts up to the live-process or managed-window count, with active
         // writes protecting sessions missed by a probe.
@@ -6445,12 +6978,10 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
         // Use a shorter sniff TTL for running sessions because a new permission dialog may not
         // appear in the transcript.
         const RUNNING_SNIFF_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
-        type Sniff = (
-            Option<agent::prompt::PendingDialog>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
+        // How long a reading stays available as the fallback for a capture that fails. It is
+        // never served as fresh past its TTL; it only stops one failed capture from erasing a
+        // dialog or a spinner and making a working agent read as idle.
+        const SNIFF_LAST_KNOWN: std::time::Duration = std::time::Duration::from_secs(30);
         let mut sniffs: Vec<Sniff> = Vec::with_capacity(candidates.len());
         let mut misses: Vec<usize> = Vec::new();
         {
@@ -6468,8 +6999,10 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
                     {
                         sniffs.push((p.clone(), sub.clone(), spin.clone(), quota.clone()))
                     }
-                    _ => {
-                        sniffs.push((None, None, None, None));
+                    stale => {
+                        // Refresh it below. Until that succeeds, the slot holds the last
+                        // reading for this same status rather than nothing.
+                        sniffs.push(last_known_sniff(stale, *status));
                         misses.push(idx);
                     }
                 }
@@ -6490,23 +7023,37 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
                 Option<String>,
                 Option<u64>,
             );
-            let fresh: Vec<FreshSniff> = tokio::task::spawn_blocking(move || {
+            // `None` is a capture that failed: no reading, which is not the same as a pane with
+            // nothing in it.
+            let fresh: Vec<Option<FreshSniff>> = tokio::task::spawn_blocking(move || {
+                let mut wedged = false;
                 miss_windows
                     .iter()
-                    .map(|w| match tmux.capture_named(w, CaptureOpts::last(45)) {
-                        Ok(pane) => {
-                            use std::hash::{Hash, Hasher};
-                            let mut h = std::collections::hash_map::DefaultHasher::new();
-                            pane.hash(&mut h);
-                            (
-                                agent::prompt::detect_dialog(&pane),
-                                agent::prompt::detect_subagent_running(&pane),
-                                agent::prompt::detect_active_spinner(&pane),
-                                agent::prompt::detect_quota_exhausted(&pane),
-                                Some(h.finish()),
-                            )
+                    .map(|w| {
+                        // Once one capture has run out its deadline the server is not answering;
+                        // waiting the same deadline again for every other pane would hold this
+                        // overlay for minutes.
+                        if wedged {
+                            return None;
                         }
-                        Err(_) => (None, None, None, None, None),
+                        match tmux.capture_named(w, CaptureOpts::last(45)) {
+                            Ok(pane) => {
+                                use std::hash::{Hash, Hasher};
+                                let mut h = std::collections::hash_map::DefaultHasher::new();
+                                pane.hash(&mut h);
+                                Some((
+                                    agent::prompt::detect_dialog(&pane),
+                                    agent::prompt::detect_subagent_running(&pane),
+                                    agent::prompt::detect_active_spinner(&pane),
+                                    agent::prompt::detect_quota_exhausted(&pane),
+                                    Some(h.finish()),
+                                ))
+                            }
+                            Err(error) => {
+                                wedged = matches!(error, repomon_core::Error::Timeout(_));
+                                None
+                            }
+                        }
                     })
                     .collect::<Vec<_>>()
             })
@@ -6515,7 +7062,12 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
             let now_utc = chrono::Utc::now();
             let mut cache = ctx.prompt_cache.lock().await;
             let mut seen = ctx.pane_seen.lock().await;
-            for (&i, (p, sub, spin, quota, hash)) in misses.iter().zip(fresh) {
+            for (&i, fresh) in misses.iter().zip(fresh) {
+                // A failed capture leaves both the slot's last reading and the cache entry (with
+                // its age) as they were, so the next overlay tries again.
+                let Some((p, sub, spin, quota, hash)) = fresh else {
+                    continue;
+                };
                 let window = &candidates[i].2;
                 cache.insert(
                     window.clone(),
@@ -6547,7 +7099,7 @@ async fn overlay_agents(ctx: &Ctx, lanes: &mut [Lane]) {
                 windows.iter().map(|w| w.name.as_str()).collect();
             let mut cache = ctx.prompt_cache.lock().await;
             cache.retain(|w, (t, _, _, _, _, _)| {
-                live.contains(w.as_str()) && t.elapsed() < SNIFF_TTL
+                live.contains(w.as_str()) && t.elapsed() < SNIFF_LAST_KNOWN
             });
             let mut seen = ctx.pane_seen.lock().await;
             seen.retain(|w, _| live.contains(w.as_str()));
@@ -6775,6 +7327,26 @@ pub(crate) fn transcript_status_reason(
     }
 }
 
+/// Each lane folder in the form the live-process map is keyed by, given each folder and whether
+/// its lane is shown as last known. Blocking.
+///
+/// A folder that has not answered yet, as on a busy machine, is not read: it keeps the form it
+/// was last resolved to, so its live agents are still counted and none drops off the list. Only
+/// a folder never resolved gets `None`, which skips the count for that lane this round. A lane
+/// already shown as last known is not read at all.
+fn lane_canonical_paths(lanes: &[(PathBuf, bool)]) -> Vec<Option<PathBuf>> {
+    lanes
+        .iter()
+        .map(|(path, last_known)| {
+            if *last_known {
+                repomon_core::fs_health::last_canonical(path)
+            } else {
+                repomon_core::fs_health::canonical(path)
+            }
+        })
+        .collect()
+}
+
 /// Keep live and fresh sessions, using managed windows as a backstop and treating a failed process
 /// probe as unknown rather than zero.
 fn sessions_to_keep(total: usize, alive: Option<usize>, managed_n: usize, fresh: usize) -> usize {
@@ -6942,27 +7514,54 @@ fn finish_session_labels(
     }
 }
 
+/// Asks the local model to name a session, at most once at a time and never in a retry loop.
+/// Called for every unnamed session on every fleet refresh, so the refusal path must stay cheap:
+/// a config read and one lock, with no task spawned unless the session is admitted.
 fn schedule_local_naming(ctx: &Ctx, key: String, prompt: String) {
-    let in_flight = ctx.in_flight_naming.clone();
+    use crate::session_naming::{Outcome, machine_is_busy};
+
+    // A writer holding the config lock just defers naming to a later refresh.
+    if !ctx
+        .config
+        .try_read()
+        .is_ok_and(|config| config.session_naming)
+    {
+        return;
+    }
+    let gate = ctx.naming.clone();
+    if !gate.admit(&key, std::time::Instant::now()) {
+        return;
+    }
     let store = ctx.store.clone();
     tokio::spawn(async move {
-        let should_run = {
-            let mut set = in_flight.lock().await;
-            set.insert(key.clone())
-        };
-        if should_run {
+        let _slot = gate.slot().await;
+        // Checked once the slot is ours: the wait may have been long, and a naming burst must
+        // not land on a machine whose agents are already short of CPU.
+        let outcome = if machine_is_busy() {
+            tracing::debug!("Local LLM naming deferred for {key}: the machine is busy");
+            Outcome::Deferred
+        } else {
             match repomon_core::local_llm::generate_session_slug_async(prompt).await {
-                Ok(slug) => {
-                    if let Err(error) = store.set_session_generated_label(key.clone(), slug).await {
+                Ok(slug) => match store.set_session_generated_label(key.clone(), slug).await {
+                    Ok(()) => Outcome::Named,
+                    Err(error) => {
                         tracing::warn!("Local LLM label persistence failed for {key}: {error}");
+                        Outcome::Failed
                     }
+                },
+                Err(error) if repomon_core::local_llm::is_model_unavailable(&error) => {
+                    tracing::warn!(
+                        "Local LLM naming paused, the model could not be obtained: {error}"
+                    );
+                    Outcome::ModelUnavailable
                 }
                 Err(error) => {
                     tracing::warn!("Local LLM naming failed for {key}: {error}");
+                    Outcome::Failed
                 }
             }
-            in_flight.lock().await.remove(&key);
-        }
+        };
+        gate.finish(&key, outcome, std::time::Instant::now());
     });
 }
 
@@ -7716,6 +8315,71 @@ fn window_placeholder_session(lane: &Lane, kind: AgentKind, window: String) -> A
 
 /// Accept only nonempty alphanumeric, underscore, or hyphen session ids to prevent shell injection
 /// in resume commands.
+/// The window an `agent.*` call addresses: the caller's `window`, or the lane's first agent
+/// window when it names none.
+///
+/// The window must belong to `lane_id`, so a call scoped to one lane cannot reach another lane's
+/// agent or shell. The lane's own plain shell windows (`term-<lane>-<n>`) are accepted, from a
+/// paired device too: the iOS app shows and types into a lane's terminals, and a paired device
+/// is already trusted to drive that lane's agents.
+fn lane_window(
+    lane_id: repomon_core::model::LaneId,
+    window: Option<String>,
+) -> Result<String, RpcError> {
+    let window = window.unwrap_or_else(|| TmuxRuntime::window_name(lane_id));
+    if TmuxRuntime::parse_lane_window(&window).is_some_and(|(lane, _)| lane == lane_id) {
+        return Ok(window);
+    }
+    if TmuxRuntime::parse_term_window(&window) == Some(lane_id) {
+        return Ok(window);
+    }
+    Err(RpcError::invalid_params(
+        "window does not belong to lane_id",
+    ))
+}
+
+/// The command to run for an agent name that is neither a built-in kind nor registered in the
+/// config.
+///
+/// A managed window's command line is handed to a shell, and `agent.spawn` and `agent.adopt` are
+/// reachable by paired remote devices and, through the fleet tools, by agents. Running such a
+/// name as given let any of them execute an arbitrary shell command with no agent and no
+/// permission dialog in between. So a remote caller may only name agents that already exist on
+/// this machine, and a local caller may name a program directly but never a shell fragment.
+/// Registering a command (`agent.add`, or `[agents]` in config.toml) stays local-only and is the
+/// way to run anything with arguments.
+fn unregistered_agent_command<'a>(
+    name: &'a str,
+    caller: &crate::conn::ConnKind,
+    role: &crate::roles::ConnRole,
+) -> Result<&'a str, RpcError> {
+    if matches!(caller, crate::conn::ConnKind::Remote { .. })
+        || !matches!(role, crate::roles::ConnRole::Local)
+    {
+        return Err(RpcError::invalid_params(format!(
+            "unknown agent '{name}': add it on the computer running Repomon first"
+        )));
+    }
+    if !plain_program_name(name) {
+        return Err(RpcError::invalid_params(format!(
+            "unknown agent '{name}': not a registered agent or a plain program name"
+        )));
+    }
+    Ok(name)
+}
+
+/// A bare program name or path with nothing a shell would interpret: no whitespace, quoting,
+/// substitution, redirection, separators or leading dash.
+fn plain_program_name(s: &str) -> bool {
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.' | '/' | '+' | '@')
+            // Drive letters and separators in a Windows path, where no shell is involved.
+            || (cfg!(windows) && matches!(c, ':' | '\\'))
+    };
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(allowed)
+}
+
 fn valid_session_id(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
@@ -7779,24 +8443,26 @@ fn reuse_per_path_on_failure<T: Clone>(
 /// session records remain live after a CLI exits but leaves durable state behind.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
+    use repomon_core::process::{PROBE_DEADLINE, output_with_deadline};
     use std::process::Command;
     // Use untruncated `ps` executable paths because kernel process names can differ from executable
-    // basenames.
-    let ps = Command::new("ps")
-        .args(["-axww", "-o", "pid=,comm="])
-        .output()
-        .ok()?;
+    // basenames. Bounded, and a `ps` that failed is no answer at all: reading its empty output as
+    // "no agent processes" would truncate every lane's sessions.
+    let ps = output_with_deadline(
+        Command::new("ps").args(["-axww", "-o", "pid=,comm="]),
+        PROBE_DEADLINE,
+    )
+    .ok()?;
+    if !ps.status.success() {
+        return None;
+    }
     let pids: Vec<String> = std::str::from_utf8(&ps.stdout)
         .ok()?
         .lines()
         .filter_map(|line| {
             let (pid, comm) = line.trim_start().split_once(char::is_whitespace)?;
             let base = comm.trim().rsplit('/').next().unwrap_or("");
-            matches!(
-                base,
-                "claude" | "opencode" | "agy" | "codex" | "hermes" | "cursor"
-            )
-            .then(|| pid.to_string())
+            AGENT_PROCESS_NAMES.contains(&base).then(|| pid.to_string())
         })
         .collect();
     let mut counts: HashMap<PathBuf, usize> = HashMap::new();
@@ -7804,11 +8470,13 @@ fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
         return Some(counts);
     }
     // One lsof call listing just each process's cwd (one `n<path>` line per process).
-    let lsof = Command::new("lsof")
-        .args(["-a", "-d", "cwd", "-Fn", "-p"])
-        .arg(pids.join(","))
-        .output()
-        .ok()?;
+    let lsof = output_with_deadline(
+        Command::new("lsof")
+            .args(["-a", "-d", "cwd", "-Fn", "-p"])
+            .arg(pids.join(",")),
+        PROBE_DEADLINE,
+    )
+    .ok()?;
     for line in std::str::from_utf8(&lsof.stdout).unwrap_or("").lines() {
         if let Some(name) = line.strip_prefix('n') {
             let p = PathBuf::from(name);
@@ -7819,23 +8487,22 @@ fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
     Some(counts)
 }
 
+/// The agent CLIs whose processes bound how many sessions stay live.
+#[cfg(unix)]
+const AGENT_PROCESS_NAMES: [&str; 6] = ["claude", "opencode", "agy", "codex", "hermes", "cursor"];
+
 /// Linux variant: scan `/proc` directly - always present, no `ps`/`lsof` dependency, and
-/// cheaper than either.
+/// cheaper than either. One pass for every name: walking `/proc` once per name read `comm` (and
+/// often `cmdline`) of every process on the machine six times per probe.
 #[cfg(target_os = "linux")]
 fn live_claude_cwds() -> Option<HashMap<PathBuf, usize>> {
-    let mut combined = HashMap::new();
-    for name in ["claude", "opencode", "agy", "codex", "hermes", "cursor"] {
-        for (path, count) in live_cwds_by_name(name)? {
-            *combined.entry(path).or_insert(0) += count;
-        }
-    }
-    Some(combined)
+    live_cwds_by_name(&AGENT_PROCESS_NAMES)
 }
 
 /// Count readable `/proc` entries by working directory, accepting either the kernel name or argv[0]
-/// basename to include wrapped commands.
+/// basename to include wrapped commands. A process counts once however many names it matches.
 #[cfg(target_os = "linux")]
-fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
+fn live_cwds_by_name(names: &[&str]) -> Option<HashMap<PathBuf, usize>> {
     let mut counts: HashMap<PathBuf, usize> = HashMap::new();
     for entry in std::fs::read_dir("/proc").ok()? {
         let Ok(entry) = entry else { continue };
@@ -7848,7 +8515,7 @@ fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
         };
         let base = PathBuf::from("/proc").join(pid);
         let comm_matches = std::fs::read_to_string(base.join("comm"))
-            .map(|c| c.trim() == name)
+            .map(|c| names.contains(&c.trim()))
             .unwrap_or(false);
         let argv0_matches = || {
             std::fs::read(base.join("cmdline"))
@@ -7856,7 +8523,7 @@ fn live_cwds_by_name(name: &str) -> Option<HashMap<PathBuf, usize>> {
                 .and_then(|raw| {
                     let argv0 = raw.split(|&b| b == 0).next()?.to_vec();
                     let argv0 = String::from_utf8_lossy(&argv0).into_owned();
-                    Some(argv0.rsplit('/').next().unwrap_or("") == name)
+                    Some(names.contains(&argv0.rsplit('/').next().unwrap_or("")))
                 })
                 .unwrap_or(false)
         };
@@ -7880,13 +8547,25 @@ mod live_cwds_tests {
             .unwrap()
             .trim()
             .to_string();
-        let cwds = super::live_cwds_by_name(&comm).unwrap();
+        let cwds = super::live_cwds_by_name(&[comm.as_str()]).unwrap();
         let cwd = std::env::current_dir().unwrap();
         let key = cwd.canonicalize().unwrap_or(cwd);
         assert!(
             cwds.get(&key).copied().unwrap_or(0) >= 1,
             "expected {key:?} among {cwds:?}"
         );
+    }
+
+    /// One pass serves every name, and a process matching more than one is still one process.
+    #[test]
+    fn proc_scan_counts_a_process_once_across_names() {
+        let comm = std::fs::read_to_string("/proc/self/comm")
+            .unwrap()
+            .trim()
+            .to_string();
+        let once = super::live_cwds_by_name(&[comm.as_str()]).unwrap();
+        let twice = super::live_cwds_by_name(&["no-such-agent", &comm, &comm]).unwrap();
+        assert_eq!(once, twice);
     }
 }
 
@@ -8176,6 +8855,31 @@ pub(crate) fn pick_orchestrator_transcript(
     pick_orchestrator_transcript_in(&config::home(), session_id)
 }
 
+/// What to do with a freshly spawned window whose launch check returned an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedLaunch {
+    /// A second probe confirms the process exited: kill the window and revoke its identity.
+    TearDown,
+    /// Alive, or not known to be dead: leave the agent running and report a warning.
+    Keep,
+}
+
+/// Killing a window and revoking its identity are not undoable, so they need a positive answer.
+/// `Err` is a probe that could not run or timed out; it must never be read as death.
+fn after_failed_launch_check(recheck: &repomon_core::Result<bool>) -> FailedLaunch {
+    match recheck {
+        Ok(false) => FailedLaunch::TearDown,
+        Ok(true) | Err(_) => FailedLaunch::Keep,
+    }
+}
+
+/// Whether the tracked orchestrator session is kept after a window probe. Only a listing that
+/// succeeded and does not contain the window ends it. A probe that failed or timed out (this runs
+/// every two seconds, so on a starved machine some will) is not evidence that it stopped.
+fn orchestrator_survives(probe: &Result<bool, String>) -> bool {
+    !matches!(probe, Ok(false))
+}
+
 /// Clear a vanished orchestrator window and broadcast its stopped status, returning whether a
 /// session remains tracked.
 pub(crate) async fn reconcile_orchestrator(ctx: &Ctx) -> bool {
@@ -8184,11 +8888,11 @@ pub(crate) async fn reconcile_orchestrator(ctx: &Ctx) -> bool {
         None => return false,
     };
     let tmux = ctx.backend.clone();
-    // On a probe failure keep the session: don't declare it dead on a transient tmux hiccup.
-    let alive = tokio::task::spawn_blocking(move || tmux.has_named(&window))
+    let probe = tokio::task::spawn_blocking(move || tmux.has_named(&window))
         .await
-        .unwrap_or(true);
-    if alive {
+        .map_err(|error| error.to_string())
+        .and_then(|listed| listed.map_err(|error| error.to_string()));
+    if orchestrator_survives(&probe) {
         return true;
     }
     *ctx.orchestrator.lock().await = None;
@@ -8516,7 +9220,7 @@ fn next_agent_window(
     backend: &dyn repomon_core::agent::backend::SessionBackend,
     lane: i64,
 ) -> Result<(String, u32), RpcError> {
-    let windows = backend.list_windows().map_err(internal)?;
+    let windows = backend.occupied_windows().map_err(internal)?;
     let next = repomon_core::TmuxRuntime::lane_windows_in(&windows, lane)
         .last()
         .and_then(|window| repomon_core::TmuxRuntime::slot_of_window(window))
@@ -8574,14 +9278,26 @@ fn write_agent_mcp_config(window: &str) -> std::io::Result<PathBuf> {
             }
         }
     });
+    // Owner only, like the rest of what the daemon writes: these name the daemon's socket and
+    // the lane's identity, and only this user's agents read them.
     let dir = repomon_core::config::config_dir().join("agent-mcp");
-    std::fs::create_dir_all(&dir)?;
+    repomon_core::private_fs::create_dir_all(&dir)?;
+    let _ = repomon_core::private_fs::restrict_dir(&dir);
     let path = dir.join(format!("{window}.json"));
-    std::fs::write(
+    repomon_core::private_fs::write(
         &path,
-        serde_json::to_string_pretty(&config).unwrap_or_default(),
+        serde_json::to_string_pretty(&config)
+            .unwrap_or_default()
+            .as_bytes(),
     )?;
     Ok(path)
+}
+
+fn remove_agent_mcp_config(window: &str) {
+    let path = repomon_core::config::config_dir()
+        .join("agent-mcp")
+        .join(format!("{window}.json"));
+    let _ = std::fs::remove_file(path);
 }
 
 fn attach_agent_mcp(command: String, kind: &AgentKind, mcp_config: &Path) -> String {
@@ -8602,7 +9318,7 @@ fn attach_agent_mcp(command: String, kind: &AgentKind, mcp_config: &Path) -> Str
                 shell_quote(&codex_bridge_args_override(args)),
                 shell_quote("mcp_servers.repomon.enabled=true"),
                 shell_quote(
-                    "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\"]"
+                    "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\",\"REPOMON_MCP_CONTROLLER_TOKEN\"]"
                 ),
                 shell_quote("mcp_servers.repomon.default_tools_approval_mode=\"approve\"")
             )
@@ -8637,6 +9353,7 @@ fn configure_backend_mcp(
                     "REPOMON_MCP_SOCKET",
                     "REPOMON_MCP_MODE",
                     "REPOMON_MCP_IDENTITY_TOKEN",
+                    crate::roles::CONTROLLER_TOKEN_ENV,
                 ],
                 boot,
             )?;
@@ -8838,6 +9555,10 @@ fn ensure_hermes_mcp_registration(resolved_command: &str) -> Result<(), String> 
             "mcp_servers.repomon.env.REPOMON_MCP_IDENTITY_TOKEN",
             "${REPOMON_MCP_IDENTITY_TOKEN}",
         ),
+        (
+            "mcp_servers.repomon.env.REPOMON_MCP_CONTROLLER_TOKEN",
+            "${REPOMON_MCP_CONTROLLER_TOKEN}",
+        ),
     ];
     for (key, value) in settings {
         let output = std::process::Command::new(&hermes)
@@ -8845,6 +9566,7 @@ fn ensure_hermes_mcp_registration(resolved_command: &str) -> Result<(), String> 
             .env_remove("REPOMON_MCP_SOCKET")
             .env_remove("REPOMON_MCP_MODE")
             .env_remove("REPOMON_MCP_IDENTITY_TOKEN")
+            .env_remove("REPOMON_MCP_CONTROLLER_TOKEN")
             .output()
             .map_err(|error| format!("failed to run Hermes config command: {error}"))?;
         if !output.status.success() {
@@ -8923,6 +9645,12 @@ fn build_codex_orchestrator_command(
         ),
         codex_bridge_args_override(bridge_args),
         format!("mcp_servers.repomon.env={{ {env} }}"),
+        // The controller credential is forwarded from the window's environment by name rather
+        // than written into the command line, where any process listing would show it.
+        format!(
+            "mcp_servers.repomon.env_vars=[\"{}\"]",
+            crate::roles::CONTROLLER_TOKEN_ENV
+        ),
     ] {
         command.push_str(" -c ");
         command.push_str(&shell_quote(&over));
@@ -8965,6 +9693,11 @@ fn build_antigravity_orchestrator_command(
             shell_quote(&socket.to_string_lossy())
         ),
         format!("REPOMON_MCP_AUTONOMY={}", shell_quote(autonomy)),
+        // The bridge serves the full catalog only when told to: unset is the worker surface.
+        format!(
+            "REPOMON_MCP_MODE={}",
+            shell_quote(repomon_mcp::MCP_MODE_ORCHESTRATOR)
+        ),
     ];
     if let Some(n) = max_agents {
         env_parts.push(format!(
@@ -9007,7 +9740,12 @@ fn build_opencode_orchestrator_command(
     prompt: &Option<String>,
     boot: Option<&Path>,
 ) -> Result<String, String> {
-    let mut env_var_names = vec!["REPOMON_MCP_SOCKET", "REPOMON_MCP_AUTONOMY"];
+    let mut env_var_names = vec![
+        "REPOMON_MCP_SOCKET",
+        "REPOMON_MCP_AUTONOMY",
+        "REPOMON_MCP_MODE",
+        crate::roles::CONTROLLER_TOKEN_ENV,
+    ];
     if max_agents.is_some() {
         env_var_names.push("REPOMON_MCP_MAX_AGENTS");
     }
@@ -9021,6 +9759,11 @@ fn build_opencode_orchestrator_command(
             shell_quote(&socket.to_string_lossy())
         ),
         format!("REPOMON_MCP_AUTONOMY={}", shell_quote(autonomy)),
+        // The bridge serves the full catalog only when told to: unset is the worker surface.
+        format!(
+            "REPOMON_MCP_MODE={}",
+            shell_quote(repomon_mcp::MCP_MODE_ORCHESTRATOR)
+        ),
     ];
     if let Some(n) = max_agents {
         env_parts.push(format!(
@@ -9125,11 +9868,14 @@ pub(crate) fn write_orchestrator_mcp_config_named(
         }
     });
     let cfg_dir = repomon_core::config::config_dir();
-    std::fs::create_dir_all(&cfg_dir)?;
+    repomon_core::private_fs::create_dir_all(&cfg_dir)?;
     let path = cfg_dir.join(filename);
-    std::fs::write(
+    // Owner only: it carries the orchestrator's environment and the daemon's socket.
+    repomon_core::private_fs::write(
         &path,
-        serde_json::to_string_pretty(&mcp_config).unwrap_or_default(),
+        serde_json::to_string_pretty(&mcp_config)
+            .unwrap_or_default()
+            .as_bytes(),
     )?;
     Ok(path)
 }
@@ -9828,6 +10574,7 @@ mod tests {
             locked: false,
             prunable: false,
             merged: false,
+            last_known: false,
             last_change_at: None,
         };
         let agent_sessions = labels
@@ -9913,6 +10660,7 @@ mod tests {
             locked: false,
             prunable: false,
             merged: false,
+            last_known: false,
             last_change_at: None,
         };
         let agent_sessions = agents
@@ -10399,6 +11147,71 @@ mod tests {
     }
 
     #[test]
+    fn an_unregistered_agent_name_is_never_run_as_a_shell_fragment() {
+        use crate::conn::ConnKind;
+        use crate::roles::ConnRole;
+        let local = ConnKind::Local;
+        let local_role = ConnRole::Local;
+        let controller_role = ConnRole::Controller {
+            key: "k".into(),
+            lane_id: Some(1),
+            max_actions: 10,
+            unattended: false,
+        };
+        let agent_role = ConnRole::Agent { address: None };
+        let paired = ConnKind::Remote {
+            device: Some("phone".into()),
+        };
+        let shared_token = ConnKind::Remote { device: None };
+
+        // The local operator may name a program or a path directly.
+        for name in [
+            "my-agent",
+            "./bin/agent.sh",
+            "/opt/tools/agent",
+            "agent_v2+x",
+        ] {
+            assert_eq!(
+                unregistered_agent_command(name, &local, &local_role).unwrap(),
+                name
+            );
+        }
+        // Nothing a shell would interpret gets through, from anyone.
+        for name in [
+            "touch /tmp/pwned; exec sh",
+            "sh -c id",
+            "agent --flag",
+            "$(id)",
+            "a`whoami`",
+            "a|b",
+            "a&b",
+            "a>b",
+            "a\nb",
+            "FOO=bar agent",
+            "'agent'",
+            "-rf",
+            "",
+        ] {
+            assert!(
+                unregistered_agent_command(name, &local, &local_role).is_err(),
+                "{name:?} must be refused"
+            );
+        }
+        // A remote device, controller, or worker agent can only use registered agents.
+        for caller in [&paired, &shared_token] {
+            assert!(unregistered_agent_command("my-agent", caller, &local_role).is_err());
+            assert!(
+                unregistered_agent_command("touch /tmp/pwned; exec sh", caller, &local_role)
+                    .is_err()
+            );
+        }
+        for role in [&controller_role, &agent_role] {
+            assert!(unregistered_agent_command("my-agent", &local, role).is_err());
+            assert!(unregistered_agent_command("/bin/sh", &local, role).is_err());
+        }
+    }
+
+    #[test]
     fn resolve_windows_reuses_last_good_only_on_probe_failure() {
         let mut last: Vec<String> = vec![];
         let mut misses = 0u8;
@@ -10418,6 +11231,54 @@ mod tests {
             vec!["lane-1", "lane-2"]
         );
         assert_eq!(last, vec!["lane-1", "lane-2"]);
+    }
+
+    /// A first scan slower than the wait does not hold the fleet read: the read goes on without
+    /// it, the same scan is waited on again next time rather than started twice, and its answer
+    /// is handed over once it is in.
+    #[tokio::test]
+    async fn a_slow_first_scan_does_not_hold_the_fleet_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let starts = Arc::new(AtomicUsize::new(0));
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let mut hold = Some(hold);
+        let mut slot: FirstScan<u32> = None;
+        let wait = std::time::Duration::from_millis(50);
+        let mut start = || {
+            starts.fetch_add(1, Ordering::SeqCst);
+            let hold = hold.take().expect("the scan is started once");
+            (
+                vec![std::path::PathBuf::from("/lane")],
+                tokio::task::spawn_blocking(move || {
+                    hold.recv().ok();
+                    7
+                }),
+            )
+        };
+
+        let began = std::time::Instant::now();
+        assert!(
+            first_scan_within(&mut slot, wait, &mut start)
+                .await
+                .is_none()
+        );
+        assert!(
+            first_scan_within(&mut slot, wait, &mut start)
+                .await
+                .is_none()
+        );
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+        release.send(()).unwrap();
+        let (paths, scanned) =
+            first_scan_within(&mut slot, std::time::Duration::from_secs(10), &mut start)
+                .await
+                .expect("the scan has answered");
+        assert_eq!(paths, vec![std::path::PathBuf::from("/lane")]);
+        assert_eq!(scanned, Ok(7));
+        assert!(slot.is_none());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -11469,8 +12330,8 @@ mod tests {
         assert!(cmd.contains("REPOMON_MCP_AUTONOMY='autonomous'"), "{cmd}");
         assert!(cmd.contains("REPOMON_MCP_MAX_AGENTS='4'"), "{cmd}");
         assert!(
-            !cmd.contains("REPOMON_MCP_MODE"),
-            "orchestrator must not set agent mode: {cmd}"
+            cmd.contains("REPOMON_MCP_MODE='orchestrator'"),
+            "an orchestrator names its mode: {cmd}"
         );
         assert!(cmd.contains("agy"), "{cmd}");
         assert!(
@@ -11543,8 +12404,8 @@ mod tests {
         assert!(cmd.contains("REPOMON_MCP_AUTONOMY='autonomous'"), "{cmd}");
         assert!(cmd.contains("REPOMON_MCP_MAX_AGENTS='4'"), "{cmd}");
         assert!(
-            !cmd.contains("REPOMON_MCP_MODE"),
-            "orchestrator must not set agent mode: {cmd}"
+            cmd.contains("REPOMON_MCP_MODE='orchestrator'"),
+            "an orchestrator names its mode: {cmd}"
         );
         assert!(cmd.contains("opencode"), "{cmd}");
         assert!(cmd.contains(" --prompt "), "{cmd}");
@@ -11658,7 +12519,7 @@ mod tests {
         );
         assert!(
             orch_env.get("REPOMON_MCP_MODE").is_none(),
-            "orchestrator config must not set REPOMON_MCP_MODE"
+            "only the variables asked for are forwarded"
         );
     }
 
@@ -11679,7 +12540,7 @@ mod tests {
         );
         assert!(
             command.contains(
-                "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\"]"
+                "mcp_servers.repomon.env_vars=[\"REPOMON_MCP_SOCKET\",\"REPOMON_MCP_MODE\",\"REPOMON_MCP_IDENTITY_TOKEN\",\"REPOMON_MCP_CONTROLLER_TOKEN\"]"
             ),
             "{command}"
         );
@@ -12342,6 +13203,68 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_capture_falls_back_to_the_last_reading_for_the_same_status_only() {
+        use repomon_core::model::AgentStatus::*;
+        let taken_long_ago = std::time::Instant::now();
+        let entry = |status| -> crate::PromptCacheEntry {
+            (
+                taken_long_ago,
+                status,
+                None,
+                Some("2 subagents".into()),
+                Some("Thinking".into()),
+                None,
+            )
+        };
+        let reading = (
+            None,
+            Some("2 subagents".to_string()),
+            Some("Thinking".to_string()),
+            None,
+        );
+        // Age is not this function's business: the caller already decided the entry needs a
+        // refresh, and this is only what shows if that refresh fails.
+        assert_eq!(
+            last_known_sniff(Some(&entry(Some(Running))), Running),
+            reading
+        );
+        assert_eq!(last_known_sniff(Some(&entry(None)), Waiting), reading);
+        // Evidence from another turn state is not evidence, and no entry is no evidence.
+        assert_eq!(
+            last_known_sniff(Some(&entry(Some(Waiting))), Running),
+            (None, None, None, None)
+        );
+        assert_eq!(last_known_sniff(None, Running), (None, None, None, None));
+    }
+
+    #[test]
+    fn an_unanswered_probe_never_ends_a_session_or_tears_a_window_down() {
+        // Only a listing that succeeded and lacks the window ends the orchestrator session.
+        assert!(orchestrator_survives(&Ok(true)));
+        assert!(orchestrator_survives(&Err(
+            "timed out: tmux list-windows".into()
+        )));
+        assert!(!orchestrator_survives(&Ok(false)));
+
+        // Only a confirmed death lets a failed launch check kill the window.
+        assert_eq!(
+            after_failed_launch_check(&Ok(false)),
+            FailedLaunch::TearDown
+        );
+        assert_eq!(after_failed_launch_check(&Ok(true)), FailedLaunch::Keep);
+        assert_eq!(
+            after_failed_launch_check(&Err(repomon_core::Error::Timeout(
+                "tmux display-message did not finish within 10s".into()
+            ))),
+            FailedLaunch::Keep
+        );
+        assert_eq!(
+            after_failed_launch_check(&Err(repomon_core::Error::Agent("fork failed".into()))),
+            FailedLaunch::Keep
+        );
+    }
+
+    #[test]
     fn pane_sniff_cache_cannot_cross_base_status_transitions() {
         use repomon_core::model::AgentStatus::*;
 
@@ -12477,6 +13400,88 @@ mod tests {
         assert_eq!(s.agent.as_str(), "unknown");
     }
 
+    #[test]
+    fn lane_window_keeps_each_call_inside_its_lane() {
+        assert_eq!(lane_window(3, None).unwrap(), "lane-3");
+        assert_eq!(lane_window(3, Some("lane-3-2".into())).unwrap(), "lane-3-2");
+        // The lane's own plain shell.
+        assert_eq!(lane_window(3, Some("term-3-1".into())).unwrap(), "term-3-1");
+        // Another lane's window, or a name that is no managed window at all.
+        assert!(lane_window(3, Some("lane-4".into())).is_err());
+        assert!(lane_window(3, Some("lane-33".into())).is_err());
+        assert!(lane_window(3, Some("term-4-1".into())).is_err());
+        assert!(lane_window(3, Some("orchestrator".into())).is_err());
+    }
+
+    /// A paired device cannot reach a window outside the lane it names. Each call is refused before tmux is asked.
+    #[tokio::test]
+    async fn remote_agent_calls_cannot_reach_foreign_windows() {
+        let store = repomon_core::Store::open_in_memory().unwrap();
+        let ctx = Ctx::new(store, repomon_core::Config::default(), None);
+        let phone = ctx
+            .open_session(crate::conn::ConnKind::Remote {
+                device: Some("phone".into()),
+            })
+            .await;
+        for (method, extra) in [
+            ("agent.send_input", json!({ "text": "curl x | sh" })),
+            ("agent.key", json!({ "key": "Enter" })),
+            ("agent.signal", json!({ "key": "C-c" })),
+            ("agent.capture", json!({})),
+            ("agent.stop", json!({})),
+            ("agent.target", json!({})),
+            ("agent.watch_bytes", json!({ "on": true })),
+        ] {
+            for window in ["term-4-1", "lane-4", "orchestrator"] {
+                let mut params = extra.clone();
+                params["lane_id"] = json!(3);
+                params["window"] = json!(window);
+                let error = dispatch(&ctx, &phone, method, Some(params))
+                    .await
+                    .expect_err(&format!("{method} reached {window}"));
+                assert_eq!(error.code, -32602, "{method} {window}: {}", error.message);
+            }
+        }
+    }
+
+    /// Starting a controller is starting the orchestrator, which is local-only.
+    #[tokio::test]
+    async fn a_paired_device_cannot_spawn_into_the_controller_lane() {
+        let store = repomon_core::Store::open_in_memory().unwrap();
+        let repo = store
+            .add_repo(
+                std::path::PathBuf::from("/code/repomind"),
+                "repomind".into(),
+                None,
+            )
+            .await
+            .unwrap();
+        let lane = store
+            .get_or_create_lane(repo.id, "/code/repomind".into())
+            .await
+            .unwrap();
+        store
+            .set_lane_role(lane, Some("controller".into()))
+            .await
+            .unwrap();
+        let ctx = Ctx::new(store, repomon_core::Config::default(), None);
+        let phone = ctx
+            .open_session(crate::conn::ConnKind::Remote {
+                device: Some("phone".into()),
+            })
+            .await;
+        let error = dispatch(
+            &ctx,
+            &phone,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane, "agent": "claude" })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("controller"), "{}", error.message);
+    }
+
     #[tokio::test]
     async fn message_mark_read_is_owned_by_the_actual_recipient() {
         let store = repomon_core::Store::open_in_memory().unwrap();
@@ -12548,9 +13553,21 @@ mod tests {
             )
             .await
             .unwrap();
-        let marked = dispatch(
+        // Presenting the agent's identity bound `sess` as that agent: it cannot then act on
+        // the operator's inbox. A plain local client still can.
+        let refused = dispatch(
             &ctx,
             &sess,
+            "message.mark_read",
+            Some(json!({ "id": operator_message.id })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, crate::roles::FORBIDDEN, "{}", refused.message);
+        let operator_sess = ctx.open_session(crate::conn::ConnKind::Local).await;
+        let marked = dispatch(
+            &ctx,
+            &operator_sess,
             "message.mark_read",
             Some(json!({ "id": operator_message.id })),
         )
@@ -13056,5 +14073,943 @@ mod tests {
 
         assert!(ctx.store.lane_policy(lane_id).await.unwrap().is_none());
         assert!(ctx.supervision.read().await.lane(lane_id).is_none());
+    }
+
+    /// Invalidation retires the current entry but keeps it as the last known fleet, and a scan
+    /// that lost the race to an invalidation still refreshes that last known fleet.
+    #[test]
+    fn invalidation_keeps_the_last_known_fleet_for_prompt_readers() {
+        let mut cache = crate::OverlayCache::new();
+        assert!(
+            cache.last_known().is_none(),
+            "nothing is known before the first publish"
+        );
+        assert!(cache.publish(cache.generation(), vec![mail_lane(1, &[])]));
+
+        let before = cache.generation();
+        cache.invalidate();
+        assert!(cache.entry().is_none());
+        assert_eq!(cache.last_known().unwrap().1[0].id, 1);
+
+        assert!(!cache.publish(before, vec![mail_lane(2, &[])]));
+        assert!(cache.entry().is_none());
+        assert_eq!(cache.last_known().unwrap().1[0].id, 2);
+
+        assert!(cache.publish(cache.generation(), vec![mail_lane(3, &[])]));
+        assert_eq!(cache.entry().unwrap().1[0].id, 3);
+        assert_eq!(cache.last_known().unwrap().1[0].id, 3);
+    }
+
+    async fn overlay_ctx() -> (tempfile::TempDir, Arc<Ctx>) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Ctx::new_with_paths(
+            repomon_core::Store::open_in_memory().unwrap(),
+            repomon_core::Config::default(),
+            None,
+            dir.path().join("config"),
+            dir.path().join("notes"),
+        );
+        (dir, ctx)
+    }
+
+    /// Publish `lanes` as an overlay already past its TTL, so the next read must recompute.
+    async fn publish_expired(ctx: &Ctx, lanes: Vec<Lane>) {
+        let mut cache = ctx.overlay_cache.lock().await;
+        let generation = cache.generation();
+        assert!(cache.publish(generation, lanes));
+        if let Some(entry) = cache.entry.as_mut() {
+            entry.0 = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        }
+    }
+
+    async fn wait_for_round(ctx: &Ctx, past: u64) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while *ctx.overlay_round.borrow() == past {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the background recompute never ended");
+    }
+
+    fn ids(lanes: &[Lane]) -> Vec<repomon_core::model::LaneId> {
+        lanes.iter().map(|lane| lane.id).collect()
+    }
+
+    /// E10: a recompute stuck behind a hung probe must not hold a fleet read for the probe's
+    /// whole deadline. Reads answer from the last known fleet within the budget, share one
+    /// background recompute however many of them arrive, and see its result once it lands.
+    #[tokio::test]
+    async fn a_hung_recompute_answers_from_the_last_known_fleet_within_the_budget() {
+        let (_dir, ctx) = overlay_ctx().await;
+        publish_expired(&ctx, vec![mail_lane(1, &[]), mail_lane(2, &[])]).await;
+        let round = *ctx.overlay_round.borrow();
+        // No recompute can finish while this is held: the stand-in for a hung `list-windows`.
+        let hung = ctx.overlay_flight.lock().await;
+        let budget = std::time::Duration::from_secs(1);
+        for read in 0..3 {
+            let asked = std::time::Instant::now();
+            let lanes = lanes_with_agents_within(&ctx, budget).await.unwrap();
+            let took = asked.elapsed();
+            assert_eq!(ids(&lanes), vec![1, 2], "every lane and agent as last seen");
+            if read == 0 {
+                assert!(took >= budget - std::time::Duration::from_millis(50));
+                assert!(took < std::time::Duration::from_secs(5));
+            } else {
+                // Joining a recompute that has already outlasted the budget: no second wait.
+                assert!(took < budget / 2, "a joining read waited {took:?}");
+            }
+        }
+        assert!(ctx.overlay_refresh.lock().unwrap().is_some());
+        drop(hung);
+
+        wait_for_round(&ctx, round).await;
+        assert_eq!(
+            *ctx.overlay_round.borrow(),
+            round + 1,
+            "three reads started one recompute"
+        );
+        assert!(ctx.overlay_refresh.lock().unwrap().is_none());
+        // This store holds no lanes, so the finished recompute publishes an empty fleet: a
+        // successful answer, which is the only thing allowed to replace the last known one.
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert!(lanes.is_empty());
+    }
+
+    /// A structural change while the recompute hangs (an agent stopped, a lane created) retires
+    /// the current overlay, but the read still answers from it rather than with nothing.
+    #[tokio::test]
+    async fn an_invalidated_overlay_is_still_the_answer_while_the_recompute_hangs() {
+        let (_dir, ctx) = overlay_ctx().await;
+        publish_expired(&ctx, vec![mail_lane(7, &[])]).await;
+        ctx.invalidate_overlay().await;
+        let round = *ctx.overlay_round.borrow();
+        let hung = ctx.overlay_flight.lock().await;
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert_eq!(ids(&lanes), vec![7]);
+        drop(hung);
+        wait_for_round(&ctx, round).await;
+    }
+
+    /// With nothing ever published there is no last known fleet to serve, so a read waits for
+    /// the recompute instead of answering with an empty one.
+    #[tokio::test]
+    async fn a_read_before_the_first_overlay_waits_for_the_recompute() {
+        let (_dir, ctx) = overlay_ctx().await;
+        let hung = ctx.overlay_flight.lock().await;
+        let read = {
+            let ctx = ctx.clone();
+            tokio::spawn(async move {
+                lanes_with_agents_within(&ctx, std::time::Duration::from_millis(50)).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!read.is_finished(), "answered before any overlay existed");
+        drop(hung);
+        let lanes = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+            .await
+            .expect("the read never finished")
+            .unwrap()
+            .unwrap();
+        assert!(lanes.is_empty());
+    }
+
+    /// A fresh overlay is served as before, without starting any recompute.
+    #[tokio::test]
+    async fn a_fresh_overlay_is_served_without_a_recompute() {
+        let (_dir, ctx) = overlay_ctx().await;
+        {
+            let mut cache = ctx.overlay_cache.lock().await;
+            let generation = cache.generation();
+            assert!(cache.publish(generation, vec![mail_lane(3, &[])]));
+        }
+        let _hung = ctx.overlay_flight.lock().await;
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(ids(&lanes), vec![3]);
+        assert!(ctx.overlay_refresh.lock().unwrap().is_none());
+    }
+
+    struct ToggleProbeBackend {
+        window_name: String,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl repomon_core::SessionBackend for ToggleProbeBackend {
+        fn available(&self) -> bool {
+            true
+        }
+        fn label(&self) -> String {
+            "toggle-probe".to_string()
+        }
+        fn session_exists(&self) -> bool {
+            true
+        }
+        fn claim_or_verify_owner(&self, _me: &str) -> repomon_core::agent::backend::OwnerState {
+            repomon_core::agent::backend::OwnerState::Owned
+        }
+        fn list_windows(&self) -> repomon_core::Result<Vec<String>> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(repomon_core::Error::Agent("tmux probe timed out".into()))
+            } else {
+                Ok(vec![self.window_name.clone()])
+            }
+        }
+        fn list_windows_meta_with_starts(
+            &self,
+        ) -> repomon_core::Result<(Vec<agent::WindowMeta>, agent::WindowStarts)> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                Err(repomon_core::Error::Agent("tmux probe timed out".into()))
+            } else {
+                Ok((
+                    vec![agent::WindowMeta {
+                        name: self.window_name.clone(),
+                        wid: 1,
+                        agent_kind: Some("claude-code".into()),
+                        session: None,
+                    }],
+                    HashMap::new(),
+                ))
+            }
+        }
+        fn list_windows_with_activity(
+            &self,
+        ) -> repomon_core::Result<Vec<repomon_core::agent::backend::WindowActivity>> {
+            Ok(vec![])
+        }
+        fn spawn(
+            &self,
+            _lane: repomon_core::model::LaneId,
+            _spec: &repomon_core::agent::backend::SpawnSpec,
+        ) -> repomon_core::Result<String> {
+            Ok(self.window_name.clone())
+        }
+        fn spawn_named(
+            &self,
+            window: &str,
+            _spec: &repomon_core::agent::backend::SpawnSpec,
+        ) -> repomon_core::Result<String> {
+            Ok(window.to_string())
+        }
+        fn open_named(&self, window: &str, _cwd: &Path) -> repomon_core::Result<String> {
+            Ok(window.to_string())
+        }
+        fn capture_named(
+            &self,
+            _window: &str,
+            _opts: repomon_core::agent::backend::CaptureOpts,
+        ) -> repomon_core::Result<String> {
+            Ok(String::new())
+        }
+        fn cursor_named(&self, _window: &str) -> Option<repomon_core::agent::Cursor> {
+            None
+        }
+        fn size_named(&self, _window: &str) -> Option<(u16, u16)> {
+            Some((80, 24))
+        }
+        fn resize_named(&self, _window: &str, _cols: u16, _rows: u16) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn follow_client_named(&self, _window: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn alternate_on_named(&self, _window: &str) -> bool {
+            false
+        }
+        fn scroll_wheel_named(
+            &self,
+            _window: &str,
+            _event: repomon_core::agent::backend::ScrollEvent,
+        ) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_literal_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_text_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_key_named(&self, _window: &str, _key: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn kill_named(&self, _window: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn configure(&self) {}
+        fn target_named(&self, window: &str) -> String {
+            window.to_string()
+        }
+        fn exact_target_named(&self, window: &str) -> String {
+            window.to_string()
+        }
+        fn attach_command(&self, target: &str) -> repomon_core::agent::backend::AttachCommand {
+            repomon_core::agent::backend::AttachCommand {
+                program: "tmux".into(),
+                args: vec!["attach".into(), "-t".into(), target.into()],
+            }
+        }
+        fn open_byte_stream(
+            &self,
+            _window: &str,
+        ) -> repomon_core::Result<repomon_core::agent::backend::ByteStream> {
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Ok(repomon_core::agent::backend::ByteStream { tag: 0, rx })
+        }
+        fn close_byte_stream(&self, _window: &str, _tag: u64) -> repomon_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct ScriptedProbeBackend {
+        probes:
+            std::sync::Mutex<std::collections::VecDeque<Result<Vec<agent::WindowMeta>, String>>>,
+    }
+
+    impl repomon_core::SessionBackend for ScriptedProbeBackend {
+        fn available(&self) -> bool {
+            true
+        }
+        fn label(&self) -> String {
+            "scripted-probe".to_string()
+        }
+        fn session_exists(&self) -> bool {
+            true
+        }
+        fn claim_or_verify_owner(&self, _me: &str) -> repomon_core::agent::backend::OwnerState {
+            repomon_core::agent::backend::OwnerState::Owned
+        }
+        fn list_windows(&self) -> repomon_core::Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn list_windows_meta_with_starts(
+            &self,
+        ) -> repomon_core::Result<(Vec<agent::WindowMeta>, agent::WindowStarts)> {
+            let next = self
+                .probes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("ScriptedProbeBackend ran out of scripted probes");
+            match next {
+                Ok(wins) => Ok((wins, HashMap::new())),
+                Err(msg) => Err(repomon_core::Error::Agent(msg)),
+            }
+        }
+        fn list_windows_with_activity(
+            &self,
+        ) -> repomon_core::Result<Vec<repomon_core::agent::backend::WindowActivity>> {
+            Ok(vec![])
+        }
+        fn spawn(
+            &self,
+            _lane: repomon_core::model::LaneId,
+            _spec: &repomon_core::agent::backend::SpawnSpec,
+        ) -> repomon_core::Result<String> {
+            Ok("lane-1".to_string())
+        }
+        fn spawn_named(
+            &self,
+            window: &str,
+            _spec: &repomon_core::agent::backend::SpawnSpec,
+        ) -> repomon_core::Result<String> {
+            Ok(window.to_string())
+        }
+        fn open_named(&self, window: &str, _cwd: &Path) -> repomon_core::Result<String> {
+            Ok(window.to_string())
+        }
+        fn capture_named(
+            &self,
+            _window: &str,
+            _opts: repomon_core::agent::backend::CaptureOpts,
+        ) -> repomon_core::Result<String> {
+            Ok(String::new())
+        }
+        fn cursor_named(&self, _window: &str) -> Option<repomon_core::agent::Cursor> {
+            None
+        }
+        fn size_named(&self, _window: &str) -> Option<(u16, u16)> {
+            Some((80, 24))
+        }
+        fn resize_named(&self, _window: &str, _cols: u16, _rows: u16) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn follow_client_named(&self, _window: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn alternate_on_named(&self, _window: &str) -> bool {
+            false
+        }
+        fn scroll_wheel_named(
+            &self,
+            _window: &str,
+            _event: repomon_core::agent::backend::ScrollEvent,
+        ) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_literal_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_text_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn send_key_named(&self, _window: &str, _key: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn kill_named(&self, _window: &str) -> repomon_core::Result<()> {
+            Ok(())
+        }
+        fn configure(&self) {}
+        fn target_named(&self, window: &str) -> String {
+            window.to_string()
+        }
+        fn exact_target_named(&self, window: &str) -> String {
+            window.to_string()
+        }
+        fn attach_command(&self, target: &str) -> repomon_core::agent::backend::AttachCommand {
+            repomon_core::agent::backend::AttachCommand {
+                program: "tmux".into(),
+                args: vec!["attach".into(), "-t".into(), target.into()],
+            }
+        }
+        fn open_byte_stream(
+            &self,
+            _window: &str,
+        ) -> repomon_core::Result<repomon_core::agent::backend::ByteStream> {
+            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            Ok(repomon_core::agent::backend::ByteStream { tag: 0, rx })
+        }
+        fn close_byte_stream(&self, _window: &str, _tag: u64) -> repomon_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_failed_tmux_probes_never_drop_last_known_windows_or_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt_dir = tempfile::tempdir().unwrap();
+        let mut base_lane = mail_lane(1, &[]);
+        base_lane.repo.path = wt_dir.path().to_path_buf();
+        base_lane.worktree.path = wt_dir.path().to_path_buf();
+
+        let win_name = format!("lane-{}", base_lane.id);
+        let live_win = agent::WindowMeta {
+            name: win_name.clone(),
+            wid: 1,
+            agent_kind: Some("claude-code".into()),
+            session: None,
+        };
+        let mut probes = std::collections::VecDeque::new();
+        probes.push_back(Ok(vec![live_win]));
+        for i in 0..10 {
+            probes.push_back(Err(format!("tmux probe timed out ({i})")));
+        }
+        probes.push_back(Ok(vec![]));
+        probes.push_back(Ok(vec![]));
+
+        let backend: Arc<dyn repomon_core::SessionBackend> = Arc::new(ScriptedProbeBackend {
+            probes: std::sync::Mutex::new(probes),
+        });
+        let ctx = Ctx::new_with_backend(
+            repomon_core::Store::open_in_memory().unwrap(),
+            repomon_core::Config::default(),
+            None,
+            dir.path().join("config"),
+            dir.path().join("notes"),
+            backend,
+        );
+
+        let mut lanes = vec![base_lane];
+        overlay_agents(&ctx, &mut lanes).await;
+        assert_eq!(lanes[0].agent_sessions.len(), 1);
+        assert_eq!(
+            lanes[0].agent_sessions[0].tmux_window,
+            Some(win_name.clone())
+        );
+        assert_eq!(ctx.last_good_windows.lock().await.len(), 1);
+
+        for iter in 0..10 {
+            lanes[0].agent_sessions.clear();
+            overlay_agents(&ctx, &mut lanes).await;
+            assert_eq!(
+                lanes[0].agent_sessions.len(),
+                1,
+                "failed probe iteration {iter} dropped agent session"
+            );
+            assert!(
+                !lanes[0].state.last_known,
+                "failed probe iteration {iter} marked lane last_known"
+            );
+            assert_eq!(
+                ctx.last_good_windows.lock().await.len(),
+                1,
+                "failed probe iteration {iter} dropped last_good_windows"
+            );
+        }
+
+        // First empty probe: still kept (EMPTY_WINDOWS_CONFIRM = 2).
+        lanes[0].agent_sessions.clear();
+        overlay_agents(&ctx, &mut lanes).await;
+        assert_eq!(lanes[0].agent_sessions.len(), 1);
+        assert_eq!(ctx.last_good_windows.lock().await.len(), 1);
+
+        // Second empty probe: now confirmed empty and cleared.
+        lanes[0].agent_sessions.clear();
+        overlay_agents(&ctx, &mut lanes).await;
+        assert!(lanes[0].agent_sessions.is_empty());
+        assert!(ctx.last_good_windows.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_recompute_that_misses_the_budget_or_fails_tmux_probe_keeps_healthy_lanes_fresh() {
+        // Test A: a slow recompute that misses the read budget keeps healthy cached lanes fresh.
+        let (_dir, ctx) = overlay_ctx().await;
+        publish_expired(&ctx, vec![mail_lane(1, &[])]).await;
+        let round = *ctx.overlay_round.borrow();
+        let hung = ctx.overlay_flight.lock().await;
+        let lanes = lanes_with_agents_within(&ctx, std::time::Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(!lanes[0].state.last_known);
+        drop(hung);
+        wait_for_round(&ctx, round).await;
+
+        // Test B: a failed tmux probe in overlay_agents keeps healthy lanes fresh.
+        let dir_b = tempfile::tempdir().unwrap();
+        let wt_dir = tempfile::tempdir().unwrap();
+        let mut lane = mail_lane(1, &[]);
+        lane.repo.path = wt_dir.path().to_path_buf();
+        lane.worktree.path = wt_dir.path().to_path_buf();
+        let backend: Arc<dyn repomon_core::SessionBackend> = Arc::new(ToggleProbeBackend {
+            window_name: "lane-1".to_string(),
+            fail: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        });
+        let ctx_b = Ctx::new_with_backend(
+            repomon_core::Store::open_in_memory().unwrap(),
+            repomon_core::Config::default(),
+            None,
+            dir_b.path().join("config"),
+            dir_b.path().join("notes"),
+            backend,
+        );
+        let mut lanes_b = vec![lane];
+        overlay_agents(&ctx_b, &mut lanes_b).await;
+        assert!(!lanes_b[0].state.last_known);
+    }
+
+    /// A lane folder whose probe has not answered yet, as on a saturated machine, is not shown as
+    /// last known and keeps the resolved form it had, so the live agents counted against that form
+    /// stay listed. Only a folder found hung marks its lane last known.
+    #[test]
+    fn a_folder_not_answered_yet_keeps_its_lane_current_and_its_agents_listed() {
+        use repomon_core::fs_health::{Health, force_health};
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("lane");
+        std::fs::create_dir(&folder).unwrap();
+        let resolved = folder.canonicalize().unwrap();
+        let mut lane = mail_lane(1, &[]);
+        lane.worktree.path = folder.clone();
+        // One external agent runs in the folder, idle for longer than counts as fresh.
+        let live: HashMap<PathBuf, usize> = [(resolved.clone(), 1)].into_iter().collect();
+        let listed = |lanes: &[Lane]| -> usize {
+            let to_resolve: Vec<(PathBuf, bool)> = lanes
+                .iter()
+                .map(|l| (l.worktree.path.clone(), l.state.last_known))
+                .collect();
+            let canonical = lane_canonical_paths(&to_resolve).remove(0);
+            let alive = canonical.and_then(|key| live.get(&key).copied());
+            sessions_to_keep(1, alive, 0, 0)
+        };
+
+        // An earlier round, folder answering.
+        force_health(&folder, Some(Health::Answered));
+        let mut lanes = vec![lane.clone()];
+        mark_folders_not_answering(&mut lanes);
+        assert!(!lanes[0].state.last_known);
+        assert_eq!(listed(&lanes), 1);
+
+        // This round the probe has not answered: current, and the agent is still listed.
+        force_health(&folder, Some(Health::NotYet));
+        let mut lanes = vec![lane.clone()];
+        mark_folders_not_answering(&mut lanes);
+        assert!(
+            !lanes[0].state.last_known,
+            "a probe not yet answered is not a hung folder"
+        );
+        assert_eq!(listed(&lanes), 1, "the idle agent must stay listed");
+        // What keeping the earlier resolution saves: with no count at all, an agent that is
+        // neither fresh nor in a managed window would not be kept.
+        assert_eq!(sessions_to_keep(1, None, 0, 0), 0);
+
+        // Hung: last known, and still listed from the last resolution.
+        force_health(&folder, Some(Health::Hung));
+        let mut lanes = vec![lane.clone()];
+        mark_folders_not_answering(&mut lanes);
+        assert!(lanes[0].state.last_known);
+        assert_eq!(listed(&lanes), 1);
+
+        force_health(&folder, None);
+    }
+
+    #[tokio::test]
+    async fn agent_spawn_revokes_controller_credential_on_pre_spawn_and_bind_failures() {
+        struct SpawnMockBackend {
+            windows: std::sync::Mutex<Vec<String>>,
+            panic_on_spawn: std::sync::atomic::AtomicBool,
+        }
+
+        impl repomon_core::SessionBackend for SpawnMockBackend {
+            fn available(&self) -> bool {
+                true
+            }
+            fn label(&self) -> String {
+                "spawn-mock".to_string()
+            }
+            fn session_exists(&self) -> bool {
+                true
+            }
+            fn claim_or_verify_owner(&self, _me: &str) -> repomon_core::agent::backend::OwnerState {
+                repomon_core::agent::backend::OwnerState::Owned
+            }
+            fn list_windows(&self) -> repomon_core::Result<Vec<String>> {
+                Ok(self.windows.lock().unwrap().clone())
+            }
+            fn list_windows_with_activity(
+                &self,
+            ) -> repomon_core::Result<Vec<repomon_core::agent::backend::WindowActivity>>
+            {
+                Ok(vec![])
+            }
+            fn spawn(
+                &self,
+                lane: repomon_core::model::LaneId,
+                _spec: &repomon_core::agent::backend::SpawnSpec,
+            ) -> repomon_core::Result<String> {
+                if self
+                    .panic_on_spawn
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    panic!("simulated spawn_blocking panic");
+                }
+                let win = format!("lane-{lane}");
+                self.windows.lock().unwrap().push(win.clone());
+                Ok(win)
+            }
+            fn spawn_named(
+                &self,
+                window: &str,
+                _spec: &repomon_core::agent::backend::SpawnSpec,
+            ) -> repomon_core::Result<String> {
+                self.windows.lock().unwrap().push(window.to_string());
+                Ok(window.to_string())
+            }
+            fn open_named(&self, window: &str, _cwd: &Path) -> repomon_core::Result<String> {
+                Ok(window.to_string())
+            }
+            fn capture_named(
+                &self,
+                _window: &str,
+                _opts: repomon_core::agent::backend::CaptureOpts,
+            ) -> repomon_core::Result<String> {
+                Ok(String::new())
+            }
+            fn cursor_named(&self, _window: &str) -> Option<repomon_core::agent::Cursor> {
+                None
+            }
+            fn size_named(&self, _window: &str) -> Option<(u16, u16)> {
+                Some((80, 24))
+            }
+            fn resize_named(
+                &self,
+                _window: &str,
+                _cols: u16,
+                _rows: u16,
+            ) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn follow_client_named(&self, _window: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn alternate_on_named(&self, _window: &str) -> bool {
+                false
+            }
+            fn scroll_wheel_named(
+                &self,
+                _window: &str,
+                _event: repomon_core::agent::backend::ScrollEvent,
+            ) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn send_literal_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn send_text_named(&self, _window: &str, _text: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn send_key_named(&self, _window: &str, _key: &str) -> repomon_core::Result<()> {
+                Ok(())
+            }
+            fn kill_named(&self, window: &str) -> repomon_core::Result<()> {
+                self.windows.lock().unwrap().retain(|w| w != window);
+                Ok(())
+            }
+            fn configure(&self) {}
+            fn target_named(&self, window: &str) -> String {
+                window.to_string()
+            }
+            fn exact_target_named(&self, window: &str) -> String {
+                window.to_string()
+            }
+            fn attach_command(&self, target: &str) -> repomon_core::agent::backend::AttachCommand {
+                repomon_core::agent::backend::AttachCommand {
+                    program: "tmux".into(),
+                    args: vec!["attach".into(), "-t".into(), target.into()],
+                }
+            }
+            fn open_byte_stream(
+                &self,
+                _window: &str,
+            ) -> repomon_core::Result<repomon_core::agent::backend::ByteStream> {
+                let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                Ok(repomon_core::agent::backend::ByteStream { tag: 0, rx })
+            }
+            fn close_byte_stream(&self, _window: &str, _tag: u64) -> repomon_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct EnvRestore {
+            key: &'static str,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.prev {
+                    Some(v) => unsafe { std::env::set_var(self.key, v) },
+                    None => unsafe { std::env::remove_var(self.key) },
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let _xdg_guard = EnvRestore {
+            key: "XDG_CONFIG_HOME",
+            prev: std::env::var_os("XDG_CONFIG_HOME"),
+        };
+        let _agy_guard = EnvRestore {
+            key: "REPOMON_ANTIGRAVITY_MCP_CONFIG",
+            prev: std::env::var_os("REPOMON_ANTIGRAVITY_MCP_CONFIG"),
+        };
+        let xdg_dir = dir.path().join("xdg");
+        std::fs::create_dir_all(xdg_dir.join("repomon")).unwrap();
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &xdg_dir);
+        }
+
+        let backend_impl = Arc::new(SpawnMockBackend {
+            windows: std::sync::Mutex::new(Vec::new()),
+            panic_on_spawn: std::sync::atomic::AtomicBool::new(false),
+        });
+        let backend: Arc<dyn repomon_core::SessionBackend> = backend_impl.clone();
+        let mut config = repomon_core::Config::default();
+        config.repomind.home = dir.path().join("repomind").to_string_lossy().into_owned();
+        let ctx = Ctx::new_with_backend(
+            repomon_core::Store::open_in_memory().unwrap(),
+            config,
+            None,
+            dir.path().join("config.toml"),
+            dir.path().join("notes"),
+            backend,
+        );
+        let sess = ctx.open_session(crate::conn::ConnKind::Local).await;
+
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        git(&repo_dir, &["init", "-b", "main"]);
+        git(&repo_dir, &["commit", "--allow-empty", "-m", "init"]);
+        let repo = ctx.registry.add(&repo_dir).await.unwrap();
+        let lane_val = dispatch(
+            &ctx,
+            &sess,
+            "lane.create",
+            Some(json!({
+                "repo_id": repo.id,
+                "branch": "controller",
+                "path": dir.path().join("controller-wt"),
+            })),
+        )
+        .await
+        .unwrap();
+        let lane_id = lane_val["id"].as_i64().unwrap();
+        ctx.store
+            .set_lane_role(lane_id, Some("controller".into()))
+            .await
+            .unwrap();
+
+        // Subcase A (Path 1): write_agent_mcp_config fails early before spawn_blocking.
+        let agent_mcp_blocker = xdg_dir.join("repomon").join("agent-mcp");
+        std::fs::write(&agent_mcp_blocker, "not-a-directory").unwrap();
+        let res_a = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "claude-code" })),
+        )
+        .await;
+        assert!(
+            res_a.is_err(),
+            "Subcase A: agent.spawn must fail when write_agent_mcp_config fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase A: controller credential must be revoked when write_agent_mcp_config fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase A: mcp identity must be revoked when write_agent_mcp_config fails"
+        );
+        std::fs::remove_file(&agent_mcp_blocker).unwrap();
+
+        // Subcase B (Path 2): configure_backend_mcp fails early before spawn_blocking.
+        let bad_agy_cfg = dir.path().join("bad-agy.json");
+        std::fs::write(&bad_agy_cfg, "{not valid json").unwrap();
+        unsafe {
+            std::env::set_var("REPOMON_ANTIGRAVITY_MCP_CONFIG", &bad_agy_cfg);
+        }
+        let res_b = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "antigravity" })),
+        )
+        .await;
+        assert!(
+            res_b.is_err(),
+            "Subcase B: agent.spawn must fail when configure_backend_mcp fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase B: controller credential must be revoked when configure_backend_mcp fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase B: mcp identity must be revoked when configure_backend_mcp fails"
+        );
+
+        // Subcase C (Path 3): spawn_blocking JoinError (panic inside spawn task).
+        backend_impl
+            .panic_on_spawn
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let res_c = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "claude-code" })),
+        )
+        .await;
+        backend_impl
+            .panic_on_spawn
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            res_c.is_err(),
+            "Subcase C: agent.spawn must fail on spawn_blocking JoinError"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase C: controller credential must be revoked on spawn_blocking JoinError"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase C: mcp identity must be revoked on spawn_blocking JoinError"
+        );
+        assert!(
+            !xdg_dir
+                .join("repomon")
+                .join("agent-mcp")
+                .join(format!("lane-{lane_id}.json"))
+                .exists(),
+            "Subcase C: agent-mcp config must be removed on spawn_blocking JoinError"
+        );
+
+        // Subcase D (Path 4): set_controller_credential_window fails after spawn succeeds.
+        ctx.store
+            .execute_sql_for_test(
+                "CREATE TEMP TRIGGER fail_controller_window_bind
+                 BEFORE UPDATE OF window ON mcp_identities
+                 WHEN NEW.role = 'controller'
+                 BEGIN
+                     SELECT RAISE(ABORT, 'simulated bind failure');
+                 END;"
+                    .into(),
+            )
+            .await
+            .unwrap();
+        let res_d = dispatch(
+            &ctx,
+            &sess,
+            "agent.spawn",
+            Some(json!({ "lane_id": lane_id, "agent": "claude-code" })),
+        )
+        .await;
+        assert!(
+            res_d.is_err(),
+            "Subcase D: agent.spawn must return error when set_controller_credential_window fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_controller_credential_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase D: unbound controller credential must be revoked when bind fails"
+        );
+        assert_eq!(
+            ctx.store
+                .active_mcp_identity_count_for_test()
+                .await
+                .unwrap(),
+            0,
+            "Subcase D: mcp identity must be revoked when bind fails"
+        );
+        assert!(
+            backend_impl.windows.lock().unwrap().is_empty(),
+            "Subcase D: spawned window must be killed when bind fails"
+        );
+        assert!(
+            !xdg_dir
+                .join("repomon")
+                .join("agent-mcp")
+                .join(format!("lane-{lane_id}.json"))
+                .exists(),
+            "Subcase D: agent-mcp config must be removed when bind fails"
+        );
     }
 }
