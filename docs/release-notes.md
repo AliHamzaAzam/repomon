@@ -1,3 +1,13 @@
+# Release notes: 0.11.1
+
+## Fixes
+
+- Stop the desktop window's memory from growing without limit while an agent is busy. When a single terminal
+  frame or daemon event failed to reach the window, the window held every message after it, waiting for the
+  missing one, and stopped updating that pane. It could reach tens of gigabytes overnight. The window now waits
+  at most a second (or 256 messages) for a missing message, then carries on: a terminal pane reopens its stream
+  and repaints, and live fleet updates resync. Agents, the daemon and the CLI are unchanged.
+
 # Release notes: 0.11.0
 
 ## Fixes
