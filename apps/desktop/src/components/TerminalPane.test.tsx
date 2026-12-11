@@ -362,6 +362,7 @@ type WatchCallbacks = {
   ready: (ack: TermWatchAck) => void;
   grid: (grid: TerminalGrid) => void;
   state: (state: TerminalStreamState) => void;
+  gap: () => void;
 };
 
 /** A watch that opens like the real one (the ack is applied before anything else) and hands the
@@ -369,9 +370,9 @@ type WatchCallbacks = {
 function openingWatch(ack: TermWatchAck = { cols: 80, rows: 24, generation: 1, sequence: 1 }) {
   const opened: WatchCallbacks[] = [];
   const stop = vi.fn().mockResolvedValue(undefined);
-  const open = async (_target: unknown, bytes: WatchCallbacks["bytes"], ready: WatchCallbacks["ready"], grid: WatchCallbacks["grid"], state: WatchCallbacks["state"]) => {
+  const open = async (_target: unknown, bytes: WatchCallbacks["bytes"], ready: WatchCallbacks["ready"], grid: WatchCallbacks["grid"], state: WatchCallbacks["state"], gap: WatchCallbacks["gap"]) => {
     ready(ack);
-    opened.push({ bytes, ready, grid, state });
+    opened.push({ bytes, ready, grid, state, gap });
     return { ack, stop };
   };
   return { opened, stop, open };
@@ -413,6 +414,7 @@ describe("TerminalPane transport recovery", () => {
     expect(watchTerminalMock).toHaveBeenCalledTimes(4);
     expect(watchTerminalMock).toHaveBeenLastCalledWith(
       { laneId: 7, window: "lane-7-1" },
+      expect.any(Function),
       expect.any(Function),
       expect.any(Function),
       expect.any(Function),
@@ -508,6 +510,28 @@ describe("TerminalPane stream state", () => {
     await flushMicrotasks();
     expect(screen.getByRole("status")).toHaveTextContent("Screen out of date, refreshing");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("opens a fresh watch when some of its output never arrived", async () => {
+    const watch = openingWatch();
+    watchTerminalMock.mockImplementation(watch.open);
+    render(() => <TerminalPane laneId={7} window="lane-7-1" label="Codex" visible />);
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(1);
+
+    // The channel skipped a frame that never came: the old watch is released and a new one,
+    // which starts from the host's repaint, takes its place.
+    watch.opened[0].gap();
+    await flushMicrotasks();
+    expect(watch.stop).toHaveBeenCalledTimes(1);
+    expect(watchTerminalMock).toHaveBeenCalledTimes(2);
+    expect(watch.opened).toHaveLength(2);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    // A late gap from the replaced watch changes nothing.
+    watch.opened[0].gap();
+    await flushMicrotasks();
+    expect(watchTerminalMock).toHaveBeenCalledTimes(2);
   });
 
   it("reports a closed stream quietly and keeps looking for the window", async () => {

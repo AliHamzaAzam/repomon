@@ -13,6 +13,11 @@ import type { AgentSession, CommandCatalog, Lane, Repo, SystemDoctorResult, Tran
 // The native Channel constructor needs window.__TAURI_INTERNALS__. Screenshot callbacks
 // remain local and use the same onmessage interface; no native bridge is installed.
 export class Channel<T> { onmessage: (message: T) => void = () => undefined; }
+// `OrderedChannel` registers its callback through these. Fixture terminals and events call
+// `onmessage` directly, so the id only has to be unique.
+export const SERIALIZE_TO_IPC_FN = "__TAURI_TO_IPC_KEY__";
+let fixtureCallbackId = 0;
+export function transformCallback(): number { return ++fixtureCallbackId; }
 export const convertFileSrc = (path: string) => path.startsWith("/fixture/attachments/") ? new URLSearchParams(location.search).get("preview") ?? "/src-tauri/icons/128x128.png" : path;
 
 function repo(id: number, name: string, label: string | null = null): Repo {

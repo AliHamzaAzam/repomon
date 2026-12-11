@@ -1,4 +1,5 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
+import { OrderedChannel } from "./orderedChannel";
 
 import type {
   AccountUsage,
@@ -631,13 +632,17 @@ function dispatchDaemonEvent(event: DaemonEvent) {
 
 function ensureNativeSubscription(): Promise<void> {
   if (!nativeSubscription) {
-    const channel = new Channel<DaemonEvent>();
+    const channel = new OrderedChannel<DaemonEvent>();
     channel.onmessage = dispatchDaemonEvent;
+    // Events the host sent never arrived: the same situation as the host's own lagged notice,
+    // so every store resyncs the same way.
+    channel.onGap = () => dispatchDaemonEvent({ jsonrpc: "2.0", method: "event.client.lagged", params: null });
     const attempt = invoke<void>("daemon_subscribe", { onEvent: channel });
     nativeSubscription = attempt;
     // A refused subscription (the daemon connection is still starting) is not remembered: the
     // next caller tries again, exactly as each caller used to on its own.
     attempt.catch(() => {
+      channel.close();
       if (nativeSubscription === attempt) nativeSubscription = null;
     });
   }

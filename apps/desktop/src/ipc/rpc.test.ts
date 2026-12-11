@@ -1,6 +1,7 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { CHANNEL_GAP_WAIT_MS } from "./orderedChannel";
 import { daemonCall, resetDaemonSubscriptionForTests, subscribeDaemon, type DaemonEvent } from "./rpc";
 
 afterEach(() => {
@@ -87,6 +88,25 @@ describe("daemon event subscription", () => {
     expect(channels).toHaveLength(1);
     channels[0].onmessage(event("client.lagged"));
     expect(fourth).toHaveBeenCalledWith(event("client.lagged"));
+  });
+
+  it("tells every listener to resync when host events go missing", async () => {
+    vi.useFakeTimers();
+    let channelId = -1;
+    mockIPC((_command, args) => {
+      channelId = Number(String((args as { onEvent: { toJSON(): string } }).onEvent.toJSON()).split(":")[1]);
+      return null;
+    });
+    const listener = vi.fn();
+    const stop = await subscribeDaemon(listener);
+    const run = (window as unknown as { __TAURI_INTERNALS__: { runCallback: (id: number, data: unknown) => void } }).__TAURI_INTERNALS__.runCallback;
+    // Event 0 never arrives; event 1 does.
+    run(channelId, { index: 1, message: event("lane.updated") });
+    expect(listener).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(CHANNEL_GAP_WAIT_MS);
+    expect(listener.mock.calls.map(([e]) => (e as DaemonEvent).method)).toEqual(["event.client.lagged", "event.lane.updated"]);
+    stop();
+    vi.useRealTimers();
   });
 
   it("keeps two subscriptions of the same function independent", async () => {

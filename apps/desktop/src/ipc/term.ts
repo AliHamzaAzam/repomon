@@ -1,5 +1,6 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 
+import { OrderedChannel } from "./orderedChannel";
 import { DaemonRpcError, RPC_TIMED_OUT, daemonCall, isRpcFailure } from "./rpc";
 
 export type TerminalRenderer = "auto" | "webgl" | "dom";
@@ -254,9 +255,15 @@ export async function watchTerminal(
   onReady?: (ack: TermWatchAck) => void,
   onGrid?: (grid: TerminalGrid) => void,
   onState?: (state: TerminalStreamState) => void,
+  /** Some of this watch's output never arrived, so the screen may be wrong: open a fresh watch. */
+  onGap?: () => void,
 ): Promise<{ ack: TermWatchAck; stop: () => Promise<void> }> {
-  const channel = new Channel<ArrayBuffer>();
+  const channel = new OrderedChannel<ArrayBuffer>();
   const gate = createTerminalFrameGate(onBytes, onGrid, onState);
+  channel.onGap = (skipped) => {
+    if (traceEnabled) recordTrace("CHANNEL_GAP", target.window, `${skipped} skipped`);
+    onGap?.();
+  };
   channel.onmessage = (buffer) => {
     const frame = decodeTerminalChannelFrame(buffer);
     if (!frame) return;
@@ -276,6 +283,7 @@ export async function watchTerminal(
     });
   } catch (error) {
     gate.close();
+    channel.close();
     throw asTransportError(error);
   }
   // The host can deliver its authoritative repaint before the invoke promise resolves. Resize
@@ -285,6 +293,7 @@ export async function watchTerminal(
     onReady?.(ack);
   } catch (error) {
     gate.close();
+    channel.close();
     await invoke("term_unwatch", { window: target.window }).catch(() => undefined);
     throw error;
   }
@@ -293,6 +302,7 @@ export async function watchTerminal(
     ack,
     async stop() {
       gate.close();
+      channel.close();
       await invoke("term_unwatch", { window: target.window });
     },
   };
